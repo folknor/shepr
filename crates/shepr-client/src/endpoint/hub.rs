@@ -346,8 +346,8 @@ impl EndpointHub {
         self.registry.tick_health(now);
     }
 
-    /// Drop stale queued actions as unsent. Settle every in-flight command past its deadline
-    /// exactly once. `expire` takes the command out of its lane, so whatever is not answered here is
+    /// Settles every in-flight endpoint command whose deadline has passed, each exactly
+    /// once. `expire` takes the command out of its lane, so whatever is not answered here is
     /// never reported by a later lane disconnect. A command whose connection is gone is
     /// dropped as interrupted: the timer tick that expires it can first record a failed
     /// health check, which removes the connection before the next reconcile disconnects the
@@ -359,8 +359,6 @@ impl EndpointHub {
     ) -> shell::ClientShellInput {
         let mut outcome = shell::ClientShellInput::default();
         self.lose_requests(|r| r.deadline <= now);
-        let cancelled = self.commands.expire_queued(&mut self.registry, now);
-        outcome.repaint |= cancel_commands(shell, cancelled).is_needed();
         for expired in self.commands.expire(now) {
             if !self
                 .registry
@@ -891,9 +889,6 @@ fn cancel_commands(
     for request_id in cancelled.unsent {
         repaint |= shell.drop_request(&request_id, shell::DropReason::Unsent);
     }
-    for request_id in cancelled.expired {
-        repaint |= shell.drop_request(&request_id, shell::DropReason::QueueExpired);
-    }
     for request_id in cancelled.possibly_sent {
         repaint |= shell.drop_request(&request_id, shell::DropReason::Interrupted);
     }
@@ -1264,8 +1259,8 @@ mod tests {
     }
 
     #[test]
-    fn healthy_traffic_cannot_extend_a_stalled_command_queue() {
-        use crate::limits::{COMMAND_QUEUE_TIMEOUT, MAX_PENDING_COMMANDS};
+    fn a_stalled_server_keeps_every_admitted_action_and_the_typing_behind_it() {
+        use crate::limits::{ENDPOINT_COMMAND_TIMEOUT, MAX_PENDING_COMMANDS};
         use crate::shell::tests::request_id;
 
         let (mut state, first) = pending_request();
@@ -1273,39 +1268,47 @@ mod tests {
         let transport = RecordingTransport::default();
         let mut hub = local_hub(transport.clone());
         let start = Instant::now();
-        let local = ClientEndpointId::Local;
-        hub.registry.mark_ready(&local, test_generation(1));
         hub.dispatch(&mut state, first, start);
         let target = LocationTarget::Workspace(crate::tests::test_workspace_id("w1"));
-        for round in 0..3 {
-            let now = start + COMMAND_QUEUE_TIMEOUT * round;
-            state.now = now;
-            let mut waiting = Vec::new();
-            for _ in 0..MAX_PENDING_COMMANDS * 2 {
-                let actions = state.focus_endpoint_target(target);
-                if !actions.is_empty() {
-                    waiting.push(request_id(&actions).clone());
-                }
-                hub.dispatch(&mut state, actions, now);
+        let mut waiting = Vec::new();
+        for _ in 0..MAX_PENDING_COMMANDS * 2 {
+            let actions = state.focus_endpoint_target(target);
+            if !actions.is_empty() {
+                waiting.push(request_id(&actions).clone());
             }
-            assert_eq!(waiting.len(), MAX_PENDING_COMMANDS - 1);
-            assert_eq!(state.visible_notice_title(), Some("Action not sent"));
-            let deadline = now + COMMAND_QUEUE_TIMEOUT;
-            assert_eq!(hub.commands.next_deadline(), Some(deadline));
-            hub.tick_health(deadline);
-            // The reader sees the pong, but no command answer.
-            hub.registry.received(&local, test_generation(1), deadline);
-            let outcome = hub.settle_expired(&mut state, deadline);
-            assert!(outcome.repaint);
-            assert!(waiting.iter().all(|id| !state.has_request(id)));
-            assert!(state.has_request(&first_id));
-            assert!(hub.registry.accepts(&local, test_generation(1)));
+            hub.dispatch(&mut state, actions, start);
+        }
+        assert_eq!(waiting.len(), MAX_PENDING_COMMANDS - 1);
+        assert_eq!(state.visible_notice_title(), Some("Action not sent"));
+        let typed = ClientMessage::ClientShellPaneInput {
+            pane_id: crate::tests::test_pane_id("w1:p1"),
+            events: vec![shepr_protocol::ClientPaneInputEvent::Paste("typed".into())],
+        };
+        hub.send_shown(&state, typed.clone());
+
+        let recovery = start + ENDPOINT_COMMAND_TIMEOUT / 2;
+        let _ = hub.settle_expired(&mut state, recovery);
+        assert!(hub.registry_mut().take_failures().is_empty());
+        assert!(waiting.iter().all(|id| state.has_request(id)));
+        assert_eq!(transport.take().len(), 1);
+
+        let boot = crate::tests::test_boot_id("boot-1");
+        for answered in std::iter::once(&first_id).chain(&waiting) {
+            assert!(
+                hub.complete_command(
+                    &ClientEndpointId::Local,
+                    test_generation(1),
+                    &boot,
+                    answered,
+                    Ok(EndpointReply::Done),
+                )
+                .is_some()
+            );
+            hub.dispatch(&mut state, Vec::new(), recovery);
         }
         let sent = transport.take();
-        let commands = sent
-            .iter()
-            .filter(|message| matches!(message, ClientMessage::ClientShellEndpointRequest { .. }));
-        assert_eq!(commands.count(), 1);
+        assert_eq!(sent.len(), waiting.len() + 1);
+        assert_eq!(sent.last(), Some(&typed));
     }
 
     #[test]

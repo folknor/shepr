@@ -84,7 +84,10 @@ pub(crate) fn parse_usage(body: &Value, observed_at: SystemTime) -> Option<Measu
                 _ => None,
             };
             let main = surface.is_none()
-                && matches!(kind.as_str(), SESSION_KIND | WEEKLY_KIND | LEGACY_FIVE_HOUR | LEGACY_SEVEN_DAY);
+                && matches!(
+                    kind.as_str(),
+                    SESSION_KIND | WEEKLY_KIND | LEGACY_FIVE_HOUR | LEGACY_SEVEN_DAY
+                );
             limits.push(Limit {
                 used_percent: percent(entry.get("percent")),
                 resets_at: reset(entry.get("resets_at")),
@@ -101,9 +104,10 @@ pub(crate) fn parse_usage(body: &Value, observed_at: SystemTime) -> Option<Measu
         let Some(block) = object.get(legacy).filter(|block| block.is_object()) else {
             continue;
         };
-        if limits.iter().any(|limit| {
-            limit.scope == LimitScope::Main && limit.duration == Some(duration)
-        }) {
+        if limits
+            .iter()
+            .any(|limit| limit.scope == LimitScope::Main && limit.duration == Some(duration))
+        {
             continue;
         }
         limits.push(Limit {
@@ -124,9 +128,10 @@ pub(crate) fn parse_usage(body: &Value, observed_at: SystemTime) -> Option<Measu
         let Some(block) = object.get(key).filter(|value| value.is_object()) else {
             continue;
         };
-        if limits.iter().any(|limit| {
-            limit.duration == Some(SEVEN_DAYS) && limit.scope == model
-        }) {
+        if limits
+            .iter()
+            .any(|limit| limit.duration == Some(SEVEN_DAYS) && limit.scope == model)
+        {
             continue;
         }
         limits.push(Limit {

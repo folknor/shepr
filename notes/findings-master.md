@@ -60,32 +60,6 @@ remains: an exec that fails after the ready byte still appears as an ordinary
 unsuccessful exit, and no test drives the launcher as a process.
 `crates/shepr-server/src/claude.rs` and Master's process module.
 
-## MST-101 - A deploy host written with capitals is never matched
-
-crates/shepr-config/src/projects.rs lowercases the deploy host when it reads the
-destination, while the deploy tool prints the host as it is configured. Master
-compares the two exactly in the list, the survey and the status, so a host with
-capitals in `deploy.toml` fails all three. Keeping the configured spelling in the
-destination, and lowercasing only where hosts are matched, would fix it.
-
-## MST-016 - The whole client config is reloaded and validated before every call
-
-**Hygiene hunt, master-server.**
-
-* Routes::checked loads and validates the whole live client file before each model call and each drive call, including waits. Even an unrelated key typo can break a running conversation or prevent receipt observation after sending. current erases all config diagnostics. This is an exception to the launch-only reading described in AGENTS.md. Preserve the documented changed-route refusal in docs/drive.md. Give a route owner the validated startup projection and an explicit change check, distinguish unreadable from changed, and report the offending key or location safely. Test a non-route edit, invalid edit, fleet_clients change and remap between send and wait. Rechecking labels and SSH strings also assumes stable SSH alias resolution. A change to the alias behind an unchanged string cannot be detected by Mapping. State the boundary in docs or bind a checked endpoint identity where available.
-
-## MST-018 - Each action's destination machine is enumerated in several places
-
-**Hygiene hunt, master-server.**
-
-* Routes::missing and policy::unavailable separately enumerate machine-bearing actions. One is exhaustive and one has a wildcard. missing returns no objection if OnceLock is empty. Tests that inject proposals without a model call can exercise that path. observe discovers refused labels and aliases by matching exact ssh strings only after a report arrives. labels removes refused names while missing still calls them configured. A parallel fleet list can already have contacted two labels with the same target before observe runs. Use a required pinned routes value, one exhaustive Action target accessor and a per-target refusal set. Test refusal before a second list, explicit requests, aliases and the wording given to the model. Different aliases for one server require knowledge beyond these strings.
-
-**Design hunt, master-server.**
-
-Specific decisions that deserve owners:
-
-- Which machine does an action address? routes.rs Routes::missing and policy.rs unavailable enumerate the same list, show, read, wait, project, start and prompt cases. They agree today. The latter has a wildcard so an addition can skip the refusal check. Put destination on the drive request. Keep "configured", "refused" and "preview would contact other hosts" distinct.
-
 ## MST-019 - Sibling tools inherit the environment and have no build handshake
 
 **Hygiene hunt, master-server.**
@@ -321,12 +295,6 @@ High confidence in structure. External output conventions unverified. deploy.rs 
 
 The lock inherited by the supervisor, private output file and atomically renamed exit record are a good seam. Keep them and the absence of a PID-based recovery or relaunch path. shepr-paths/src/lib.rs deploy_record, deploy_running and deploy_tail already share file conventions, but publish and observe build extension sets by hand. Give one attempt handle ownership of these names. Only expose the private read path to the local viewer.
 
-## MST-065 - Server notices are recorded as Claude's answers
-
-**Design hunt, master-server.**
-
-Deploy status, logs, completion, owner interruption and many policy refusals all become Event::Answer alongside Claude prose. model_input recovery even treats them as the same recap speaker. Give server notices and deploy outcomes distinct provenance and render only the sanitized summary. Keep private output out of both the model and transcript.
-
 ## MST-066 - Conversation coordinates are bare strings and numbers, and refusals collapse
 
 **Design hunt, master-server.**
@@ -368,57 +336,6 @@ Deploy status, logs, completion, owner interruption and many policy refusals all
 *Move the order and pane proof into existing shared APIs*
 
 High confidence. The GUI poll and shepr-web/master.rs handle infer Owner at the sent revision or two events later for Held. TUI Follow::held adds two. This agrees with the current server's Held, choice, Owner sequence. That sequence belongs to shepr-server/app/master/mod.rs. Return an order identity with the mutation and associate the later owner and explicit open request with it. Keep the right to follow in the submitting view only. A transcript reader must never acquire it merely by reading that identity.
-
-## MST-068 - Each client decides on its own which report proves an open pane
-
-**Hygiene hunt, web-chat.**
-
-- shepr-client master_pane.rs MasterPane::report and probe already own the
-  evidence test for native clients. master.rs render prunes Action by string
-  keys, app.js followRequest reinterprets adjacent events, fleet.js open
-  converts evidence and fleet.rs link reconstructs ObserverAction. Differences
-  include testing error truthiness versus field presence, selecting an
-  existing agent by truthy boot_id versus action kind, and exact machine
-  lookup versus the TUI's ASCII-insensitive endpoint lookup. Missing boot on
-  a Show with a submission could take the start branch. This is a shape
-  difference, not a demonstrated server output. Preserve the live observer
-  check in shepr-server server/headless/endpoint_requests.rs. Produce a typed
-  candidate from MasterPane in Rust, including across page boundaries, and
-  share probe construction. Compare all clients on malformed, failed, stale
-  and valid start/show pairs.
-
-**Hygiene hunt, window.**
-
-- **Two implementations of live pane verification.** master/jump.rs live_link launches sibling shepr drive read with Command::output, re-reading client.toml via src/cli/drive.rs and src/cli/fleet.rs. It depends on the install directory, fresh config and a second connection. No GUI budget bounds child runtime, stdout, stderr or concurrent stale clicks. visit discards stale results but does not cancel the work. sidebar.rs OPEN_PANE_TIMEOUT starts only after that check. Spawn, parse, nonzero exit and identity mismatch become false. shepr-client/master_pane.rs already has probe and shell/master/follow.rs sends a bounded ObserverAction::Follow on the existing connection. Expose that through WindowSession, sharing one check for manual and automatic visits with a deadline covering probe and frame. Test config edits after window launch, a stalled probe, repeated clicks, lost connection, changed origin and same pane ID on a replacement boot. Keep receipt waits separate.
-- **The two follow policies differ beyond transport.** master/jump.rs requested requires the last Owner index and searches only the current recent page. shepr-client/shell/master/follow.rs candidate explicitly rejects a later Held or NewSession as well. Those events need not create an Owner. GUI visit checks navigation and the machine target on return but does not recheck turn evidence after the probe. A later session boundary or a long turn pushing the pair out of Recent can change the answer. GUI compares labels exactly, while the TUI target lookup and sidebar.rs master_target use case-insensitive matching. Conditional on accepted labels and polling races. Extract a common turn-bound candidate with explicit invalidation rules. Test a new session during probe, a later held order, mixed case and a report outside the latest page. The shared MasterPane::report and matches already protect several identity fields.
-
-**Design hunt, web-chat.**
-
-*Follow entitlement, report interpretation and live verification*
-
-High confidence. Three distinct questions currently meet in app.js followRequest.
-
-- Which report is a candidate? app.js followRequest, shepr-gui/src/master/jump.rs Chat::requested and shepr-client/src/shell/master/follow.rs Follow::candidate each look for Running Show or Start with show followed by Report. The native clients use shepr-client/src/master_pane.rs MasterPane::report. The phone reconstructs that function in JS, fleet.js open picks the evidence kind by truthiness of boot_id, and fleet.rs link picks it by field presence. Web rejects a truthy error, MasterPane rejects any error field. Web prefers started even for Show, where MasterPane reads output. These distinctions matter for malformed or evolving reports. The ordinary successful cases agree.
-- Does this agent still exist? fleet.rs link independently builds the same ObserverAction::Follow as MasterPane::probe, which is crate-private. master_pane.rs itself represents existing evidence as an optional pair of strings, parses the agent back through JSON and carries origin separately. Use an enum for a started submission with nonempty origin or an existing agent with boot, agent and optional origin. Give MasterPane a shared candidate constructor and a public probe operation. Generate the candidate in Rust, retaining the preceding event across page boundaries. Carry a typed candidate or socket-local reference through the browser. Keep the separate live check in shepr-server/src/server/headless/endpoint_requests.rs observe_pane. Checking drive evidence and taking the first frame in one turn is valuable. Keep receipt waits independent.
-
-**Design hunt, window.**
-
-master/jump.rs live_link starts sibling shepr drive read, buffers stdout with output(), parses JSON and calls shepr-client/master_pane.rs MasterPane::matches. Every error becomes false. OPEN_PANE_TIMEOUT starts only after that process returns. Cancellation invalidates the callback but does not stop that work. The TUI already uses MasterPane::probe and ObserverAction::Follow. shepr-server/server/headless/endpoint_requests.rs checks live drive_read evidence and can pin a runtime. The phone builds its own evidence in assets/app.js followRequest, assets/fleet.js and shepr-web/fleet.rs. GUI matches checks boot, machine, pane, origin and existing agent. The server compares launch, origin and optional agent against a routed pane. Those checks serve the same identity question through different encodings.
-
-Expose a narrow verify-follow request on a normal fleet connection, with a typed existing-agent or started-submission proof and a typed failure. WindowSession::observe in shepr-client/client_loop/window.rs currently requires observer mode and MasterPane::probe is crate-private. Simply calling observe from the GUI would fail. Share the server check without giving a surface session general observer input or fetching terminal text for a yes/no result. Route replies through session.rs with cancellation and a deadline covering verification too. Keep the snapshot and paired-frame checks. They establish different facts.
-
-**Design hunt, tui-shell.**
-
-*Share the evidence for following a Master order*
-
-High confidence in duplication and a revalidation gap. Medium confidence that a different candidate can replace one during a live check.
-
-- shell/master/input.rs submit arms Follow with a conversation String and revision usize. shell/master/mod.rs receive checks the submitted text and follow.rs held adds two to find the eventual owner. shepr-gui/src/master/mod.rs poll independently uses index + 2 for Held. shepr-server/src/app/master/mod.rs Session records Continued or NewSession before Owner. A change in event placement has three owners.
-- shell/master/follow.rs candidate and shepr-gui/src/master/jump.rs requested separately scan adjacent Running and Report events for Show or Start with show set. Both then use master_pane.rs MasterPane::report. The TUI uses the page plus a Turns check when the order is off-page. The window uses the last turn index. The TUI drops follow beyond 8192 events, while GUI poll chunks turn queries. The TUI matches destination labels ignoring ASCII case and GUI visit uses equality. I did not establish whether mixed-case labels reach both.
-- Probe in follow.rs stores a location, request ID, deadline and Option<bool>. After a successful check while chat.ready was false, follow_master accepts any subsequent Some(Ok(_)) candidate and opens the old location. It does not compare the candidate with the one probed. A sliding page can lose a pair. I did not establish whether two eligible pairs can occur in one turn. Even a disappearing pair deserves an explicit obsolete outcome.
-- master_pane.rs represents a started launch and a shown agent with origin: Option<String> and existing: Option<(String, String)>. probe converts the latter agent string through JSON, while matches compares JSON strings. The meaning of missing origin depends on the other field.
-
-Give shepr-client a shared, single-use follow state issued only by an acknowledged Say. Bind it to a conversation, owner event and exact report identity. Prefer an explicit owner reference from the server for held orders. Share candidate selection and the typed evidence for Started versus Existing, with boot, agent and submission parsed at the boundary. A successful live check should authorize only that candidate. Keep the TUI observer transport, GUI live lookup, client-specific interruption controls and independent receipt waits separate. No poll, history view or session choice alone should mint the capability. Extend shell/master/tests.rs a_live_agent_check_can_finish_between_status_and_a_receipt with a changed page and a missing or changed candidate.
 
 ## MST-069 - The window and server both know which transcript events form one action
 

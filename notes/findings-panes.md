@@ -79,18 +79,6 @@ one is not known.
 
 24. **Shutdown flush diagnostics lose the client.** headless/lifecycle.rs queue_shutdown_flushes collects barriers from clients.values(), losing ids. await_shutdown_flushes has only a generic debug line for an abandoned barrier and a shared timeout warning without remaining count or client. The stop answer timeout debug text is also duplicated in release_socket_after_save_observed and server/server/headless.rs. Carry ids with barriers and use one stop-answer drain helper for normal, early and bootstrap exits. Test a closed writer next to a stalled one. Keep the existing shared deadline.
 
-## PAN-035 - PATH means different things within one launch
-
-**Hygiene hunt, panes-persist.**
-
-26. **PATH has distinct meanings even within one launch.** PTY/command.rs launch_spec splits the inherited PATH, skips relative and empty directories and joins each absolute directory to the agent name. For the absolute Claude launcher supplied by app/drive.rs, join produces the same absolute path for every entry and no candidate at all without an absolute PATH entry. server/claude.rs exec separately searches absolute entries plus HOME/.local/bin. shepr-config/src/shell.rs resolves relative and empty entries against the supplied cwd. These differences can make a configured shell valid while a direct launch fails before exec. Resolve absolute executables exactly once independently of PATH, model bare-name search policies explicitly and test absent, empty, relative-only and mixed PATH. Keep any filesystem checks off the pane-launching event loop.
-
-## PAN-036 - Whether a launch needs its directory is decided three times
-
-**Hygiene hunt, panes-persist.**
-
-28. **Cwd strictness has three writers.** mux/pane/launch.rs pane_shell_command_builder and pane/runtime/spawn.rs PaneLauncher::shell_command both apply LaunchKind::requires_cwd. The builder's only production use constructs Fresh, so its strict arm is exercised by fixtures rather than the actual restored launch path. PTY/command.rs agent independently calls require_cwd even for Fresh. Keep that strict agent behavior. Use one typed launch specification determining executable, resume identity and cwd requirement, and have fixtures drive it. Test fresh shell fallback, restored, resume and drive refusal in one matrix.
-
 ## PAN-037 - The home fallback depends on a hidden account lookup
 
 **Hygiene hunt, panes-persist.**
@@ -156,12 +144,6 @@ one is not known.
 **Hygiene hunt, panes-persist.**
 
 46. **Search can chase a moving end.** mux/pane/terminal/backend.rs search_text_window recomputes end on every SCAN_CHUNK_ROWS pass. A continuous producer can move it ahead between holds. app/api/panes/copy.rs handle_pane_copy_search runs this synchronously, caps query and returned matches and checks history origin only after completion. The builder in pane/terminal/text.rs can retain a long soft-wrapped line across chunks, and scan_line can process that entire line under the core lock. Pin an initial end and bound total work and line storage, returning an incomplete result after invalidation or exhaustion. Test a producer advancing history between every chunk and a single wrapped line spanning many chunks. This is a possible starvation path, not a measured hang.
-
-## PAN-053 - Selection reads hold the lock and lose errors
-
-**Hygiene hunt, panes-persist.**
-
-47. **Selection has different lock and error behavior.** mux/pane/terminal/backend.rs extract_selection holds the terminal lock for the whole range. pane/terminal/helpers.rs terminal_extract_selection converts read_text_screen errors to None, indistinguishable from an evicted endpoint or poisoned lock in app/api/panes/copy.rs pane_selection_text. detection_text similarly falls back to an empty string on failed reads. Use bounded reads with explicit unavailable, changed and oversized outcomes, and preserve failure causes through the endpoint. Test long selections, eviction and broken-core behavior. I did not audit the emulator's own read limits.
 
 ## PAN-054 - Reported and saved directories accept different names
 

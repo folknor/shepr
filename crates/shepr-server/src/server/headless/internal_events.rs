@@ -43,7 +43,7 @@ impl HeadlessServer {
             projection_changed,
         } = self.app.prepare_pane_exit(death);
         match prepared.into_ready() {
-            Ok(ready) => self.finish_pane_exit(ready) || projection_changed,
+            Ok(ready) => self.finish_pane_exit(&ready) || projection_changed,
             Err(held) => {
                 self.pending_checkpointed_pane_exits.push_back(held);
                 projection_changed
@@ -63,11 +63,11 @@ impl HeadlessServer {
             self.pending_checkpointed_pane_exits.push_back(held);
             return false;
         }
-        self.finish_pane_exit(held.into_prepared())
+        self.finish_pane_exit(&held.into_prepared())
     }
 
-    fn finish_pane_exit(&mut self, prepared: app::PreparedPaneExit) -> bool {
-        if !self.app.handle_prepared_pane_exit(&prepared) {
+    fn finish_pane_exit(&mut self, prepared: &app::PreparedPaneExit) -> bool {
+        if !self.app.handle_prepared_pane_exit(prepared) {
             return false;
         }
         self.immediate_pty_sources_dirty = true;

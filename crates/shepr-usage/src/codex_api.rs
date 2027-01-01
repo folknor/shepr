@@ -137,7 +137,12 @@ mod tests {
     #[test]
     fn a_body_with_nothing_recognizable_is_a_failure() {
         let mut plan = serde_json::json!({"plan_type": "pro"});
-        assert!(parse_usage(&plan, UNIX_EPOCH).expect("withdrawal").limits.is_empty());
+        assert!(
+            parse_usage(&plan, UNIX_EPOCH)
+                .expect("withdrawal")
+                .limits
+                .is_empty()
+        );
         plan["additional_rate_limits"] = serde_json::json!([{}]);
         assert!(parse_usage(&plan, UNIX_EPOCH).is_none());
         assert_eq!(parse_usage(&serde_json::json!({}), UNIX_EPOCH), None);

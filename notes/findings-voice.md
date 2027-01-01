@@ -18,14 +18,6 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## VOX-100 - Hold-to-talk to Master ignores Settings and login prompts
-
-With Master as the target, hold-to-talk in shepr-gui/src/voice/hold.rs is
-refused while the command menu, the usage card or the microphone picker is open,
-but not while Settings or a login prompt is. The other voice paths ask the
-window's single owner of input. Whether the difference is intended is not known.
-Found by reading, not observed.
-
 ## VOX-058 - The speech model repeats a sentence on some alignments
 
 The recorded sentence of the window harness can come out twice in one result.
@@ -245,6 +237,13 @@ The cost is visible in three paths.
 Use a GUI-owned coordinator with a recording identity, input origin (wake, modifier gesture, bound key, latched or toggle), pinned destination, preview and phase. Model release as a transition that freezes the client veto. Keep cancellation terminal. Move a completed recording into a FIFO of pending deliveries with its own original, correction status and recovery outcome. Pass text by value into delivery. Keep visual state such as the meter only for visible capture. Preserve the existing Arc identity or use a typed id, and distinguish a listener lifetime from a recording control. Avoid minting a fake query id of zero for a skipped correction.
 
 Use a pure event reducer with effects for worker commands, name requests, dispatch and notices. Test the cross product that the current local tests miss, especially release A, start B, late cancel A, failed B, out-of-order names replies, dialog transitions and owner input during finalization. Keep the audio FIFO in Listening::complete and the GUI FIFO for network replies. They order different operations.
+
+## VOX-101 - Taking the microphone lease does file work on the window's thread
+
+Preferences are now saved by a background writer. The lease that keeps two
+programs off one microphone still creates its directory and takes its lock on the
+calling thread, so a slow state mount could stall the window.
+`crates/shepr-gui/src/voice`. Found by reading, not observed.
 
 # How each report spells its paths
 

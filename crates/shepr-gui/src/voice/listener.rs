@@ -49,12 +49,7 @@ impl Choices {
         let (device, english) = preferences::load(store);
         Self::speech(device, english, store, None)
     }
-    fn speech(
-        device: Device,
-        english: bool,
-        store: &mut Store,
-        fallback: Option<&Self>,
-    ) -> Self {
+    fn speech(device: Device, english: bool, store: &mut Store, fallback: Option<&Self>) -> Self {
         let mut c = Self {
             model: "nb-whisper-small-q5_0.bin".into(),
             word: String::new(),
@@ -68,33 +63,31 @@ impl Choices {
         // choice. The rows before it win, as they did when phrases could
         // still clash. Name it, since the next save writes the list without.
         let mut ignored = Vec::new();
-        if let Some((model, word, cutoff, pane, rows)) = store.read(
-            Key::Speech,
-            |b| {
-                let mut data: (String, String, u8, bool, Vec<Row>) =
-                    serde_json::from_slice(b).ok()?;
-                if !filename(&data.0, ".bin")
-                    || !(data.1.is_empty() || filename(&data.1, ".onnx"))
-                    || !(1..=100).contains(&data.2)
+        if let Some((model, word, cutoff, pane, rows)) = store.read(Key::Speech, |b| {
+            let mut data: (String, String, u8, bool, Vec<Row>) = serde_json::from_slice(b).ok()?;
+            if !filename(&data.0, ".bin")
+                || !(data.1.is_empty() || filename(&data.1, ".onnx"))
+                || !(1..=100).contains(&data.2)
+            {
+                return None;
+            }
+            for row in std::mem::take(&mut data.4) {
+                data.4.push(row);
+                if let Err(why) = phrases(&data.4)
+                    && let Some((_, text, ..)) = data.4.pop()
                 {
-                    return None;
+                    ignored.push(format!("Ignored the saved phrase {text:?}. {why}"));
                 }
-                for row in std::mem::take(&mut data.4) {
-                    data.4.push(row);
-                    if let Err(why) = phrases(&data.4)
-                        && let Some((_, text, ..)) = data.4.pop()
-                    {
-                        ignored.push(format!("Ignored the saved phrase {text:?}. {why}"));
-                    }
-                }
-                Some(data)
-            },
-        ) {
+            }
+            Some(data)
+        }) {
             (c.model, c.word, c.cutoff, c.pane, c.rows) = (model, word, cutoff, pane, rows);
         } else if let Some(previous) = fallback {
             return previous.clone();
         }
-        store.problems.extend(ignored.into_iter().map(|e| (Key::Speech, e)));
+        store
+            .problems
+            .extend(ignored.into_iter().map(|e| (Key::Speech, e)));
         c
     }
     fn save(&self, previous: &Self, store: &mut Store) -> io::Result<()> {
@@ -102,12 +95,7 @@ impl Choices {
         let _guard = acquire_flock_lock(&store.root.join("speech.lock"), LockWait::UntilFree)?;
         // The live setup must keep the values its engine was prepared with.
         // Merge only on disk, using the last choices displayed in this window.
-        let mut current = Self::speech(
-            self.device.clone(),
-            self.english,
-            store,
-            Some(previous),
-        );
+        let mut current = Self::speech(self.device.clone(), self.english, store, Some(previous));
         if self.model != previous.model {
             current.model.clone_from(&self.model);
         }
@@ -351,7 +339,8 @@ impl Listener {
     }
 
     pub(super) fn load(store: &mut Store) -> Self {
-        let enabled = store.read(Key::Listening, |b| serde_json::from_slice(b).ok())
+        let enabled = store
+            .read(Key::Listening, |b| serde_json::from_slice(b).ok())
             .unwrap_or(false);
         Self {
             enabled,
@@ -1058,7 +1047,9 @@ impl Dictation {
 
     pub(super) fn save_choices(&self, previous: Choices, writer: &Writer) {
         let choices = self.choices.clone();
-        writer.submit(Key::Speech, None, move |store| choices.save(&previous, store));
+        writer.submit(Key::Speech, None, move |store| {
+            choices.save(&previous, store)
+        });
     }
 }
 
@@ -1110,23 +1101,26 @@ mod tests {
         let path = store.root.join(Key::Listening.name());
         let mut listener = Listener::load(&mut store);
         let (writer, mut reports, worker) = Writer::start(store)?;
-        let mut receive = |listener: &mut Listener| {
-            let saved = reports.blocking_recv().expect("save report");
+        let mut receive = |listener: &mut Listener| -> io::Result<()> {
+            let saved = reports
+                .blocking_recv()
+                .ok_or_else(|| io::Error::other("missing report"))?;
             listener.saved(saved.key, saved.listening, saved.result);
+            Ok(())
         };
         listener.remember(true, &writer);
-        receive(&mut listener);
+        receive(&mut listener)?;
         std::fs::remove_file(&path)?;
         std::fs::create_dir(&path)?;
         listener.remember(false, &writer);
-        receive(&mut listener);
+        receive(&mut listener)?;
         listener.error.clear();
         listener.saved(Key::Names, None, Ok(()));
         assert!(!listener.enabled && listener.persisted);
         assert!(listener.save_errors[&Key::Listening].contains("On"));
         std::fs::remove_dir(path)?;
         listener.remember(false, &writer);
-        receive(&mut listener);
+        receive(&mut listener)?;
         assert!(!listener.persisted && listener.save_errors.is_empty());
         writer.finish(worker).map_err(io::Error::other)?;
         Ok(())
@@ -1268,7 +1262,9 @@ mod tests {
         drop(lock(&store.root)?);
         assert!(!Listener::load(&mut store).enabled);
         for on in [true, false] {
-            store.write(Key::Listening, on.to_string().as_bytes()).map_err(|e| e.to_string())?;
+            store
+                .write(Key::Listening, on.to_string().as_bytes())
+                .map_err(|e| e.to_string())?;
             assert_eq!(Listener::load(&mut store).enabled, on);
         }
         let mut c = Choices::load(&mut store);
@@ -1279,7 +1275,9 @@ mod tests {
         assert_eq!(Choices::load(&mut store).rows, c.rows);
         let mut other = original.clone();
         other.pane = true;
-        other.save(&original, &mut store).map_err(|e| e.to_string())?;
+        other
+            .save(&original, &mut store)
+            .map_err(|e| e.to_string())?;
         let merged = Choices::load(&mut store);
         assert!(merged.pane);
         assert_eq!(merged.rows, c.rows);

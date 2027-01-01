@@ -27,9 +27,8 @@ impl Names {
         // One bad row must not cost the owner the rest of the list. Name it,
         // since the next save writes the list without it.
         let mut ignored = Vec::new();
-        let (enabled, words) = store.read(
-            Key::Names,
-            |b| {
+        let (enabled, words) = store
+            .read(Key::Names, |b| {
                 let (enabled, rows): (bool, Vec<serde_json::Value>) =
                     serde_json::from_slice(b).ok()?;
                 let mut set = names::TriggerSet::default();
@@ -49,10 +48,11 @@ impl Names {
                     }
                 }
                 Some((enabled, words))
-            },
-        )
-        .unwrap_or_else(|| (true, names::triggers()));
-        store.problems.extend(ignored.into_iter().map(|e| (Key::Names, e)));
+            })
+            .unwrap_or_else(|| (true, names::triggers()));
+        store
+            .problems
+            .extend(ignored.into_iter().map(|e| (Key::Names, e)));
         Self {
             enabled,
             words,

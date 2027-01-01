@@ -123,7 +123,9 @@ These choices live in the GUI directory under the host's client state
 directory (`$XDG_STATE_HOME/shepr-client/gui`, normally
 `~/.local/state/shepr-client/gui`, or `shepr-dev-client/gui` in development).
 Each window reads them on launch and saves only the changed value.
-Saves run in order in the background. Normal exit waits for pending saves.
+Saves run in order in the background. Normal exit waits a few seconds for
+pending saves. If the disk does not answer by then, the window says so and
+exits, and the last changes may be lost.
 Each preference must be a regular file of at most 1 MiB. Larger files
 are left in place and treated as unreadable.
 Open windows keep their own choices. For the same value, the last save

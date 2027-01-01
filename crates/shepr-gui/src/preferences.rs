@@ -1,7 +1,7 @@
 //! Read once before GPUI starts. Hand the same directory and any failed
 //! rescues to a single writer. Each edit replaces only its own file, so
 //! changing language cannot restore another window's old microphone.
-use crate::limits::PREFERENCE_BYTES;
+use crate::limits::{PREFERENCE_BYTES, PREFERENCE_DRAIN};
 use shepr_platform::publish_file::{PublishTarget, publish_private};
 use std::{
     collections::BTreeSet,
@@ -10,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
+    time::Duration,
 };
 use tokio::sync::mpsc as queue;
 
@@ -36,7 +37,7 @@ pub(crate) enum Key {
 }
 
 impl Key {
-    pub fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Font(Role::Title) => "title-font",
             Self::Font(Role::Body) => "body-font",
@@ -82,7 +83,7 @@ fn check_size(bytes: &[u8]) -> io::Result<()> {
 }
 
 impl Store {
-    pub fn new(root: PathBuf) -> Self {
+    pub(crate) fn new(root: PathBuf) -> Self {
         Self {
             root,
             problems: Vec::new(),
@@ -107,7 +108,14 @@ impl Store {
         unreachable!()
     }
 
-    pub fn read<T>(&mut self, key: Key, parse: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
+    pub(crate) fn read<T>(
+        &mut self,
+        key: Key,
+        parse: impl FnOnce(&[u8]) -> Option<T>,
+    ) -> Option<T> {
+        // The writer reads a file again before merging an edit into it. One
+        // that has been repaired since the launch may be replaced again.
+        self.blocked.remove(&key);
         let name = key.name();
         let error = match bounded(&self.root.join(name)) {
             Ok(data) => {
@@ -136,7 +144,7 @@ impl Store {
         None
     }
 
-    pub fn write(&self, key: Key, mut data: &[u8]) -> io::Result<()> {
+    pub(crate) fn write(&self, key: Key, mut data: &[u8]) -> io::Result<()> {
         if self.blocked.contains(&key) {
             return Err(io::Error::other("Unreadable preference has no backup"));
         }
@@ -184,34 +192,49 @@ pub(crate) struct Writer(mpsc::Sender<Option<Edit>>);
 
 pub(crate) type Reports = queue::UnboundedReceiver<Saved>;
 
-impl Writer {
-    #[cfg(test)]
-    pub fn disconnected() -> Self {
-        Self(mpsc::channel().0)
-    }
+/// The writer thread. Its end drops the sender of `ended`, which a join alone
+/// could not wait for with a limit.
+pub(crate) struct Worker {
+    thread: thread::JoinHandle<()>,
+    ended: mpsc::Receiver<()>,
+}
 
-    pub fn start(mut store: Store) -> io::Result<(Self, Reports, thread::JoinHandle<()>)> {
+impl Writer {
+    pub(crate) fn start(mut store: Store) -> io::Result<(Self, Reports, Worker)> {
         let (tx, rx) = mpsc::channel();
         let writer = Self(tx);
         let (reports, results) = queue::unbounded_channel();
-        let worker = thread::Builder::new().name("preferences".into()).spawn(move || {
-            while let Ok(Some(Edit { key, listening, write })) = rx.recv() {
-                let result = write(&mut store);
-                if let Err(error) = &result {
-                    shepr_platform::structured_log!(
-                        ERROR, event = client.preference, outcome = Error,
-                        file = key.name(), %error, "cannot save preference"
-                    );
+        let (running, ended) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name("preferences".into())
+            .spawn(move || {
+                let _running: mpsc::Sender<()> = running;
+                while let Ok(Some(Edit {
+                    key,
+                    listening,
+                    write,
+                })) = rx.recv()
+                {
+                    let result = write(&mut store);
+                    if let Err(error) = &result {
+                        shepr_platform::structured_log!(
+                            ERROR, event = client.preference, outcome = Error,
+                            file = key.name(), %error, "cannot save preference"
+                        );
+                    }
+                    store.problems.clear();
+                    // A closed window still needs its last edits written.
+                    let _sent = reports.send(Saved {
+                        key,
+                        listening,
+                        result,
+                    });
                 }
-                store.problems.clear();
-                // A closed window still needs its last edits written.
-                let _sent = reports.send(Saved { key, listening, result });
-            }
-        })?;
-        Ok((writer, results, worker))
+            })?;
+        Ok((writer, results, Worker { thread, ended }))
     }
 
-    pub fn submit(
+    pub(crate) fn submit(
         &self,
         key: Key,
         listening: Option<bool>,
@@ -224,14 +247,38 @@ impl Writer {
         }));
     }
 
-    pub fn save(&self, key: Key, value: String) {
+    pub(crate) fn save(&self, key: Key, value: String) {
         self.submit(key, None, move |store| store.write(key, value.as_bytes()));
     }
 
-    // The event loop may exit without dropping the window's sender.
-    pub fn finish(self, worker: thread::JoinHandle<()>) -> Result<(), String> {
+    /// Writes what is queued before the process exits. A stalled mount cannot
+    /// keep a closed window's process alive. Each save replaces its file whole,
+    /// so one left behind keeps its old value. The error goes to the owner and
+    /// not to the log, which is normally on the same mount.
+    pub(crate) fn finish(self, worker: Worker) -> Result<(), String> {
+        self.finish_within(worker, PREFERENCE_DRAIN)
+    }
+
+    fn finish_within(self, worker: Worker, limit: Duration) -> Result<(), String> {
+        // The event loop may exit without dropping the window's sender.
         let _sent = self.0.send(None);
-        worker.join().map_err(|_| "Preference writer panicked".into())
+        if worker.ended.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout) {
+            return Err(
+                "The state directory is not answering. The last changes in Settings may not be saved."
+                    .into(),
+            );
+        }
+        worker
+            .thread
+            .join()
+            .map_err(|_| "Preference writer panicked".into())
+    }
+}
+
+#[cfg(test)]
+impl Writer {
+    pub(crate) fn disconnected() -> Self {
+        Self(mpsc::channel().0)
     }
 }
 
@@ -254,7 +301,10 @@ mod tests {
                 store.problems.clear();
             }
             store.write(Key::Names, b"[true,[]]")?;
-            assert_eq!(fs::read(store.root.join(format!("names.json.damaged-{index}")))?, bytes);
+            assert_eq!(
+                fs::read(store.root.join(format!("names.json.damaged-{index}")))?,
+                bytes
+            );
         }
         assert_eq!(fs::read(store.root.join("names.json.damaged-1"))?, b"{");
         assert!(!store.root.join("names.json.damaged-3").try_exists()?);
@@ -269,7 +319,8 @@ mod tests {
         assert!(!store.root.try_exists()?);
         fs::create_dir(&store.root)?;
         let path = store.root.join("scale");
-        let socket = std::os::unix::net::UnixListener::bind(shepr_test_support::socket_route(&path))?;
+        let socket =
+            std::os::unix::net::UnixListener::bind(shepr_test_support::socket_route(&path))?;
         let large = store.root.join("names.json");
         fs::write(&large, vec![0; PREFERENCE_BYTES + 1])?;
         for key in [Key::Scale, Key::Names] {
@@ -298,11 +349,30 @@ mod tests {
         release.send(()).map_err(io::Error::other)?;
         writer.finish(worker).map_err(io::Error::other)?;
         for key in [Key::Scale, Key::Scale, Key::Vector] {
-            let saved = reports.blocking_recv().ok_or_else(|| io::Error::other("missing report"))?;
+            let saved = reports
+                .blocking_recv()
+                .ok_or_else(|| io::Error::other("missing report"))?;
             assert_eq!(saved.key, key);
             saved.result?;
         }
         assert_eq!(fs::read(scratch.path().join("scale"))?, b"120");
+        Ok(())
+    }
+
+    #[test]
+    fn a_stalled_save_cannot_hold_the_exit() -> io::Result<()> {
+        let scratch = shepr_test_support::ScratchDir::new("stalled");
+        let (writer, _reports, worker) = Writer::start(Store::new(scratch.path().to_owned()))?;
+        let (release, wait) = mpsc::channel::<()>();
+        writer.submit(Key::Scale, None, move |_| {
+            wait.recv().map_err(io::Error::other)
+        });
+        let end = writer.finish_within(worker, Duration::ZERO);
+        assert!(
+            matches!(&end, Err(e) if e.contains("may not be saved")),
+            "{end:?}"
+        );
+        drop(release);
         Ok(())
     }
 }

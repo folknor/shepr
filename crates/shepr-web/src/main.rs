@@ -210,7 +210,9 @@ async fn connection(mut socket: WebSocket, app: Arc<App>) {
             let Ok((result, next)) = tokio::task::spawn_blocking(move || {
                 let reply = master::handle(&mut follow, &instance, input, snapshot);
                 (reply, follow)
-            }).await else {
+            })
+            .await
+            else {
                 break;
             };
             follow = next;

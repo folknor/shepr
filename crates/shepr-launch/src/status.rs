@@ -131,13 +131,21 @@ pub enum ServerPresence {
 /// between the two reads as gone rather than unresponsive. A liveness probe
 /// that cannot decide is the error.
 pub fn read_server_presence_at(socket: &Path, timeout: Duration) -> io::Result<ServerPresence> {
-    // One deadline covers both liveness connects and the ping. Platform
-    // liveness takes a duration and can spend time inspecting the path
-    // before its connect starts, so check the result against our deadline.
     // clock-io-ok: the deadline bounds real socket connects and a request.
     let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "presence timeout is too large")
     })?;
+    read_timely_server_presence(socket, deadline)
+}
+
+/// One deadline covers both liveness connects and the ping. Platform liveness
+/// takes a duration and can spend time inspecting the path before its connect
+/// starts, so the result is checked against the deadline too. An absence found
+/// late is an error, since only [`ServerPresence::Gone`] permits a launch.
+pub(crate) fn read_timely_server_presence(
+    socket: &Path,
+    deadline: Instant,
+) -> io::Result<ServerPresence> {
     let presence = read_server_presence_until(socket, deadline)?;
     // clock-io-ok: a late ping cannot establish readiness for this request.
     if Instant::now() >= deadline {

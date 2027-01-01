@@ -1172,8 +1172,10 @@ from = "shepr-git"
 allow = ["shepr-core", "shepr-platform", "tracing"]
 kinds = ["normal"]
 
-# Subscription usage of the host's Claude and Codex accounts: credential
-# reads, the straumr transport, scheduling and the worker. It knows nothing of
+# Subscription usage of the host's agent accounts: credential reads for
+# Claude and Codex, the agy CLI, which signs in by itself, the straumr
+# transport, scheduling and the worker. Also the public feed of announced
+# Codex resets, which is asked without any credential. It knows nothing of
 # panes, workspaces or clients.
 [[dependency_rule]]
 name = "shepr-usage-layer"

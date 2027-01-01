@@ -24,10 +24,12 @@ when it runs over SSH (see below).
 Pane selections read live text. Switching screens, even out and back,
 resetting the terminal or rewrapping its rows clears the selection and
 search highlights. A pending read fails if the screen has been replaced
-or the requested row has left scrollback. Long copies also fail if output,
-a clear or a resize intervenes between reads. Scrolling the viewport alone
-is fine. The encoded reply must fit just under 16 MiB, including framing.
-An oversized copy fails as a whole.
+or the requested row has left scrollback. A pane that keeps printing does not
+stop a long copy, which takes the rows as they were when it began. It does
+fail if its rows are cleared or pushed out of scrollback before it reads them,
+or if the pane grows taller and pulls them back onto the screen. The encoded
+reply must fit just under 16 MiB, including framing. An oversized copy fails as
+a whole.
 
 The TUI stores copies in the background, one at a time. Your own copies are
 stored in the order you made them. Of the copies programs make, only the newest

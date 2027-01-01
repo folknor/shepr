@@ -117,7 +117,9 @@ pub enum EndpointHealth {
     /// The last poll succeeded.
     Ok,
     Throttled,
-    Failing { failure: FailureClass },
+    Failing {
+        failure: FailureClass,
+    },
 }
 
 /// Why a poll failed, without any response or error text.

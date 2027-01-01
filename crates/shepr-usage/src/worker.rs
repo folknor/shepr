@@ -1256,10 +1256,7 @@ impl Worker {
         self.sources.values().find_map(|source| {
             let credential = source.credential.as_ref()?;
             (credential.generation == generation
-                && matches!(
-                    self.availability(source, now, wall),
-                    Availability::Usable
-                ))
+                && matches!(self.availability(source, now, wall), Availability::Usable))
             .then_some(credential)
         })
     }
@@ -1483,12 +1480,7 @@ impl Worker {
                 self.invalid_headers.insert(generation, &held);
             }
             Outcome::Refused(crate::transport::Refusal::NonFixtureCredential) => {
-                self.failed(
-                    &pending.job,
-                    FailureClass::Transport,
-                    RetryAfter::None,
-                    now,
-                );
+                self.failed(&pending.job, FailureClass::Transport, RetryAfter::None, now);
             }
             // Credential-specific refusals mark that generation only, never
             // the account: another generation of it may still be fine.
@@ -1505,21 +1497,17 @@ impl Worker {
                 retry_after,
             } => {
                 let timing = self.timing;
-                self.gates
-                    .entry(pending.job.gate())
-                    .or_default()
-                    .throttled(now, &timing, retry_after);
+                self.gates.entry(pending.job.gate()).or_default().throttled(
+                    now,
+                    &timing,
+                    retry_after,
+                );
                 self.set_health(&pending.job, EndpointHealth::Throttled);
             }
             Outcome::Status {
                 status,
                 retry_after,
-            } => self.failed(
-                &pending.job,
-                FailureClass::Status(status),
-                retry_after,
-                now,
-            ),
+            } => self.failed(&pending.job, FailureClass::Status(status), retry_after, now),
             Outcome::Failed(class) | Outcome::InvalidBody(class) => {
                 self.failed(&pending.job, class, RetryAfter::None, now);
             }
@@ -1540,13 +1528,7 @@ impl Worker {
         self.collect_garbage();
     }
 
-    fn failed(
-        &mut self,
-        job: &Job,
-        failure: FailureClass,
-        hint: RetryAfter,
-        now: Instant,
-    ) {
+    fn failed(&mut self, job: &Job, failure: FailureClass, hint: RetryAfter, now: Instant) {
         let timing = self.timing;
         self.gates
             .entry(job.gate())
@@ -1637,7 +1619,11 @@ impl Worker {
                 };
                 let gate = self.gates.entry(job.gate()).or_default();
                 gate.succeeded(now, &timing, key);
-                for reset in measurement.limits.iter().filter_map(|limit| limit.resets_at) {
+                for reset in measurement
+                    .limits
+                    .iter()
+                    .filter_map(|limit| limit.resets_at)
+                {
                     if let Ok(until) = reset.duration_since(wall)
                         && let Some(at) = now.checked_add(until)
                     {

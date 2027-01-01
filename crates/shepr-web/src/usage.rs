@@ -2,7 +2,8 @@
 //! for merging stays on the host, even when several logins share a label.
 use serde_json::{Value, json};
 use shepr_client::usage::{
-    Account, CODEX_RESETS_URL, RESET_SOURCE, explanation, limit, reply_age, reset_notice, reset_visible,
+    Account, CODEX_RESETS_URL, RESET_SOURCE, explanation, limit, reply_age, reset_notice,
+    reset_visible,
 };
 use shepr_protocol::usage::{CodexReset, Health};
 
@@ -45,27 +46,38 @@ fn account(a: &Account) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shepr_protocol::usage::{Announcement, Provider, Reading, ResetCheck, ResetTime, Scope, Window};
+    use shepr_protocol::usage::{
+        Announcement, Provider, Reading, ResetCheck, ResetTime, Scope, Window,
+    };
 
     #[test]
     fn codex_reset_can_appear_and_clear_without_an_account_change() {
         let notice = CodexReset {
             check: ResetCheck::Checked,
-            announcement: Some(Announcement::Banked(
-                ResetTime::In(std::num::NonZeroU64::new(30).expect("minutes")),
-            )),
+            announcement: Some(Announcement::Banked(ResetTime::In(
+                std::num::NonZeroU64::new(30).expect("minutes"),
+            ))),
         };
         let shown = snapshot(&[], Some(notice));
         assert_eq!(
             shown["codexReset"],
             json!({"title":"Codex banked reset","when":"in 30m","source":RESET_SOURCE,"url":CODEX_RESETS_URL})
         );
-        let failed = snapshot(&[], Some(CodexReset {
-            check: ResetCheck::Failed,
-            announcement: None,
-        }));
+        let failed = snapshot(
+            &[],
+            Some(CodexReset {
+                check: ResetCheck::Failed,
+                announcement: None,
+            }),
+        );
         assert_eq!(failed["codexReset"]["when"], "Check failed");
-        let cleared = snapshot(&[], Some(CodexReset { announcement: None, ..notice }));
+        let cleared = snapshot(
+            &[],
+            Some(CodexReset {
+                announcement: None,
+                ..notice
+            }),
+        );
         assert_eq!(cleared["codexResetCheck"], "Checked");
         assert_eq!(snapshot(&[], None)["codexResetCheck"], Value::Null);
         assert_eq!(cleared["codexReset"], Value::Null);

@@ -82,7 +82,10 @@ impl ClientShellState {
                 if let Ok(Some((report, link))) = follow.candidate(chat)
                     && report == probe.report
                     && link.confirms(
-                        probe.target.endpoint.display_label(&self.config.local_label),
+                        probe
+                            .target
+                            .endpoint
+                            .display_label(&self.config.local_label),
                         probe.target.boot_id(),
                         &probe.request,
                     )

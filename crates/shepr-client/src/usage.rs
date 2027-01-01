@@ -72,11 +72,7 @@ pub(crate) fn reset_text(reset: CodexReset, width: Option<u16>) -> (&'static str
     let Some(width) = width else {
         return (title, when);
     };
-    let kind = if banked {
-        "Banked reset"
-    } else {
-        "Reset"
-    };
+    let kind = if banked { "Banked reset" } else { "Reset" };
     let full = format!("{kind} {}", when.to_ascii_lowercase());
     if full.len() <= usize::from(width) {
         return ("", full);
@@ -284,7 +280,10 @@ mod tests {
 
     #[test]
     fn announcements_win_in_either_host_order() {
-        let empty = |check| CodexReset { check, announcement: None };
+        let empty = |check| CodexReset {
+            check,
+            announcement: None,
+        };
         let failed = empty(ResetCheck::Failed);
         let pending = empty(ResetCheck::Pending);
         let clear = empty(ResetCheck::Checked);
@@ -322,7 +321,9 @@ mod tests {
                 check: ResetCheck::Checked,
                 announcement: Some(Announcement::Regular(match minutes {
                     None => ResetTime::Unspecified,
-                    Some(m) => std::num::NonZeroU64::new(m).map_or(ResetTime::Elapsed, ResetTime::In),
+                    Some(m) => {
+                        std::num::NonZeroU64::new(m).map_or(ResetTime::Elapsed, ResetTime::In)
+                    }
                 })),
             });
             assert_eq!(title, "Codex reset");

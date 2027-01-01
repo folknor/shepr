@@ -156,7 +156,9 @@ impl Desktop {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let machine = link.machine.clone();
         let pane = link.pane_id;
-        let _sent = self.actions.send(crate::Action::Verify(target.clone(), link, tx));
+        let _sent = self
+            .actions
+            .send(crate::Action::Verify(target.clone(), link, tx));
         self.master.chat.probe = Some(cx.spawn(async move |this, cx| {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             let valid = tokio::select! {
@@ -400,7 +402,12 @@ mod tests {
 
     #[test]
     fn a_session_boundary_retires_an_opening_even_without_a_new_owner() {
-        for boundary in [Event::NewSession, Event::Held { text: "later".into() }] {
+        for boundary in [
+            Event::NewSession,
+            Event::Held {
+                text: "later".into(),
+            },
+        ] {
             let mut m = issued();
             let mut read = page(existing());
             read.sent = true;
@@ -415,6 +422,27 @@ mod tests {
             assert!(m.chat.follow.is_none());
             assert_ne!(m.chat.navigation, navigation);
         }
+    }
+
+    #[test]
+    fn a_page_behind_the_summary_leaves_an_opening_to_the_next_one() {
+        let mut m = issued();
+        let mut read = page(existing());
+        read.sent = true;
+        read.order = Some(0);
+        m.update(Some("chat"), read);
+        let (order, report, _) = m.chat.requested().expect("candidate");
+        m.chat.follow = Some(Follow::Opening(order, report));
+        let mut events = existing();
+        events.push(Event::Answer {
+            text: "Done".into(),
+        });
+        let mut behind = page(events.clone());
+        behind.page.as_mut().expect("page").1.conversation.revision += 1;
+        assert!(m.update(None, behind).read_again);
+        assert!(m.chat.follow.is_some());
+        m.update(None, page(events));
+        assert!(m.chat.follow.is_some());
     }
 
     #[test]

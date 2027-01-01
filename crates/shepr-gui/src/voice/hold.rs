@@ -162,7 +162,13 @@ mod tests {
     #[test]
     fn a_cover_withholds_both_modifier_bindings() {
         for binding in [Some(true), Some(false)] {
-            for owner in [Owner::Settings, Owner::Prompt, Owner::Popup, Owner::Usage(0), Owner::Commands] {
+            for owner in [
+                Owner::Settings,
+                Owner::Prompt,
+                Owner::Popup,
+                Owner::Usage(0),
+                Owner::Commands,
+            ] {
                 assert_eq!(hold_binding(owner, false, binding), None);
             }
             assert_eq!(hold_binding(Owner::Master, true, binding), None);

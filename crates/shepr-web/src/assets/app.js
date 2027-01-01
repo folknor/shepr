@@ -103,7 +103,7 @@ function entry(event, time, revision) {
   card.className = kind;
   const titles = {owner:'You', answer:'Master', approval:'Approval required', held:'Waiting for session choice',
     running:'Attempt', report:'Result', new_session:'New session', continued:'Session continued', denied:'Denied',
-    advisory:'Notice', fault:'Error', recovered:'Recovered', compacted:'Conversation compacted'};
+    advisory:'Notice', notice:'Notice', deploy_result:'Deploy', fault:'Error', recovered:'Recovered', compacted:'Conversation compacted'};
   const when = time ? new Date(time*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}) : '';
   card.append(node('small', [titles[kind] || kind, when].filter(Boolean).join('  /  ')));
   if (action || output != null) {

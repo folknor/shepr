@@ -45,8 +45,6 @@ pub(crate) struct EndpointCommandResult {
 pub(crate) struct EndpointCommandCancellation {
     /// Commands the transport never accepted.
     pub(crate) unsent: Vec<RequestId>,
-    /// Also unsent, but the shell reports why these actions were dropped.
-    pub(crate) expired: Vec<RequestId>,
     /// Commands accepted by the writer but still awaiting a reply.
     pub(crate) possibly_sent: Vec<RequestId>,
 }
@@ -57,37 +55,6 @@ struct EndpointCommandLane {
     /// What the input behind every queued command costs (`input_bytes`).
     delayed: usize,
     in_flight: Option<InFlightCommand>,
-}
-
-impl EndpointCommandLane {
-    /// Check on timer ticks and before sending, since a reply can win the race
-    /// with the timer. Never forward a paste or key release across a lost part
-    /// of its input stream. Use the same failure policy as delayed input overflow.
-    fn expire_queued(
-        &mut self,
-        endpoint_id: &ClientEndpointId,
-        endpoints: &mut EndpointRegistry,
-        now: Instant,
-        cancelled: &mut EndpointCommandCancellation,
-    ) {
-        while let Some(queued) = self.queued.pop_front_if(|q| q.request.send_by <= now) {
-            if !queued.following.is_empty() {
-                self.delayed -= queued.following.iter().map(input_bytes).sum::<usize>();
-                if endpoints.accepts(endpoint_id, queued.generation) {
-                    endpoints.fail(
-                        endpoint_id,
-                        &std::io::Error::new(
-                            std::io::ErrorKind::ConnectionAborted,
-                            shepr_launch::EndpointFailure::backpressure(
-                                "pane input waited too long behind a command",
-                            ),
-                        ),
-                    );
-                }
-            }
-            cancelled.expired.push(queued.request.id);
-        }
-    }
 }
 
 #[derive(Default)]
@@ -187,13 +154,12 @@ impl EndpointCommands {
         let Some(lane) = self.lanes.get_mut(endpoint_id) else {
             return cancelled;
         };
-        lane.expire_queued(endpoint_id, endpoints, now, &mut cancelled);
         if lane.in_flight.is_some() {
             return cancelled;
         }
         while let Some(queued) = lane.queued.pop_front() {
             lane.delayed -= queued.following.iter().map(input_bytes).sum::<usize>();
-            let ClientShellEndpointRequest { id, command, .. } = *queued.request;
+            let ClientShellEndpointRequest { id, command } = *queued.request;
             if !endpoints.accepts(endpoint_id, queued.generation) {
                 cancelled.unsent.push(id);
                 continue;
@@ -251,27 +217,9 @@ impl EndpointCommands {
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
         self.lanes
             .values()
-            .flat_map(|lane| {
-                let reply = lane
-                    .in_flight
-                    .as_ref()
-                    .and_then(|command| command.sent_at.checked_add(ENDPOINT_COMMAND_TIMEOUT));
-                [reply, lane.queued.front().map(|q| q.request.send_by)]
-            })
-            .flatten()
+            .filter_map(|lane| lane.in_flight.as_ref())
+            .filter_map(|command| command.sent_at.checked_add(ENDPOINT_COMMAND_TIMEOUT))
             .min()
-    }
-
-    pub(super) fn expire_queued(
-        &mut self,
-        endpoints: &mut EndpointRegistry,
-        now: Instant,
-    ) -> EndpointCommandCancellation {
-        let mut cancelled = EndpointCommandCancellation::default();
-        for (id, lane) in &mut self.lanes {
-            lane.expire_queued(id, endpoints, now, &mut cancelled);
-        }
-        cancelled
     }
 
     pub(crate) fn expire(&mut self, now: Instant) -> Vec<EndpointCommandResult> {
@@ -333,7 +281,6 @@ impl EndpointCommands {
             return EndpointCommandCancellation::default();
         };
         let mut cancelled = EndpointCommandCancellation {
-            expired: Vec::new(),
             unsent: lane
                 .queued
                 .into_iter()
@@ -425,7 +372,6 @@ mod tests {
             generation: generation(position),
             boot_id,
             request: Box::new(ClientShellEndpointRequest {
-                send_by: Instant::now() + crate::limits::COMMAND_QUEUE_TIMEOUT,
                 id: request_id,
                 command: shepr_protocol::command::EndpointCommand::PaneClear(
                     shepr_protocol::command::PaneTarget {
@@ -441,7 +387,6 @@ mod tests {
         ratio: f32,
     ) -> Box<ClientShellEndpointRequest> {
         Box::new(ClientShellEndpointRequest {
-            send_by: Instant::now() + crate::limits::COMMAND_QUEUE_TIMEOUT,
             id: RequestId::allocate(),
             command: EndpointCommand::LayoutSetSplitRatio(LayoutSetSplitRatioParams {
                 workspace_id: shepr_test_fixtures::id("w1"),
@@ -557,40 +502,6 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_before_the_timer_cannot_release_expired_work_or_its_input() {
-        let transport = crate::tests::endpoints::RecordingTransport::default();
-        let mut endpoints = EndpointRegistry::new(transport.clone(), generation(1));
-        let mut commands = commands_with_in_flight();
-        let request = ratio_request(Vec::new(), 0.4);
-        let id = request.id.clone();
-        let deadline = request.send_by;
-        commands.enqueue(endpoint(), generation(1), boot_a(), request);
-        commands.send_input(
-            &endpoint(),
-            &mut endpoints,
-            ClientMessage::ClientShellPaneInput {
-                pane_id: crate::tests::test_pane_id("w1:p1"),
-                events: vec![shepr_protocol::ClientPaneInputEvent::Paste("x".into())],
-            },
-        );
-        commands
-            .receive_response(
-                &endpoint(),
-                generation(1),
-                &boot_a(),
-                &request_a(),
-                Ok(EndpointReply::Done),
-            )
-            .expect("earlier reply");
-        let cancelled = commands.send_next(&endpoint(), &mut endpoints, deadline);
-        assert_eq!(cancelled.expired, vec![id]);
-        assert!(cancelled.possibly_sent.is_empty());
-        assert!(transport.take().is_empty());
-        assert_eq!(commands.lanes[&endpoint()].delayed, 0);
-        assert_eq!(endpoints.take_failures().len(), 1);
-    }
-
-    #[test]
     fn a_split_ratio_that_later_input_observes_is_kept() {
         let transport = crate::tests::endpoints::RecordingTransport::default();
         let mut endpoints = EndpointRegistry::new(transport, generation(1));
@@ -635,7 +546,6 @@ mod tests {
         assert_eq!(
             commands.enqueue(endpoint(), generation(1), boot_a(), newer),
             EndpointCommandCancellation {
-                expired: Vec::new(),
                 unsent: vec![first_id],
                 possibly_sent: Vec::new(),
             }
@@ -869,7 +779,6 @@ mod tests {
         assert_eq!(
             commands.retire_lane(&endpoint()),
             EndpointCommandCancellation {
-                expired: Vec::new(),
                 unsent: vec![source],
                 possibly_sent: vec![request_a()],
             }
@@ -914,7 +823,6 @@ mod tests {
         assert_eq!(
             commands.disconnect(&endpoint()),
             EndpointCommandCancellation {
-                expired: Vec::new(),
                 unsent: vec![queued_a],
                 possibly_sent: vec![request_a()],
             }

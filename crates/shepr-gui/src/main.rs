@@ -130,17 +130,26 @@ impl Desktop {
         .detach();
         live::shot::listen(window, cx);
         Self::watch_layout(cx, source);
-        let Preferences { initial, problems, voice, writer, mut reports } = preferences;
+        let Preferences {
+            initial,
+            problems,
+            voice,
+            writer,
+            mut reports,
+        } = preferences;
         let meters = initial.meters.then(meters::Meters::default);
         let builds = builds::Panel::new(initial.builds);
         let settings = settings::Settings::load(cx, initial, writer, problems);
         settings.apply_text(cx);
         cx.spawn(async move |this, cx| {
             while let Some(saved) = reports.recv().await {
-                if this.update(cx, |this, cx| {
-                    this.preference_saved(saved, cx);
-                    cx.notify();
-                }).is_err() {
+                if this
+                    .update(cx, |this, cx| {
+                        this.preference_saved(saved, cx);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -967,10 +976,11 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         });
         finish(worker)
     });
-    // Drain edits even if the session failed. A slow state directory must
-    // not hold up the Close above.
-    writer.finish(saves)?;
+    // Drain edits even if the session failed, whose error matters more. A slow
+    // state directory must not hold up the Close above.
+    let saved = writer.finish(saves);
     sessions?;
+    saved?;
     Ok(std::process::ExitCode::SUCCESS)
 }
 

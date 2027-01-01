@@ -376,11 +376,7 @@ impl RemoteSsh {
 
     /// Receipt waiting adds to the SSH round trip. Reject overflow before
     /// starting a command whose delivery could then be uncertain.
-    pub(crate) fn drive_output(
-        &self,
-        script: &PosixScript,
-        wait: Duration,
-    ) -> io::Result<Output> {
+    pub(crate) fn drive_output(&self, script: &PosixScript, wait: Duration) -> io::Result<Output> {
         // clock-io-ok: drive supplies its own receipt lifetime.
         let deadline = drive_deadline(Instant::now(), wait)?;
         self.sh_output_until(script, deadline, false)

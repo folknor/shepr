@@ -327,7 +327,12 @@ fn two_directories_with_one_codex_account_share_one_account_and_one_gate() {
 
     let snapshot = wait_for(&worker, "both sources on one account", |snapshot| {
         snapshot.accounts.len() == 1
-            && snapshot.sources.iter().filter(|s| s.account.is_some()).count() == 2
+            && snapshot
+                .sources
+                .iter()
+                .filter(|s| s.account.is_some())
+                .count()
+                == 2
             && snapshot.accounts[0].measurement.is_some()
     });
     assert_eq!(snapshot.sources.len(), 2);
@@ -804,12 +809,10 @@ fn throttled_profile_is_visible_before_the_account_is_known() {
     worker.set_sources(vec![claude.clone()]);
     worker.set_active(true);
     let snapshot = wait_for(&worker, "throttled profile", |snapshot| {
-        snapshot.sources.iter().any(|source| {
-            matches!(
-                source.identity_health,
-                Some(EndpointHealth::Throttled)
-            )
-        })
+        snapshot
+            .sources
+            .iter()
+            .any(|source| matches!(source.identity_health, Some(EndpointHealth::Throttled)))
     });
     assert!(snapshot.accounts.is_empty());
     assert_eq!(io.requests().len(), 1);
@@ -970,7 +973,10 @@ fn profile_refresh_rebinds_the_login_and_schedules_the_new_account() {
         wall,
     );
     let new = account("new");
-    assert_eq!(worker.generations[&generation].identity, Identity::Known(new.clone()));
+    assert_eq!(
+        worker.generations[&generation].identity,
+        Identity::Known(new.clone())
+    );
     assert!(worker.accounts[&new].measurement.is_none());
     assert_eq!(
         worker.gate(&GateKey::Profile(new)).and_then(Gate::due_at),

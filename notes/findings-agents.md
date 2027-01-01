@@ -230,18 +230,6 @@ Use one literal asset declaration generating include_str! calls, target inventor
 
 The same pattern applies one layer lower. shepr-agent/src/lib.rs declares Agent, ordered `AGENTS`, IntegrationTarget, its inverse agent(), source() and exhaustive last-variant checks. The inverse is guarded at compile time and I found no disagreement. Generate the enum and inverse from descriptor rows, retaining explicit source strings such as shepr:agy. Keep exact source parsing separate from executable normalization and config aliases. Move installer-only event names, matchers and action rows into integration where registration and generation consume them, after checking other consumers. Keep authority, replacement and resume policy in agent.
 
-## AGT-071 - Git answers are built in two places and lose causes
-
-**Design hunt, agents-host.**
-
-*The cache and the fresh computation both define a Git answer. High confidence*
-
-shepr-git/src/status.rs GitStatusCacheEntry::snapshot maps a miss to OutsideRepository or ReadFailed from repo_root and read_errors, and maps a hit to a branch and optional counts. git_status_snapshot constructs those same answers inline for failed discovery, failed fingerprint, reused hit and fresh hit. All paths I traced agree today. Each returns a snapshot plus an optional cache entry even though these branches all produce an entry. refresh.rs compute_refresh distributes the snapshot while separately committing the entry.
-
-Make the result one entry and derive the snapshot once. Give misses an explicit cause and preserve identity.rs BranchName through GitBranch::Named rather than converting to unrestricted String. Distinguish the grouping key from the current repository verdict. git_status_discovery can assign Outside to an unreadable cwd, and refresh may reread a previously outside path after a repository appeared. Avoid treating the key as proof of absence. Keep periodic rediscovery and checkout grouping. The generic worker has a sensible boundary with the server.
-
-Related diagnostic loss in runner.rs run_git_with_program_and_clock turns ChildEnd::Exhausted into Spawn(WouldBlock) and Overflowed into Process(InvalidData). GitIoError in lib.rs retains only kind and errno, so even the explanatory text can disappear on conversion. Keep capacity and output-limit variants through GitCommandError and GitReadError. Test distinct deduplication for a full budget, failed exec and oversized output. parse_git_ahead_behind_output also accepts stray trailing fields, a small mismatch with InvalidOutput.
-
 ## AGT-072 - Child output streams are told apart by position
 
 **Design hunt, agents-host.**

@@ -2,10 +2,13 @@ use std::path::Path;
 
 use shepr_paths::AppPaths;
 
-use super::validated::{validate_client, validate_server};
+use super::validated::{
+    machine_label_diagnostics, resolve_local_label, split_fleet, validate_client, validate_server,
+};
 use super::{
     ClientConfig, ConfigDiagnostic, ConfigKeyPath, ConfigKeyPathSegment, ConfigProvenance,
-    ServerConfig, ValidatedClientConfig, ValidatedServerConfig,
+    LocalConfig, MachineLabel, ServerConfig, SshTarget, ValidatedClientConfig,
+    ValidatedServerConfig,
 };
 
 /// Strip the single UTF-8 byte-order mark TOML tolerates at the very start of
@@ -282,6 +285,61 @@ pub fn load_server_validated(
     Document::<ServerConfig>::read(&path, &other_file)
         .and_then(|document| document.validate_server(paths))
         .map_err(|diagnostics| in_file(diagnostics, &path))
+}
+
+/// The SSH routes in a `client.toml`, for a server that sends drives itself.
+/// Only the fields that decide a destination are read, by the rules the client's
+/// own launch uses. So a file whose keys or palette fail a launch still routes,
+/// and an edit to those between two loads leaves the values equal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetRoutes {
+    pub local: MachineLabel,
+    /// In config order, without this host's own entry. Empty when
+    /// `fleet_clients` leaves this host out.
+    pub machines: Vec<FleetRoute>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct FleetRoute {
+    pub label: MachineLabel,
+    pub ssh: SshTarget,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct RoutingDocument {
+    local: LocalConfig,
+    fleet_clients: Option<Vec<MachineLabel>>,
+    machines: Vec<FleetRoute>,
+}
+
+impl FleetRoutes {
+    /// The diagnostic never quotes a value other than a machine's label.
+    pub fn load(path: &Path) -> Result<Self, ConfigDiagnostic> {
+        let content = read_optional_config(path)
+            .map_err(|error| ConfigDiagnostic::read(error.to_string()))?
+            .unwrap_or_default();
+        let RoutingDocument {
+            local,
+            fleet_clients,
+            machines,
+        } = toml::from_str(&content).map_err(|error| syntax_failure(&content, &error))?;
+        let local = resolve_local_label(&local)?;
+        if let Some(duplicate) =
+            machine_label_diagnostics(machines.iter().map(|machine| &machine.label))
+                .into_iter()
+                .next()
+        {
+            return Err(duplicate);
+        }
+        let (_, machines) = split_fleet(
+            machines,
+            |machine| &machine.label,
+            &local,
+            fleet_clients.as_deref(),
+        );
+        Ok(Self { local, machines })
+    }
 }
 
 fn config_paths_unresolved() -> Vec<ConfigDiagnostic> {
@@ -786,6 +844,43 @@ palette = "green"
         assert_eq!(desk.machines()[0].label.as_str(), "edge");
         assert!(client_from_str(&shared.replace("DESK", " ")).is_err());
         assert!(client_from_str(&shared.replace("green", "invalid")).is_err());
+    }
+
+    #[test]
+    fn fleet_routes_are_the_machines_a_client_reaches() {
+        let _env = shepr_test_support::IsolatedEnv::new();
+        let dir = shepr_test_support::ScratchDir::new("fleet-routes");
+        let path = dir.join("routes.toml");
+        let machine = |label: &str| {
+            format!("[[machines]]\nlabel='{label}'\nssh='to-{label}'\npalette='blue'\n")
+        };
+        for head in [
+            "",
+            "\u{feff}[local]\nlabel='desk'\n",
+            "fleet_clients=['DESK']\n[local]\nlabel='desk'\n",
+            "fleet_clients=['gpu']\n[local]\nlabel='desk'\n",
+            "fleet_clients=[]\n[local]\nlabel='desk'\n",
+        ] {
+            let source = format!("{head}{}{}", machine("Desk"), machine("gpu"));
+            std::fs::write(&path, &source).expect("config");
+            let client = client_from_str(&normalize_utf8_bom(&source)).expect("client");
+            let expected = FleetRoutes {
+                local: client.local_label().clone(),
+                machines: client
+                    .machines()
+                    .iter()
+                    .map(|machine| FleetRoute {
+                        label: machine.label.clone(),
+                        ssh: machine.ssh.clone(),
+                    })
+                    .collect(),
+            };
+            assert_eq!(FleetRoutes::load(&path), Ok(expected), "{source}");
+        }
+        let repeated = format!("{}{}", machine("gpu"), machine("GPU"));
+        std::fs::write(&path, &repeated).expect("config");
+        assert!(client_from_str(&repeated).is_err());
+        assert!(FleetRoutes::load(&path).is_err());
     }
 
     /// The local server is named by `local.label`, or by this host's short

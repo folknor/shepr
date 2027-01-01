@@ -445,15 +445,14 @@ fn wait_for_stopped_server(
         timeout,
         socket: socket_path.to_path_buf(),
     };
-    let confirm = |expected: &BootId, end| {
-        match wait_until_boot_stops(socket_path, expected, end)? {
-            BootStopWait::Gone => Ok(()),
-            BootStopWait::Changed(actual_boot_id) => Err(ServerStopError::OccupantChanged {
-                expected_boot_id: expected.clone(),
-                actual_boot_id,
-            }),
-            BootStopWait::TimedOut => Err(timed_out()),
-        }
+    let confirm = |expected: &BootId, end| match wait_until_boot_stops(socket_path, expected, end)?
+    {
+        BootStopWait::Gone => Ok(()),
+        BootStopWait::Changed(actual_boot_id) => Err(ServerStopError::OccupantChanged {
+            expected_boot_id: expected.clone(),
+            actual_boot_id,
+        }),
+        BootStopWait::TimedOut => Err(timed_out()),
     };
     if let Some(expected) = expected_boot_id {
         confirm(expected, deadline)?;
@@ -627,10 +626,12 @@ fn probe_boot(
             // Even the final probe must distinguish a stale socket from a
             // regular file (both can refuse connect) or a new listener.
             let remaining = probe_deadline.saturating_duration_since(stop_now());
-            let stopped = server_socket_is_stopped_within(socket_path, remaining)
-                .map_err(|source| ServerStopError::Io {
-                    context: "could not check whether the server stopped".to_owned(),
-                    source,
+            let stopped =
+                server_socket_is_stopped_within(socket_path, remaining).map_err(|source| {
+                    ServerStopError::Io {
+                        context: "could not check whether the server stopped".to_owned(),
+                        source,
+                    }
                 })?;
             if stopped && stop_now() < probe_deadline {
                 Ok(BootProbe::Gone)
@@ -673,13 +674,14 @@ fn wait_for_lease_release_or_new_boot(
         deadline,
         LeaseWait::Held,
         || {
-            let free = data_dir_lease_is_free(lease_path).map_err(|source| ServerStopError::Io {
-                context: format!(
-                    "could not check whether the server released {}",
-                    lease_path.display()
-                ),
-                source,
-            })?;
+            let free =
+                data_dir_lease_is_free(lease_path).map_err(|source| ServerStopError::Io {
+                    context: format!(
+                        "could not check whether the server released {}",
+                        lease_path.display()
+                    ),
+                    source,
+                })?;
             if free {
                 return Ok(Some(LeaseWait::Released));
             }

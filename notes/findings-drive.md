@@ -158,26 +158,6 @@ Test the state machine with sequences of observations, replacements, closure and
 
 - Catalog::load, resolve and deployments separately construct Programs, Programs/PROJECT and Programs/deploy/deploy.toml. cowbell assumes Programs/cowbell/cowbell.toml and rebases a host user under /home by stripping /home/<default user>. A root elsewhere with a users override returns unknown, a matching prefix on a host whose actual home is elsewhere can predict the wrong directory. Unvalidated absolute user strings can replace the join base. registered rejects dollars in a plain absolute path but accepts ~/a/$OTHER or ${HOME}/$OTHER as literal tails. These are layout and grammar assumptions. Centralize paths and supported expansion, refuse unsupported remappings with a reason, and fixture nonstandard homes, alternate roots, double slashes, literal dollars and mixed expansion. I did not check cowbell's own grammar.
 
-## DRV-035 - Unknown catalog sources are free strings that also control profiles
-
-**Hygiene hunt, drive-api.**
-
-- catalog read<T> maps all IO, decoding and TOML errors to None. unknown is a Vec<String> mixing registry labels, "deploy target" and CLI-created "home". inventory and effective_profiles both search for the exact string "hrafnar" to disable profiles. A single invalid hrafnar project name added via add can therefore suppress unrelated profiles. Unknown names can repeat without identifying the affected entry. Return typed source states and sanitized path/category, never TOML lines. Test a bad unrelated project, unreadable layer, conflict and missing registry independently.
-
-**Design hunt, drive-api.**
-
-*Separate catalog evidence, lookup and prediction*
-
-High confidence. config/projects.rs is a registry reader, host selector, conflict resolver, deploy destination sanitizer, layer loader, workspace glob expander, binary predictor and installed-file observer. Its public Catalog is also the remote report. Unknown source names are strings. Catalog::inventory, effective_profiles and server/server/headless/names.rs Index construction each search for the exact string "hrafnar" to decide whether global profiles are trustworthy. They agree today. A diagnostic spelling is a control input. Catalog::cowbell mutates machines and fleet before validating all machines and the local root. Failure can leave a partial distribution alongside an unknown marker.
-
-Give each reader a typed partial result and source-specific diagnostics. Merge into a project index with explicit resolved, invalid and conflicting paths. Record registry availability as data with a single profiles_available decision. Distinguish missing, non-directory, inaccessible and present. Catalog::load maps non-directory and missing to Some(false), while src/cli/drive/project.rs directory fails on a non-directory and reports false for missing. Preserve the extra information and let listing and preview choose their presentations. Rechecking metadata near preview is sensible. Derive one serializable projection that keeps raw deployment destinations and TOML diagnostics private.
-
-## DRV-036 - Private deployment names use an unstable hash and can leak elsewhere
-
-**Hygiene hunt, drive-api.**
-
-- Deployment::target uses a dot as the privacy boundary and DefaultHasher for history identifiers. An undotted host goes through as an alias and a dotted alias is hidden. The hash algorithm is not pinned across toolchain updates. A literal alias shaped like a private identifier shares that namespace. Catalog::hrafnar and cowbell put raw machine names in machines and fleet, so the masking applies only to the deploy field, not all occurrences of a host. Use a stable versioned mapping with distinct alias/private forms and test the whole serialized projection with the same dotted host in both registries. This is a possible disclosure route, not evidence of any real address in chat.
-
 ## DRV-037 - Preview trusts the caller's cowbell and compares little evidence
 
 **Hygiene hunt, drive-api.**
@@ -287,6 +267,12 @@ Put conversion from Pong to an answering state and ServerIdentity in shepr-api. 
 **Hygiene hunt, drive-api.**
 
 - src/cli/man.rs repeats the topic roster, names, summaries, include paths and test document_path. every_user_manual_is_available_as_a_man_topic already checks content and coverage. Its top-level reference scan and CONTRIBUTOR_ONLY list mean a new contributor reference requires a manual test change. Generate the topic operations from one declaration and check coverage against docs alone. src/cli/man/render.rs render_table and pad count Unicode scalars, as do fleet::render_rows_with_width and stop_everywhere's separate width pass. Wide and combining text can misalign. Use a shared terminal column measure where such text is supported, with wide and combining fixtures. I did not establish that current validated machine labels allow either.
+
+## DRV-100 - An unreadable project registry does not say why
+
+Catalog problems are typed per source and project. What remains: the bounded
+reader in crates/shepr-config/src/io.rs folds a read error, a wrong file type, an
+oversized file and bad text into one unavailable answer.
 
 # How each report spells its paths
 

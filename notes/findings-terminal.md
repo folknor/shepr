@@ -18,12 +18,6 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## TRM-015 - A width workaround has outlived its reason
-
-**Hygiene hunt, terminal.**
-
-- **The extra width path has outlived its premise.** shepr-vt/src/handler.rs input_halfwidth_voiced_mark prints a space and edits the grid because its comment says U+FF9E and U+FF9F have width zero. The single locked unicode-width version is 0.2.3. Its tests/tests.rs and shepr-term/src/width.rs document the one-column result. alacritty_terminal Term::input uses that character width. shepr-term also overrides the scalar width and exposes three names for the same string measurement (text_width, unicode_grapheme_width, standard_grapheme_width). In shepr-mux/src/pane/terminal/helpers.rs normalized_buffer_symbol, exceptions for a narrow single mark and a wide kana plus mark sit behind an actual-versus-expected mismatch that ordinary examples no longer reach. Remove the substitution and obsolete exceptions after comparing direct Term input and shepr over the whole accepted kana range, insert mode, character sets and wrapping. Keep the genuine grid-versus-grapheme distinction for emoji. High confidence on the obsolete premise, no claim of equivalence for every terminal state.
-
 ## TRM-016 - The adapter copies private details of its dependencies
 
 **Hygiene hunt, terminal.**

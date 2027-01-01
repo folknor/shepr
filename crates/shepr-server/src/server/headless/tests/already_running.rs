@@ -76,7 +76,7 @@ fn already_running_subprocess_entry_point() {
 
     let ready = std::sync::Arc::new(AtomicBool::new(false));
     let reported = std::sync::Arc::clone(&ready);
-    let error = run_server(&config, &paths, move |_| {
+    let error = run_server(&config, move |_| {
         reported.store(true, Ordering::Relaxed);
     })
     .expect_err("a server holding the socket refuses the second");
@@ -114,7 +114,7 @@ fn refuse_a_held_data_dir_lease() {
 
     let ready = std::sync::Arc::new(AtomicBool::new(false));
     let reported = std::sync::Arc::clone(&ready);
-    let error = run_server(&config, &paths, move |_| {
+    let error = run_server(&config, move |_| {
         reported.store(true, Ordering::Relaxed);
     })
     .expect_err("a server holding the data-directory lease refuses the second");

@@ -310,13 +310,17 @@ async fn poll(
         && command != Command::Status
     {
         let order = match &command {
-            Command::Say { id, revision, text, .. } => Some((id, *revision, text)),
+            Command::Say {
+                id, revision, text, ..
+            } => Some((id, *revision, text)),
             _ => None,
         };
         match route.send(&command).await {
             Ok(reply) => {
                 out.sent = true;
-                if let (Some((id, revision, text)), ResponseResult::MasterPage(page)) = (order, reply) {
+                if let (Some((id, revision, text)), ResponseResult::MasterPage(page)) =
+                    (order, reply)
+                {
                     out.order = jump::Link::acknowledged(id, revision, text, &page);
                 }
             }
@@ -478,7 +482,11 @@ impl Master {
                 changed |= t.page(end, page);
             }
         }
-        t.recheck_jump();
+        // A page behind the summary cannot judge a jump already opening.
+        // The read that follows at once brings the one that can.
+        if !read_again {
+            t.recheck_jump();
+        }
         Refresh {
             changed,
             read_again,

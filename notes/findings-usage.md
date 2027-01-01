@@ -18,15 +18,6 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## USE-043 - The reset announcement hides why there is none
-
-The tracker in shepr-usage/src/codex_resets.rs answers nothing for no
-announcement, a failed fetch and no result yet alike, and the wire still says
-banked or optional minutes instead of a typed state. Encoding a failure as a
-value would hide another host's announcement, so the check's status has to travel
-apart from the announcement: shepr-protocol/src/usage.rs, its projection.rs and
-wire tests, and the choice between hosts in `shepr-client`.
-
 ## USE-026 - Usage worker failures lack direct tests
 
 The end of the scheduler and failed starts are now reported. What remains:
@@ -237,26 +228,6 @@ In shepr-usage/src/codex_api.rs and model.rs a group has two optional windows. w
 
 Move the stream decoder beside the Claude endpoint decoder, retaining a distinct partial reply update keyed by generation and period. Keep replacement of whole endpoint samples distinct from independent reply expiry. Give each adapter one conversion to a normalized window with allowlisted scope, optional duration, optional remaining percent, absolute reset and observation source. Iterate that collection for follow-up scheduling and projection. An unknown period stays unknown. Keep raw model names, metered features and provider text inside the adapters. If two additional groups have identical periods, both currently render as the same Other label and can generate indistinguishable warnings. A per-sample ordinal could distinguish them without forwarding provider text or inventing a durable identity.
 
-## USE-038 - The worker keeps facts no consumer reads
-
-**Hygiene hunt, usage.**
-
-- model.rs and the worker maintain Plan, credential plan hints, profile metadata and health,
-  Claude is_active, Codex reached_type, allowed, limit_reached and strings for additional
-  groups. Production projection reads none of those values except the main/additional
-  distinction. Tests assert several parsed values, and equality can cause new revisions, but no
-  display or Master decision consumes them. FailureClass::Dns has a server match and no
-  constructor in transport::failure. Remove unused facts or give them an explicit consumer. Keep
-  profile identity refresh, the Codex plan-only shape check and any needed group presence
-  checks. Do not convert an unused verdict to a percent. A private worker model and a
-  production-consumer check would expose new unused fields. Review public exports manually since
-  ordinary dead-code lints miss them. Usage lib.rs and the brokkr layer description also omit
-  agy and the separate public feed.
-
-**Design hunt, usage.**
-
-Shrink the worker's public output with this change. model.rs Plan, ClaudeLimit.is_active, CodexGroup.allowed/limit_reached, CodexMeasurement.reached_type, the raw additional group strings, AccountView.profile and much of the source graph are carried through publication with no corresponding display consumer. The only production importer is the server. Preserve shape recognition (including a plan-only Codex withdrawal), profile identity refresh, scheduling and useful diagnostics. Drop unused metadata from the published model and avoid collecting facts used only by tests. Move response-shape tests to the adapters and test the small projection separately. The server's usage_projection_uses_real_duration_relative_reset_and_whitelisted_data currently builds most of a provider response by hand.
-
 ## USE-039 - Window and account counts have no limit
 
 **Hygiene hunt, usage.**
@@ -271,20 +242,6 @@ Shrink the worker's public output with this change. model.rs Plan, ClaudeLimit.i
   Set explicit per-sample and aggregate budgets with visible omission or unknown status, and
   test serialized maximum orders, repeated low windows and large DOM input. I did not measure
   actual endpoint sizes.
-
-## USE-040 - Reply limits from one event can be read half updated
-
-**Hygiene hunt, usage.**
-
-- ReplyLimits::record and windows lock the vector separately for each period and each read. A
-  projection between inserts can see one new and one old window from the same unified event. The
-  per-window updates are intentional for partial replies. Apply each event atomically under one
-  short lock and test a two-window update with a concurrent reader. Poison recovery currently
-  accepts partial state. The capacity uses server limits.rs MASTER_ACTIVE * 2, the only
-  production use of MASTER_ACTIVE. It limits entries, not complete generations, so partial
-  updates can evict one window of another token. Name the actual budget and test eviction. The
-  cloned cache is supplied by master/mod.rs master_request, which silently creates an unobserved
-  default cache if usage is absent. Make a disabled sink explicit.
 
 ## USE-044 - Readings sent with an order may differ from the last frame
 

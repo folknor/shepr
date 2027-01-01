@@ -47,14 +47,19 @@ impl MasterPane {
     }
 
     pub fn boundary(event: &Event) -> bool {
-        matches!(event, Event::Owner { .. } | Event::Held { .. } | Event::NewSession)
+        matches!(
+            event,
+            Event::Owner { .. } | Event::Held { .. } | Event::NewSession
+        )
     }
 
     /// The first explicit open consumes the opportunity even if it failed.
     /// A manual visit can also use a Start without show.
     pub fn pair(action: &Action, event: &Event) -> Result<Option<Self>, &'static str> {
-        if !matches!(action, Action::Show { .. } | Action::Start { show: true, .. })
-            || !matches!(event, Event::Report { .. })
+        if !matches!(
+            action,
+            Action::Show { .. } | Action::Start { show: true, .. }
+        ) || !matches!(event, Event::Report { .. })
         {
             return Ok(None);
         }
@@ -144,7 +149,9 @@ mod tests {
                 revision: 5,
                 state: State::Idle,
             },
-            events: vec![Event::Held { text: "show".into() }],
+            events: vec![Event::Held {
+                text: "show".into(),
+            }],
             times: vec![None],
             draft: String::new(),
         };
@@ -152,7 +159,9 @@ mod tests {
         assert_eq!(MasterPane::acknowledged("chat", 5, "show", &page), None);
         assert_eq!(MasterPane::acknowledged("other", 4, "show", &page), None);
         assert_eq!(MasterPane::acknowledged("chat", 4, "another", &page), None);
-        page.events[0] = Event::Owner { text: "show".into() };
+        page.events[0] = Event::Owner {
+            text: "show".into(),
+        };
         assert_eq!(MasterPane::acknowledged("chat", 4, "show", &page), Some(4));
     }
 

@@ -771,7 +771,10 @@ fn programs(root: &Path, home: &Path) -> Option<BTreeMap<String, Observation>> {
         packages.insert(root.to_owned(), (name, targets));
     }
     for dir in paths {
-        packages.insert(dir.clone(), bins(&dir, read(&dir.join("Cargo.toml")).ok()?)?);
+        packages.insert(
+            dir.clone(),
+            bins(&dir, read(&dir.join("Cargo.toml")).ok()?)?,
+        );
     }
     packages.retain(|_, (_, v)| !v.is_empty());
     let mut selected: BTreeSet<_> = sel.install.into_iter().collect();

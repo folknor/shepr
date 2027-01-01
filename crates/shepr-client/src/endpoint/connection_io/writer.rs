@@ -760,7 +760,6 @@ mod tests {
                 generation,
                 crate::tests::test_boot_id("boot"),
                 Box::new(crate::shell::ClientShellEndpointRequest {
-                    send_by: Instant::now() + crate::limits::COMMAND_QUEUE_TIMEOUT,
                     id: id.clone(),
                     command: EndpointCommand::WorkspaceRename(WorkspaceRenameParams {
                         workspace_id: shepr_test_fixtures::id("w1"),

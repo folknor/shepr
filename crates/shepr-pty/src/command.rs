@@ -509,10 +509,16 @@ mod tests {
             }
             cmd.agent("/chosen/agent", vec![]);
             let spec = cmd.launch_spec(None).expect("absolute launch");
-            assert_eq!(spec.programs, [CString::new("/chosen/agent").expect("path")]);
+            assert_eq!(
+                spec.programs,
+                [CString::new("/chosen/agent").expect("path")]
+            );
             assert_eq!(spec.argv, spec.programs);
             cmd.agent("agent", vec![]);
-            assert_eq!(cmd.launch_spec(None).is_ok(), path == Some("/a::relative:/b"));
+            assert_eq!(
+                cmd.launch_spec(None).is_ok(),
+                path == Some("/a::relative:/b")
+            );
         }
     }
 

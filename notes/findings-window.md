@@ -18,12 +18,6 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## WIN-034 - The log name and preference keys are still spelled by hand
-
-Layout files and their history now have one owner. What remains: the log
-basename in shepr-gui/src/main.rs, and the preference keys that Settings and
-voice each spell as strings.
-
 ## WIN-079 - The first typed non-ASCII letter is sometimes lost in the harness
 
 In the private window harness the first `æ` typed by `xdotool type` was sometimes
@@ -231,16 +225,6 @@ Define typed native and transcript actions in the binding vocabulary, parse TOML
 **Hygiene hunt, window.**
 
 - **Font coverage and failures are inferred.** settings/mod.rs fixed samples M, i, W, 0, space and dot at 32 px with exact advance equality. A partially proportional face can pass, or a missing glyph can exclude a family. terminal.rs Grid::new silently substitutes a 0.6 advance, snapped uses 1.4 line height, and Tile::glyphs drops every paint result. Tile::layout reshapes bundled substitutions using the originally selected face, including the emoji face. A missing symbol can stay missing on a minimal host. Centralize metrics and fallback selection with explicit final bundled face, test a sparse and a proportional face, and count or rate-limit rendering failures without logging glyph text. Actual platform fallback is unverified.
-
-## WIN-056 - Window settings use the voice preference store
-
-**Hygiene hunt, window.**
-
-- **Settings storage crosses the wrong boundary.** settings/mod.rs imports voice::preferences for all font sizes, families and flags, including vector-text and meters. The helper resolves paths and creates the directory on every read, uses unrestricted fs::read and writes synchronously via publish_private. A malformed large preference or slow state mount can block Desktop construction or an input handler. Flag keys are repeated for load and save. Errors are retired by substring matching human text with contains(key). Move the common preference store above both features, inject its root, use typed keys with bounded regular-file readers and keyed errors, and serialize saves away from the UI. Test independent bad values, special files, overlapping saves and preservation of unrelated errors. The documented per-preference fallback is intentional.
-
-**Design hunt, window.**
-
-High confidence. settings/mod.rs imports voice::preferences for font families, sizes, vector text and meters. Role::file uses a boolean for size versus family. save_flag and set_font clear old problems by substring search over rendered errors. Extract a window preference store with typed keys and keyed problems, retaining requested versus fallback faces and the incremental terminal font scan. Let voice consume that store. main.rs also constructs voice::Root around Desktop. The application composition root belongs with window startup. I did not review the voice implementation.
 
 ## WIN-057 - Meter labels can overstate their data
 

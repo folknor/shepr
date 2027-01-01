@@ -363,7 +363,10 @@ mod tests {
         std::fs::write(cwd.join(".git"), "invalid").expect("invalid marker");
         let failed = refresher.refresh(vec![target(1, cwd.clone(), None)], &progress);
         assert_eq!(failed.statuses[0].status.key, key);
-        assert_eq!(failed.statuses[0].status.branch, crate::GitBranch::ReadFailed);
+        assert_eq!(
+            failed.statuses[0].status.branch,
+            crate::GitBranch::ReadFailed
+        );
         assert!(!failed.new_read_errors.is_empty());
 
         std::fs::remove_file(cwd.join(".git")).expect("remove marker");
@@ -374,7 +377,10 @@ mod tests {
         assert_eq!(retry.statuses[0].status.branch.as_deref(), Some("main"));
 
         let fresh = refresher.refresh(vec![target(1, cwd, None)], &progress);
-        assert!(matches!(fresh.statuses[0].status.key, GitStatusKey::Checkout(_)));
+        assert!(matches!(
+            fresh.statuses[0].status.key,
+            GitStatusKey::Checkout(_)
+        ));
     }
 
     #[test]

@@ -152,7 +152,8 @@ impl Rows {
             Event::Approval { .. } => ("Approval requested", p.yellow),
             Event::Running { .. } => ("Running", p.accent),
             Event::Report { .. } => ("Result", p.subtext0),
-            Event::Advisory { .. } => ("Notice", p.yellow),
+            Event::Advisory { .. } | Event::Notice { .. } => ("Notice", p.yellow),
+            Event::DeployResult { .. } => ("Deploy", p.subtext0),
             Event::Fault { .. } => ("Error", p.red),
             Event::Continued => ("Session continued", p.subtext0),
             Event::NewSession => ("New session", p.subtext0),
@@ -202,6 +203,8 @@ impl Rows {
             Event::Owner { text }
             | Event::Held { text }
             | Event::Advisory { text }
+            | Event::Notice { text }
+            | Event::DeployResult { text }
             | Event::Fault { message: text } => {
                 self.line();
                 self.push(text, body);

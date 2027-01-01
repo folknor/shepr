@@ -19,7 +19,9 @@ impl LocationTarget {
         match self {
             Self::Machine => None,
             Self::Workspace(workspace_id) => {
-                Some(EndpointCommand::WorkspaceShow(WorkspaceTarget { workspace_id }))
+                Some(EndpointCommand::WorkspaceShow(WorkspaceTarget {
+                    workspace_id,
+                }))
             }
             Self::Pane(pane_id) => Some(EndpointCommand::PaneShow(PaneTarget { pane_id })),
         }

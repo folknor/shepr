@@ -157,12 +157,6 @@ pub(super) struct Dictation {
 }
 
 impl Dictation {
-    #[cfg(test)]
-    pub(crate) fn test_new() -> Self {
-        let scratch = shepr_test_support::ScratchDir::new("voice");
-        Self::new(&mut Store::new(scratch.path().to_owned()))
-    }
-
     pub(super) fn new(store: &mut Store) -> Self {
         let choices = listener::Choices::load(store);
         let device = choices.device.clone();
@@ -446,17 +440,25 @@ impl Desktop {
         let v = &mut self.voice;
         if mic {
             let device = v.device.clone();
-            self.settings.writer.submit(Key::Microphone, None, move |store| {
-                preferences::save_device(store, &device)
-            });
+            self.settings
+                .writer
+                .submit(Key::Microphone, None, move |store| {
+                    preferences::save_device(store, &device)
+                });
         } else {
-            self.settings.writer.save(Key::Language, v.language().into());
+            self.settings
+                .writer
+                .save(Key::Language, v.language().into());
             v.notify_briefly(format!("Dictation language: {}", v.language()), cx);
         }
     }
 
     pub(super) fn voice_saved(&mut self, saved: Saved, cx: &mut Context<'_, Self>) {
-        let Saved { key, listening, result } = saved;
+        let Saved {
+            key,
+            listening,
+            result,
+        } = saved;
         let v = &mut self.voice;
         v.listener.saved(key, listening, result);
         if let Some(error) = v.listener.save_errors.get(&key).cloned() {
@@ -1001,6 +1003,14 @@ impl Desktop {
         } else {
             root
         }
+    }
+}
+
+#[cfg(test)]
+impl Dictation {
+    pub(crate) fn test_new() -> Self {
+        let scratch = shepr_test_support::ScratchDir::new("voice");
+        Self::new(&mut Store::new(scratch.path().to_owned()))
     }
 }
 

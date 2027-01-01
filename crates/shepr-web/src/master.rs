@@ -43,9 +43,12 @@ impl Follow {
         let Some((_, _, order)) = self.order else {
             return;
         };
-        if start != self.next || events.iter().enumerate().any(|(i, event)| {
-            start + i > order && MasterPane::boundary(event)
-        }) {
+        if start != self.next
+            || events
+                .iter()
+                .enumerate()
+                .any(|(i, event)| start + i > order && MasterPane::boundary(event))
+        {
             self.clear();
             return;
         }
@@ -188,9 +191,12 @@ fn poll(
     };
     let end = conversation.revision;
     let reset = conversation.id != id || after > end;
-    if reset || follow.order.as_ref().is_some_and(|(server, chat, _)| {
-        server != boot.as_str() || chat != id
-    }) {
+    if reset
+        || follow
+            .order
+            .as_ref()
+            .is_some_and(|(server, chat, _)| server != boot.as_str() || chat != id)
+    {
         follow.clear();
     }
     let mut result = json!({"type":"poll","orderBytes":shepr_api::MAX_MASTER_ORDER_BYTES,"orderWarning":shepr_api::schema::master::order_warning(),"conversation":conversation,"expired":runtime.expired,"held":runtime.held.is_some(),"reset":reset,"events":[],"start":if reset{0}else{after},"draft":""});
@@ -255,7 +261,9 @@ fn dispatch(follow: &mut Follow, api: &ApiClient, msg: Value, accounts: Vec<Acco
         _ => return offline(),
     };
     let cmd = match input {
-        Input::Poll { id, after } => return poll(follow, api, &boot, &id, after).unwrap_or_else(offline),
+        Input::Poll { id, after } => {
+            return poll(follow, api, &boot, &id, after).unwrap_or_else(offline);
+        }
         Input::Earlier { id, before } => {
             return match request(api, &boot, Command::Recent { id, before }) {
                 Ok(ResponseResult::MasterPage(page)) => {
@@ -287,7 +295,10 @@ fn dispatch(follow: &mut Follow, api: &ApiClient, msg: Value, accounts: Vec<Acco
         },
         Input::Interrupt { id, revision } => Command::Interrupt { id, revision },
     };
-    let order = if let Command::Say { id, revision, text, .. } = &cmd {
+    let order = if let Command::Say {
+        id, revision, text, ..
+    } = &cmd
+    {
         follow.clear();
         Some((id.clone(), *revision, text.clone()))
     } else {
@@ -321,7 +332,9 @@ mod tests {
     #[test]
     fn a_split_report_needs_the_senders_unbroken_turn() {
         let first = [
-            Event::Owner { text: "show".into() },
+            Event::Owner {
+                text: "show".into(),
+            },
             Event::Running {
                 action: Action::Show {
                     machine: "desk".into(),

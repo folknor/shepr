@@ -334,7 +334,7 @@ pub(super) fn check(
                     Event::Report { output, .. } => Some(machine_row(output, machine)),
                     _ => None,
                 })
-                .find(|row| row["machine"] == machine && row["workspaces"].is_array());
+                .find(|row| row["machine"] == *machine && row["workspaces"].is_array());
             match listing {
                 None => Some(Action::List {
                     show: false,

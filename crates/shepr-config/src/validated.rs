@@ -392,7 +392,7 @@ impl ValidatedClientUiConfig {
 /// The local server's label: `local.label`, or this host's short hostname
 /// when it is unset. A hostname that cannot be read, or is not a valid label,
 /// fails the launch with a pointer to `local.label`.
-fn resolve_local_label(
+pub(crate) fn resolve_local_label(
     local: &super::LocalConfig,
 ) -> Result<super::MachineLabel, super::ConfigDiagnostic> {
     if let Some(label) = &local.label {
@@ -416,11 +416,24 @@ fn resolve_local_label(
     })
 }
 
-/// Whether `machine` is this host's own entry: its label names the local server
-/// apart from ASCII case. One `client.toml` can then list every host and be
-/// shared by all of them; each host skips its own entry.
-fn is_local_entry(machine: &super::MachineConfig, local_label: &super::MachineLabel) -> bool {
-    local_label.same_name(&machine.label)
+/// Splits `[[machines]]` into this host's own entry and the machines it may
+/// reach. An entry whose label names the local server apart from ASCII case is
+/// this host's own, so one `client.toml` can list every host and be shared by
+/// all of them. `clients` is `fleet_clients`: a host it leaves out reaches no
+/// machine.
+pub(crate) fn split_fleet<M>(
+    machines: Vec<M>,
+    label: impl Fn(&M) -> &super::MachineLabel,
+    local_label: &super::MachineLabel,
+    clients: Option<&[super::MachineLabel]>,
+) -> (Vec<M>, Vec<M>) {
+    let (own, mut machines): (Vec<_>, Vec<_>) = machines
+        .into_iter()
+        .partition(|machine| local_label.same_name(label(machine)));
+    if clients.is_some_and(|clients| !clients.iter().any(|client| local_label.same_name(client))) {
+        machines.clear();
+    }
+    (own, machines)
 }
 
 /// One diagnostic per machine whose label an earlier entry already uses,
@@ -429,7 +442,9 @@ fn is_local_entry(machine: &super::MachineConfig, local_label: &super::MachineLa
 /// duplicate detection so two local entries cannot silently choose one
 /// palette. Blank labels and malformed SSH targets cannot reach here, as the
 /// types refuse them.
-fn machine_label_diagnostics(machines: &[super::MachineConfig]) -> Vec<super::ConfigDiagnostic> {
+pub(crate) fn machine_label_diagnostics<'a>(
+    labels: impl Iterator<Item = &'a super::MachineLabel>,
+) -> Vec<super::ConfigDiagnostic> {
     let label_path = |index: usize| {
         super::ConfigKeyPath::root()
             .key("machines")
@@ -439,13 +454,13 @@ fn machine_label_diagnostics(machines: &[super::MachineConfig]) -> Vec<super::Co
     let mut seen: std::collections::HashMap<String, (usize, &super::MachineLabel)> =
         std::collections::HashMap::new();
     let mut diagnostics = Vec::new();
-    for (index, machine) in machines.iter().enumerate() {
-        let key = machine.label.as_str().to_ascii_lowercase();
+    for (index, label) in labels.enumerate() {
+        let key = label.as_str().to_ascii_lowercase();
         let previous = seen.get(&key).copied();
         let first = match previous {
-            Some((first, label)) if label.same_name(&machine.label) => first,
+            Some((first, earlier)) if earlier.same_name(label) => first,
             _ => {
-                seen.insert(key, (index, &machine.label));
+                seen.insert(key, (index, label));
                 index
             }
         };
@@ -453,10 +468,7 @@ fn machine_label_diagnostics(machines: &[super::MachineConfig]) -> Vec<super::Co
             diagnostics.push(super::ConfigDiagnostic::validation_related(
                 label_path(index),
                 vec![label_path(first)],
-                format!(
-                    "label {:?} duplicates an earlier machine",
-                    machine.label.as_str()
-                ),
+                format!("label {:?} duplicates an earlier machine", label.as_str()),
             ));
         }
     }
@@ -517,7 +529,9 @@ pub(crate) fn validate_client(
     if let Err(diagnostic) = &local_label {
         diagnostics.push(diagnostic.clone());
     }
-    diagnostics.extend(machine_label_diagnostics(&config.machines));
+    diagnostics.extend(machine_label_diagnostics(
+        config.machines.iter().map(|machine| &machine.label),
+    ));
     if !diagnostics.is_empty() {
         return Err(diagnostics);
     }
@@ -530,19 +544,15 @@ pub(crate) fn validate_client(
     ) {
         (Some(live_keybinds), Some(sidebar_bounds), Some(sidebar_width), Ok(local_label)) => {
             // This host's own entry is dropped; its palette is the local
-            // server's hue.
-            let (own, mut machines): (Vec<_>, Vec<_>) = config
-                .machines
-                .iter()
-                .cloned()
-                .partition(|machine| is_local_entry(machine, &local_label));
-            // Resolve before any consumer can build SSH connectors, including
-            // preflight and the fleet commands. Still validate every entry.
-            if let Some(clients) = &config.fleet_clients
-                && !clients.iter().any(|label| local_label.same_name(label))
-            {
-                machines.clear();
-            }
+            // server's hue. Resolve before any consumer can build SSH
+            // connectors, including preflight and the fleet commands. Every
+            // entry was still validated.
+            let (own, machines) = split_fleet(
+                config.machines.clone(),
+                |machine| &machine.label,
+                &local_label,
+                config.fleet_clients.as_deref(),
+            );
             let local_hue = own
                 .first()
                 .map_or(super::DEFAULT_LOCAL_HUE, |machine| machine.palette);

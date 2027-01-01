@@ -376,6 +376,9 @@ impl Navigation {
                             .or_insert_with(|| super::super::markdown::parse(text))
                             .preview(),
                     ),
+                    Some(super::Event::Notice { text } | super::Event::DeployResult { text }) => {
+                        Some(preview(text))
+                    }
                     _ => None,
                 })
                 .unwrap_or_default();

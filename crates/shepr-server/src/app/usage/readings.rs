@@ -194,8 +194,12 @@ impl ReplyLimits {
         };
         let account = index.map_or(&mut fresh, |i| &mut accounts[i]);
         let mut changed = false;
-        for ((slot, (_, seconds)), sample) in account.periods.iter_mut().zip(REPLY_PERIODS).zip(samples) {
-            let Some((used, reset)) = sample else { continue };
+        for ((slot, (_, seconds)), sample) in
+            account.periods.iter_mut().zip(REPLY_PERIODS).zip(samples)
+        {
+            let Some((used, reset)) = sample else {
+                continue;
+            };
             if reset <= at || reset - at > seconds || !(0.0..=100.0).contains(&used) {
                 continue;
             }
@@ -246,8 +250,11 @@ impl ReplyLimits {
     }
 
     fn windows(&self, digest: [u8; 32], now: u64) -> Vec<Window> {
-        let Some(cache) = &self.0 else { return Vec::new() };
-        cache.live(now)
+        let Some(cache) = &self.0 else {
+            return Vec::new();
+        };
+        cache
+            .live(now)
             .iter()
             .find(|a| a.digest == digest)
             .into_iter()
@@ -269,7 +276,10 @@ impl ReplyCache {
         });
         accounts.retain_mut(|account| {
             for period in &mut account.periods {
-                if period.as_ref().is_some_and(|w| w.window.reset_at <= Some(now)) {
+                if period
+                    .as_ref()
+                    .is_some_and(|w| w.window.reset_at <= Some(now))
+                {
                     *period = None;
                 }
             }
@@ -316,9 +326,7 @@ fn failure_health(failure: FailureClass) -> Health {
         FailureClass::Timeout => Health::Timeout,
         FailureClass::Response => Health::InvalidResponse,
         FailureClass::Status(code) => Health::Http(code),
-        FailureClass::Connect | FailureClass::Tls | FailureClass::Transport => {
-            Health::Network
-        }
+        FailureClass::Connect | FailureClass::Tls | FailureClass::Transport => Health::Network,
     }
 }
 
@@ -611,16 +619,25 @@ mod tests {
         }
         let fraction = Duration::from_nanos(1);
         let (reset, next) = codex_reset(schedule, at - fraction);
-        assert_eq!(reset, Announcement::Banked(ResetTime::In(std::num::NonZeroU64::MIN)));
+        assert_eq!(
+            reset,
+            Announcement::Banked(ResetTime::In(std::num::NonZeroU64::MIN))
+        );
         assert_eq!(next, Some(fraction));
         let (reset, next) = codex_reset(schedule, at + Duration::from_secs(60));
-        assert_eq!((reset, next), (Announcement::Banked(ResetTime::Elapsed), None));
+        assert_eq!(
+            (reset, next),
+            (Announcement::Banked(ResetTime::Elapsed), None)
+        );
         let unknown = shepr_usage::codex_resets::Schedule {
             at: None,
             ..schedule
         };
         let (reset, next) = codex_reset(unknown, at);
-        assert_eq!((reset, next), (Announcement::Banked(ResetTime::Unspecified), None));
+        assert_eq!(
+            (reset, next),
+            (Announcement::Banked(ResetTime::Unspecified), None)
+        );
     }
 
     #[test]
@@ -722,7 +739,8 @@ mod tests {
         let cache = ReplyLimits::new(refresh.clone());
         let login = shepr_usage::Generation::external_claude(b"fixture");
         let digest = login.local_digest();
-        let sample = |time, used, source| cache.observe(digest, time, [Some((used, 5000)), None], source);
+        let sample =
+            |time, used, source| cache.observe(digest, time, [Some((used, 5000)), None], source);
         sample(10, 50., Observation::StatusLine);
         assert!(refresh.take());
         sample(20, 50., Observation::MasterReply);
@@ -829,13 +847,24 @@ mod tests {
     #[test]
     fn a_poisoned_batch_is_discarded_before_reuse() {
         let cache = ReplyLimits::new(Refresh::default());
-        let write = || cache.observe([1; 32], 1, [None, Some((10., 300))], Observation::StatusLine);
+        let write = || {
+            cache.observe(
+                [1; 32],
+                1,
+                [None, Some((10., 300))],
+                Observation::StatusLine,
+            );
+        };
         write();
         let accounts = &cache.0.as_ref().expect("enabled").accounts;
-        assert!(std::panic::catch_unwind(|| {
-            let _guard = accounts.lock().expect("healthy");
-            panic!("interrupted update");
-        }).is_err());
+        std::thread::scope(|scope| {
+            let interrupted = scope.spawn(|| {
+                let _guard = accounts.lock().expect("healthy");
+                panic!("interrupted update");
+            });
+            let joined: std::thread::Result<()> = interrupted.join();
+            assert!(joined.is_err());
+        });
         assert!(cache.windows([1; 32], 1).is_empty());
         write();
         assert_eq!(cache.windows([1; 32], 1).len(), 1);
@@ -845,7 +874,12 @@ mod tests {
     fn partial_updates_evict_whole_logins_and_disabled_tracking_keeps_nothing() {
         let cache = ReplyLimits::new(Refresh::default());
         let send = |sink: &ReplyLimits, id, weekly| {
-            sink.observe([id; 32], 1, [Some((10., 300)), weekly], Observation::StatusLine);
+            sink.observe(
+                [id; 32],
+                1,
+                [Some((10., 300)), weekly],
+                Observation::StatusLine,
+            );
         };
         let disabled = ReplyLimits::default();
         send(&disabled, 0, None);

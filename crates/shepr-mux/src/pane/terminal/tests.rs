@@ -4401,34 +4401,64 @@ fn drawn_rows_cannot_be_read_from_a_later_screen() {
     pane.process_pty_bytes(shepr_test_fixtures::fixed_pane_id(1), b"\x1b[?1049hsecond");
     assert_eq!(
         pane.extract_selection(scroll.screen_generation, &selection, usize::MAX),
-        Err(SelectionError::Read(TerminalCopyMotionError::ScreenReplaced))
+        Err(SelectionError::Read(
+            TerminalCopyMotionError::ScreenReplaced
+        ))
     );
 }
 
 #[test]
-fn selection_rechecks_live_rows_between_chunks() {
-    let scan = |bytes: &[u8]| {
+fn output_between_chunks_keeps_the_selection_unless_its_rows_are_lost() {
+    let lines = crate::limits::SCAN_CHUNK_ROWS * 2;
+    let scan = |disturb: &dyn Fn(&PaneTerminal)| {
         let mut terminal = shepr_vt::Terminal::new(
             shepr_core::geometry::PaneGeometry::cells_only(8, 3),
             shepr_core::scrollback::ScrollbackBudget::new(4_000_000),
         );
-        write_numbered_lines(&mut terminal, crate::limits::SCAN_CHUNK_ROWS);
+        write_numbered_lines(&mut terminal, lines);
         let generation = terminal.screen_generation();
         let pane = PaneTerminal::new(terminal);
-        let bottom = AbsRow(0).saturating_add(crate::limits::SCAN_CHUNK_ROWS);
+        let bottom = AbsRow(0).saturating_add(lines);
         let selection = shepr_vt::selection::Selection::line_range((), bottom, AbsRow(0));
-        pane.selection_with_yield(generation, &selection, usize::MAX, || {
-            pane.process_pty_bytes(shepr_test_fixtures::fixed_pane_id(1), bytes);
-        })
+        let mut holds = 1;
+        let text = pane.selection_with_yield(generation, &selection, usize::MAX, || {
+            holds += 1;
+            disturb(&pane);
+        });
+        assert_eq!(holds, 2);
+        text
     };
-    assert_eq!(scan(b"rewrite"), Err(SelectionError::Changed));
+    let write = |pane: &PaneTerminal, bytes: &[u8]| {
+        pane.process_pty_bytes(shepr_test_fixtures::fixed_pane_id(1), bytes);
+    };
+    let expected = (0..lines)
+        .map(|i| format!("{i:06}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    // More output, and edits to selected rows still on the live screen.
+    for bytes in [&b"more\r\nmore\r\nmore\r\nmore"[..], b"\x1b[H\x1b[2Kedited"] {
+        assert_eq!(
+            scan(&|pane| write(pane, bytes)).as_deref(),
+            Ok(expected.as_str())
+        );
+    }
     assert_eq!(
-        scan(b"\x1b[3J"),
-        Err(SelectionError::Read(TerminalCopyMotionError::RowUnavailable))
+        scan(&|pane| write(pane, b"\x1b[3J")),
+        Err(SelectionError::Read(
+            TerminalCopyMotionError::RowUnavailable
+        ))
     );
     assert_eq!(
-        scan(b"\x1b[?1049h\x1b[?1049l"),
-        Err(SelectionError::Read(TerminalCopyMotionError::ScreenReplaced))
+        scan(&|pane| write(pane, b"\x1b[?1049h\x1b[?1049l")),
+        Err(SelectionError::Read(
+            TerminalCopyMotionError::ScreenReplaced
+        ))
+    );
+    assert_eq!(
+        scan(&|pane| {
+            pane.resize(shepr_core::geometry::PaneGeometry::cells_only(8, 6));
+        }),
+        Err(SelectionError::Changed)
     );
 }
 
@@ -4597,7 +4627,9 @@ fn absolute_rows_survive_eviction() {
     );
     assert_eq!(
         pane.extract_selection(position.screen_generation, &gone, usize::MAX),
-        Err(SelectionError::Read(TerminalCopyMotionError::RowUnavailable))
+        Err(SelectionError::Read(
+            TerminalCopyMotionError::RowUnavailable
+        ))
     );
     let cursor = Point::new(evicted, 0);
     for motion in [

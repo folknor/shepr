@@ -183,7 +183,10 @@ impl Meters {
 impl Desktop {
     pub(super) fn toggle_meters(&mut self, cx: &mut Context<'_, Self>) {
         self.meters = self.meters.is_none().then(Meters::default);
-        self.settings.save_flag("meters", self.meters.is_some());
+        self.settings.writer.save(
+            crate::preferences::Key::Meters,
+            self.meters.is_some().to_string(),
+        );
         cx.notify();
     }
     pub(super) fn figures(&self) -> Option<String> {

@@ -122,6 +122,7 @@ pub use shepr_term::copy_motion::CopyReadError as TerminalCopyMotionError;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SelectionError {
     Read(TerminalCopyMotionError),
+    /// A resize put unread scrollback back on the editable screen.
     Changed,
     TooLarge(usize),
 }

@@ -59,13 +59,13 @@ fn idle_server_stop_subprocess_entry_point() {
     let paths = shepr_paths::AppPaths::test_at(scratch.socket_root());
     let config = shepr_config::ValidatedServerConfig::test_from_config_with_paths(
         shepr_config::ServerConfig::default(),
-        paths.clone(),
+        paths,
     );
 
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let (release, blocked) = std::sync::mpsc::channel::<()>();
     std::thread::spawn(move || {
-        let result = run_server(&config, &paths, move |ready| {
+        let result = run_server(&config, move |ready| {
             // The stop goes out once the server is up and has nothing else
             // to do, so only the stop request itself can wake its loop.
             let socket = ready.socket.clone();

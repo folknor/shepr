@@ -524,8 +524,9 @@ pub(super) async fn inspect(
     }
     let list = run(loc, "deploy", &["list"], home).await?;
     let prefix = format!("  {project} ({}) -> ", entry.kind);
-    // Deploy renders the parsed, ASCII-lowercase host in list, status
-    // and survey alike. Preserve exact checks against that resolved value.
+    // Deploy lowercases the ASCII host as it parses deploy.toml and prints
+    // only that value, here and in the status and survey headings. destination()
+    // does the same, so exact checks hold for a host written with capitals.
     let suffix = format!(" [host: {}]", entry.destination().unwrap_or_default());
     if list.code != Some(0)
         || !list
@@ -548,7 +549,7 @@ pub(super) async fn inspect(
             .then(|| status_summary(&output.out, &heading))
             .flatten()
             .unwrap_or_else(|| "The status query returned no reliable result.".into());
-        return Ok(Event::Answer {
+        return Ok(Event::DeployResult {
             text: format!("{project} on {target}.\n{report}"),
         });
     }
@@ -563,7 +564,7 @@ pub(super) async fn inspect(
         } else {
             "returned no reliable result"
         };
-        return Ok(Event::Answer {
+        return Ok(Event::DeployResult {
             text: format!("{project} on {target}. The logs query {state}."),
         });
     }
@@ -735,7 +736,7 @@ async fn observe_within(
         }
         tokio::time::sleep(DEPLOY_POLL).await;
     };
-    Event::Answer {
+    Event::DeployResult {
         text: format!("Deploy of {project} to {target} {}", outcome(code)),
     }
 }
@@ -949,10 +950,10 @@ mod tests {
         let record = dir.path().join("attempt");
         std::fs::write(record.with_extension("exit"), "private-marker").expect("exit");
         let (tx, _) = tokio::sync::watch::channel(String::new());
-        let Event::Answer { text } =
+        let Event::DeployResult { text } =
             observe_within(&record, "fern", "green", &tx, Duration::ZERO).await
         else {
-            panic!("a settled outcome is an answer");
+            panic!("a settled outcome is a deploy result");
         };
         assert!(text.contains("unknown"), "{text}");
         assert!(!text.contains("private-marker"), "{text}");
@@ -973,7 +974,7 @@ mod tests {
         let event = observe(&record, "fern", "green", &tx).await;
         assert_eq!(
             event,
-            Event::Answer {
+            Event::DeployResult {
                 text: "Deploy of fern to green ended with an error. The remote outcome is unknown.\nCheck deploy status before any further order.".into(),
             }
         );

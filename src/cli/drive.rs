@@ -687,10 +687,9 @@ fn poll(
     match result {
         ResponseResult::DriveList { workspaces } => Report::List(
             workspaces,
-            paths.home_dir().map_or_else(
-                Catalog::missing_home,
-                |home| Catalog::inventory(home.as_path()),
-            ),
+            paths.home_dir().map_or_else(Catalog::missing_home, |home| {
+                Catalog::inventory(home.as_path())
+            }),
         ),
         ResponseResult::Drive(status) => {
             if matches!(action, Action::Read(_)) {
@@ -942,7 +941,12 @@ type='rust'",
         )
         .expect("deploy");
         let catalog = json!(Catalog::inventory(&home));
-        assert!(!catalog.to_string().to_ascii_lowercase().contains("green.example"));
+        assert!(
+            !catalog
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("green.example")
+        );
         let label = "private-v1-5caa27947a6160d8";
         assert_eq!(catalog["machines"], json!([label]));
         assert_eq!(catalog["fleet"]["fern"]["checkouts"], json!([label]));

@@ -14,7 +14,7 @@ mod validated;
 
 pub use self::agent::ConfigAgent;
 pub use self::limits::{
-    DEFAULT_HEADLESS_COLS, DEFAULT_HEADLESS_ROWS, DEFAULT_SCROLLBACK_LIMIT_BYTES, MAX_CONFIG_BYTES,
+    DEFAULT_HEADLESS_COLS, DEFAULT_HEADLESS_ROWS, DEFAULT_SCROLLBACK_LIMIT_BYTES,
 };
 pub use self::machine::{
     DEFAULT_LOCAL_HUE, LocalConfig, MachineConfig, MachineLabel, MachineLabelError, SshTarget,
@@ -26,7 +26,7 @@ pub use self::machine::{
 pub use self::model::{ClientConfig, ServerConfig};
 pub use self::{
     diagnostic::{ConfigDiagnostic, ConfigDiagnosticKind, ConfigKeyPath, ConfigKeyPathSegment},
-    io::{load_client_validated, load_server_validated},
+    io::{FleetRoute, FleetRoutes, load_client_validated, load_server_validated},
     keybinding_table::HelpGroup,
     keybinds::{
         ActionKeybinds, BindingConfig, IndexedKeybind, IndexedRange, Keybinds, LiveKeybindConfig,

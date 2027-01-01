@@ -757,15 +757,6 @@ fn args(action: &Action) -> Vec<String> {
     }
 }
 
-// The deploy adapter returns only sanitized summaries for display.
-// Keep the same provenance on immediate results and resumed observation.
-pub(super) fn deploy_result(event: Event) -> Event {
-    match event {
-        Event::Answer { text } => Event::DeployResult { text },
-        other => other,
-    }
-}
-
 // Keep execution separate from the provider. Future non-drive actions
 // need an explicit route here and their own admission in policy.
 pub(super) async fn execute(
@@ -789,9 +780,7 @@ pub(super) async fn execute(
             target,
         } => {
             let home = super::deploy::home()?;
-            super::deploy::inspect(location, &home, operation, &project, &target, record)
-                .await
-                .map(deploy_result)
+            super::deploy::inspect(location, &home, operation, &project, &target, record).await
         }
         Action::Publish {
             ref project,
@@ -815,9 +804,7 @@ pub(super) async fn execute(
             .map_err(|_| io::Error::other("Deploy check timed out before launch"))??;
             match checked {
                 Event::Approval { action: reviewed } if reviewed == action => {
-                    super::deploy::publish(location, &home, project, target, progress, record)
-                        .await
-                        .map(deploy_result)
+                    super::deploy::publish(location, &home, project, target, progress, record).await
                 }
                 mut changed => {
                     if let Event::Approval {
@@ -826,7 +813,7 @@ pub(super) async fn execute(
                     {
                         steps.insert_str(0, NOTICE);
                     }
-                    Ok(deploy_result(changed))
+                    Ok(changed)
                 }
             }
         }

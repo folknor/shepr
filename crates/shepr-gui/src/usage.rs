@@ -226,8 +226,7 @@ fn summary(a: &Account, style: Style) -> Div {
 
 /// How many lines the sidebar needs.
 pub(super) fn rows(accounts: &[Account], reset: Option<CodexReset>) -> usize {
-    usize::from(reset.is_some_and(reset_visible))
-        + accounts.iter().filter(|a| a.listed()).count()
+    usize::from(reset.is_some_and(reset_visible)) + accounts.iter().filter(|a| a.listed()).count()
 }
 
 /// Whether the sidebar has anything to say. The details card opens on the full list even

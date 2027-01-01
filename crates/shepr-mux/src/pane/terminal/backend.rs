@@ -748,13 +748,6 @@ impl PaneTerminal {
             .map(|text| (revision, text))
     }
 
-    #[cfg(test)]
-    pub(super) fn detection_text(&self) -> String {
-        self.agent_detection_inputs()
-            .expect("live screen")
-            .screen_text
-    }
-
     pub(in crate::pane) fn extract_selection<P>(
         &self,
         generation: u64,
@@ -764,6 +757,11 @@ impl PaneTerminal {
         self.selection_with_yield(generation, selection, max_bytes, std::thread::yield_now)
     }
 
+    /// The selected text as it was at the first hold, even while the child
+    /// keeps printing. Only the live screen can be edited, so its part of the
+    /// selection is read at once, in the first hold, like any render. Rows in
+    /// scrollback cannot change under this generation and keep their ids, so
+    /// they are read in chunks, oldest first, before eviction reaches them.
     pub(super) fn selection_with_yield<P>(
         &self,
         generation: u64,
@@ -771,66 +769,99 @@ impl PaneTerminal {
         max_bytes: usize,
         mut between_chunks: impl FnMut(),
     ) -> Result<String, SelectionError> {
-        let (start, end) = selection.ordered_rows();
-        let lock = || {
-            let core = self.copy_core(generation)?;
-            // Preserve the more specific eviction error even after output.
-            let first = copy_row(&core.terminal, start.row)?;
-            let last = copy_row(&core.terminal, end.row)?;
-            Ok::<_, TerminalCopyMotionError>((core, first, last))
+        let read = |terminal: &shepr_vt::Terminal, from, through, rows| {
+            terminal
+                .selection_chunk(from, through, rows)
+                .map_err(|_| TerminalCopyMotionError::Unreadable)
         };
-        let (mut core, first, last) = lock()?;
-        // Live output, clears and resizes invalidate a partial copy. Scrolling
-        // the viewport leaves retained text alone and must not cancel it.
-        let sequence = core.detection_seq();
-        let cols = usize::from(core.terminal.cols()).max(1);
-        let rows = (crate::limits::SELECTION_CHUNK_CELLS / cols).clamp(1, SCAN_CHUNK_ROWS);
+        let live_top = |terminal: &shepr_vt::Terminal| {
+            terminal
+                .total_rows()
+                .saturating_sub(usize::from(terminal.rows()))
+        };
+        let (start, end) = selection.ordered_rows();
         let (left, right) = match selection.shape() {
             shepr_vt::selection::SelectionShape::Range => (start.col, end.col),
             shepr_vt::selection::SelectionShape::Lines => (0, u16::MAX),
         };
-        let mut from = Point::new(first, left);
-        let through = Point::new(last, right);
+
+        let mut core = self.copy_core(generation)?;
+        let first = copy_row(&core.terminal, start.row)?;
+        let last = copy_row(&core.terminal, end.row)?;
+        let cols = usize::from(core.terminal.cols()).max(1);
+        let chunk_rows = (crate::limits::SELECTION_CHUNK_CELLS / cols).clamp(1, SCAN_CHUNK_ROWS);
+        let live = live_top(&core.terminal);
+        let ends_live = last.0 >= live;
+        let screen_part = if ends_live {
+            let from = if first.0 >= live {
+                Point::new(first, left)
+            } else {
+                Point::new(ScreenRow(live), 0)
+            };
+            read(&core.terminal, from, Point::new(last, right), usize::MAX)?
+        } else {
+            String::new()
+        };
+        let screen_bytes = screen_part.trim_end_matches('\n').len();
+
         let mut out = String::new();
         let mut breaks = 0;
-        loop {
-            let mut chunk = core
-                .terminal
-                .selection_chunk(from, through, rows)
-                .map_err(|_| TerminalCopyMotionError::Unreadable)?;
-            drop(core);
-
-            // Grow the accumulated copy outside the lock. Trailing hard breaks
-            // cost nothing unless a later chunk supplies more content.
+        // Trailing hard breaks cost nothing unless later text follows them.
+        let mut push = |mut chunk: String, known_later: usize| {
             let len = chunk.trim_end_matches('\n').len();
             if len == 0 {
                 breaks += chunk.len();
+                return Ok(());
+            }
+            let size = out.len() + breaks + len + known_later;
+            if size > max_bytes {
+                return Err(SelectionError::TooLarge(size));
+            }
+            let trailing = chunk.len() - len;
+            chunk.truncate(len);
+            if out.is_empty() && breaks == 0 {
+                out = chunk;
             } else {
-                let size = out.len() + breaks + len;
-                if size > max_bytes {
-                    return Err(SelectionError::TooLarge(size));
+                out.extend(std::iter::repeat_n('\n', breaks));
+                out.push_str(&chunk);
+            }
+            breaks = trailing;
+            Ok(())
+        };
+
+        let mut unread = start.row;
+        let mut remaining = live.min(last.0 + 1).saturating_sub(first.0);
+        if remaining > 0 {
+            loop {
+                let from = copy_row(&core.terminal, unread)?;
+                let count = remaining.min(chunk_rows);
+                let next = from.0 + count;
+                // A taller pane pulls scrollback back onto the live screen,
+                // where the child may already have redrawn it.
+                if next > live_top(&core.terminal) {
+                    return Err(SelectionError::Changed);
                 }
-                let trailing = chunk.len() - len;
-                chunk.truncate(len);
-                if out.is_empty() && breaks == 0 {
-                    out = chunk;
+                let through = if !ends_live && count == remaining {
+                    Point::new(ScreenRow(next - 1), right)
                 } else {
-                    out.extend(std::iter::repeat_n('\n', breaks));
-                    out.push_str(&chunk);
+                    Point::new(ScreenRow(next), 0)
+                };
+                let col = if unread == start.row { left } else { 0 };
+                let chunk = read(&core.terminal, Point::new(from, col), through, count)?;
+                // Grow the accumulated copy outside the lock.
+                drop(core);
+                push(chunk, screen_bytes)?;
+                remaining -= count;
+                if remaining == 0 {
+                    break;
                 }
-                breaks = trailing;
+                unread = unread.saturating_add(count);
+                between_chunks();
+                core = self.copy_core(generation)?;
             }
-            if last.0 - from.row.0 < rows {
-                return Ok(out);
-            }
-            from = Point::new(ScreenRow(from.row.0 + rows), 0);
-            between_chunks();
-            let (next, next_first, next_last) = lock()?;
-            if next.detection_seq() != sequence || (next_first, next_last) != (first, last) {
-                return Err(SelectionError::Changed);
-            }
-            core = next;
         }
+        push(screen_part, 0)?;
+        Ok(out)
     }
 
     pub(crate) fn copy_motion(
@@ -1058,6 +1089,12 @@ fn intern_render_hyperlink(
 
 #[cfg(test)]
 impl PaneTerminal {
+    pub(super) fn detection_text(&self) -> String {
+        self.agent_detection_inputs()
+            .expect("live screen")
+            .screen_text
+    }
+
     pub(crate) fn encode_mouse_button(
         &self,
         kind: crossterm::event::MouseEventKind,

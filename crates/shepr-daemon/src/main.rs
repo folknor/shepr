@@ -113,7 +113,7 @@ fn serve(client_spawned: bool) -> ExitCode {
             eprintln!("{SERVER_BINARY_NAME}: could not detach stderr from the boot log: {error}");
         }
     };
-    match run_server(&config, config.paths(), on_ready) {
+    match run_server(&config, on_ready) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => report_server_error(&error),
     }

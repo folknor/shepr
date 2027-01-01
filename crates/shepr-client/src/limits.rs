@@ -200,9 +200,6 @@ pub(crate) const MAX_WINDOW_REQUESTS: usize = 32;
 /// Allow a burst of small actions or two frames of command and continuation data.
 pub(crate) const MAX_PENDING_COMMANDS: usize = 64;
 pub(crate) const MAX_PENDING_COMMAND_BYTES: usize = 2 * shepr_protocol::MAX_FRAME_SIZE;
-/// A stalled reply must not cause old interactive actions to run much later.
-/// Once written, the separate reply timeout applies.
-pub(crate) const COMMAND_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Timeout for a client request sent to an endpoint.
 ///

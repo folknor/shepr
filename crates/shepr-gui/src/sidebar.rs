@@ -588,7 +588,8 @@ impl Desktop {
                                 && let (Some(t), LocationTarget::Pane(pane)) = (&target, id)
                             {
                                 let navigation = this.master.navigate();
-                                let deadline = std::time::Instant::now() + crate::limits::OPEN_PANE_TIMEOUT;
+                                let deadline =
+                                    std::time::Instant::now() + crate::limits::OPEN_PANE_TIMEOUT;
                                 this.open_chat_pane(navigation, t.clone(), pane, deadline, cx);
                                 return;
                             }

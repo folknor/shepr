@@ -26,8 +26,6 @@ pub fn text_width(text: &str) -> usize {
     text.width()
 }
 
-pub use text_width as unicode_grapheme_width;
-
 /// A codepoint and any following zero-width codepoints stored in its cell.
 ///
 /// This follows per-codepoint grid widths, not Unicode grapheme clusters.

@@ -5,6 +5,7 @@ use crate::{
     Desktop,
     chrome::{self, Icon},
     limits::BUILD_TICK,
+    preferences::Key,
     sidebar::{Hint, Machine, dot, line, muted, title},
 };
 use gpui::{Context, Div, FontWeight, Pixels, div, prelude::*, px, rgb};
@@ -94,7 +95,9 @@ impl Desktop {
         // Behind Settings the column is out of sight, so this brings it forward.
         self.builds.open = self.settings.open || !self.builds.open;
         self.close_settings(cx);
-        self.settings.save_flag("builds", self.builds.open);
+        self.settings
+            .writer
+            .save(Key::Builds, self.builds.open.to_string());
         cx.notify();
     }
 

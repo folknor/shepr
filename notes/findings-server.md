@@ -111,45 +111,6 @@ both loop comparisons. I did not establish a stale mouse mode on screen.
   that existing workspaces survive an automatic creation request.
   Reachability here is source reasoning, not a compiler dead-code result.
 
-## SRV-029 - Encoder and decoder each decide what is a patch
-
-**Hygiene hunt, server-core.**
-
-* Baseline::update sends Patch whenever projection, topology and pane
-  geometry are stable. The decoder independently recognizes that exact
-  case inside the Projection branch and constructs another patch, down
-  to the same zip/filter over changed or intersected panes. Neither
-  normal producer needs that second representation. Choose a canonical
-  update kind and have projection decoding install full metadata. If
-  keeping the optimization, use one shared conversion. Compare complete
-  results and affected pane sets after both a retained update and a
-  full-render delta, including a span across a border.
-
-**Design hunt, server-core.**
-
-*Put the semantic transition between the two surface directions*
-
-High confidence. shepr-surface/decode.rs owns Baseline::update, which is
-actually the producer called from delta.rs::message. It picks compact patch
-metadata for equal projection revision, same_topology and panes_keep_geometry.
-Decoder::decode asks exactly that question again when handed projection
-metadata, to decide if it can emit a local patch. Both independently select
-changed panes by comparing metadata or testing whether any span touches
-the pane. For absent metadata SurfaceBaseline::admits_update and the compact
-decoder each derive the touched set from spans. They agree today. The
-retained server instead includes all collected source panes present in the
-recipient when it sends a change. That is a legal superset.
-
-Move Baseline, SurfaceTransition, eligibility and changed-pane selection
-into a shared surface transition module. Borrow old and new topology and
-pane slices and return either replacement or an iterator over affected
-panes. The absent-metadata case can use the old panes on both sides.
-Keep the cheap compact decoder path that never compares hyperlink tables.
-Keep SurfaceBaseline::check as independent validation of supplied spans,
-ids and hyperlinks. Revalidating a patch against the client's own baseline
-is necessary. The design problem is the independently derived answer about
-what constitutes a patch, not the number of validation calls.
-
 ## SRV-030 - Decoded surfaces are not checked for duplicate panes
 
 **Hygiene hunt, server-core.**
@@ -434,17 +395,6 @@ will consume a result.
   key and level for each case. The correct operator severity needs a
   product choice.
 
-## SRV-047 - The server takes its paths separately from its config
-
-**Hygiene hunt, server-core.**
-
-* run_server and start_server take ValidatedServerConfig and a separate
-  AppPaths. The daemon already passes config.paths(). A different caller
-  can pair settings with another socket, data directory and startup cwd.
-  Derive paths from validated config at the entry point. Tests that need
-  isolation should construct the matching config. This can be enforced
-  by the signature.
-
 ## SRV-050 - Diagnostics have no sink when the log file fails
 
 **Hygiene hunt, server-core.**
@@ -460,36 +410,6 @@ will consume a result.
   the daemon an explicit bounded fallback sink for severe diagnostics,
   including redirect failure, and test both faults with repeated panics
   and ordinary warnings. The boot log belongs to the launch path.
-
-## SRV-051 - The command table misstates which commands move focus
-
-**Design hunt, server-core.**
-
-*The command table already disagrees with the focus reducer*
-
-High confidence. EndpointCommandTraits::changes_focus in
-shepr-protocol/command.rs means the command can move the selected workspace
-or pane. PaneZoom says false. app/state/actions/pane.rs::toggle_pane_zoom
-focuses the requested pane in any multi-pane workspace. app/api/panes/geometry.rs::
-handle_pane_zoom returns navigation to its workspace on change. PaneShow and
-PaneSwap advertise the corresponding possibility. The consumer I found,
-shepr-client/shell/ledger.rs::submit, clears pending_workspace_highlight
-based on this flag. The discrepancy can leave an older optimistic highlight
-in place on submission. I did not reproduce how long it remains visible.
-
-Keep the exhaustive macro. Declare a focus capability there and generate
-distinct handler result constructors for operations that can navigate or
-focus and those that cannot. Alternatively give the client a narrower
-explicit highlight policy if that really is the only desired question.
-Correct Zoom and cover a nonfocused pane and a lone pane. Potential effects
-and actual changes are different facts. Keep the no-op behavior.
-
-The same table places server-only size policy on the wire vocabulary while
-server/headless/endpoint_requests.rs separately picks out LayoutSetSplitRatio
-and PaneResize as gestures. Those two agree with the current geometry code.
-A single server-side exhaustive mapping from app command kind to geometry
-intent would remove the possibility of a gesture without a claim, or a
-topology flag silently ignored by an earlier boolean branch.
 
 ## SRV-052 - Consequences of a change are recomputed by each caller
 
@@ -534,33 +454,6 @@ reducer for a launch seed and requests a different Git refresh. Return an
 explicit cwd change from a cwd reducer and leave the choice of launch refresh
 versus identity refresh with the source. Avoid using cache invalidation as
 evidence of a particular mutation.
-
-## SRV-053 - Admitted events are classified again at every step
-
-**Design hunt, server-core.**
-
-*Make event routing exhaustive once, after producer admission*
-
-High confidence. App::admit_event in app/events.rs checks the producer
-against the live runtime. Keep that. After admission, AdmittedPane::
-into_death separates death, server/headless/internal_events.rs handles
-clipboard, App::apply_pane_event silently returns false for those two and
-separates settlement from state events, and StateEvent::from_runtime in
-app/state/actions/events.rs repeats which three runtime variants become
-state events. The lists agree. A payload routed to the wrong consumer can
-become a silent no-op. The forwarding path even describes a source lint to
-keep calls on track.
-
-Classify into an admitted enum with Git result, clipboard, death, launch
-settlement, detector observation and cwd report. Keep the post-exit detector
-guard on detector observations alone. Give pending_checkpointed_pane_exits
-a held death plus checkpoint generation instead of a general AppEvent and
-EventOrigin::Replay. Revalidate the runtime on replay. Today the loop
-rebuilds an envelope and routes it through the entire classifier again.
-The new form makes replaying a clipboard or Git completion as a held death
-unrepresentable. Test stale producer, detector after child exit, clipboard
-to a hidden workspace and replacement during a held death together at this
-boundary.
 
 ## SRV-054 - Observer and interrupt messages can still spell invalid states
 

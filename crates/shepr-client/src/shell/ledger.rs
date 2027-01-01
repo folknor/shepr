@@ -1,6 +1,6 @@
 //! Request ownership. Work can carry typed text; log ids and kinds only.
 
-use crate::limits::{COMMAND_QUEUE_TIMEOUT, MAX_PENDING_COMMAND_BYTES, MAX_PENDING_COMMANDS};
+use crate::limits::{MAX_PENDING_COMMAND_BYTES, MAX_PENDING_COMMANDS};
 use crate::shell::copy::CopySession;
 use crate::shell::copy::keys::drop_copy_flight;
 use crate::shell::input::scroll_lanes::ScrollLanes;
@@ -39,7 +39,6 @@ pub(in crate::shell) struct Ticket(u64);
 pub(crate) struct ClientShellEndpointRequest {
     pub(crate) id: RequestId,
     pub(crate) command: EndpointCommand,
-    pub(crate) send_by: Instant,
 }
 
 impl std::fmt::Debug for ClientShellEndpointRequest {
@@ -83,7 +82,10 @@ impl Ledger {
     }
     /// Every ordinary action passes here before reaching a lane. Charge the encoded
     /// command plus any second copy of search text until answer or drop, including
-    /// coalescing. The count bounds fixed overhead even for tiny commands.
+    /// coalescing. The count bounds fixed overhead even for tiny commands. This is
+    /// the only bound on a lane behind an unanswered command: what was admitted
+    /// waits, in order with the typing behind it, since a server that stalls for
+    /// some seconds and recovers must cost the owner neither.
     fn admission_bytes(&self, command: &EndpointCommand, work: &Work) -> Option<usize> {
         if self.entries.len() >= MAX_PENDING_COMMANDS {
             return None;
@@ -195,8 +197,6 @@ pub(crate) enum DropReason {
     Interrupted,
     /// Cancelled before writer admission, so its outcome is known.
     Unsent,
-    /// The command aged out before writer admission.
-    QueueExpired,
     /// The answer came for another server boot than the request was made for.
     WrongBoot,
     /// Boot change or endpoint switch, with no interruption notice.
@@ -443,7 +443,6 @@ impl ClientShellState {
             request: Box::new(ClientShellEndpointRequest {
                 id: request_id,
                 command,
-                send_by: self.now + COMMAND_QUEUE_TIMEOUT,
             }),
         });
         Submitted::Opened
@@ -548,17 +547,6 @@ impl ClientShellState {
     }
     fn dropped_entry(&mut self, entry: Entry, reason: DropReason) -> Repaint {
         let mut repaint = Repaint::Unchanged;
-        if matches!(reason, DropReason::QueueExpired)
-            && self.push_endpoint_notice_at_boot(
-                Some(entry.boot_id.clone()),
-                ClientEndpointNoticeKind::Rejected,
-                NoticeCode::Cancelled,
-                "Action not sent",
-                "The action waited too long behind another command.",
-            )
-        {
-            repaint = Repaint::Needed;
-        }
         if matches!(reason, DropReason::Interrupted)
             && entry.work.reports_interruption()
             && self.push_endpoint_notice_at_boot(

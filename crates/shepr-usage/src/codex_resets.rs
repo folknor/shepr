@@ -423,7 +423,10 @@ mod tests {
         tracker.cache.schedule = Some(schedule);
         tracker.check = Check::Checked;
         let deadline = started + REQUEST_BUDGET;
-        assert_eq!(tracker.poll(started, true), (Check::Checked, Some(schedule)));
+        assert_eq!(
+            tracker.poll(started, true),
+            (Check::Checked, Some(schedule))
+        );
         assert_eq!(tracker.poll(deadline, true), (Check::Failed, None));
         assert!(!tracker.pending());
         let retry = tracker.gate.due_at().expect("backoff");
@@ -536,7 +539,10 @@ mod tests {
         t.accept(now, now, Ok(Cache::default()));
         assert_eq!(t.poll(now, true), (Check::Checked, None));
         t.accept(now, now, Ok(cache));
-        assert_eq!(t.poll(now + CODEX_RESETS_MIN_INTERVAL, false), (Check::Pending, None));
+        assert_eq!(
+            t.poll(now + CODEX_RESETS_MIN_INTERVAL, false),
+            (Check::Pending, None)
+        );
         assert!(!t.pending());
         assert!(t.cache.etag.is_none());
     }

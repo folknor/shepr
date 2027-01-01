@@ -111,7 +111,8 @@ impl View {
             (_, Some(_)) => return false,
             (Cursor::Open, None) => (None, ObserverAction::Read(None)),
             (Cursor::Follow(evidence), None) => {
-                return evidence.probe(self.target.boot_id(), id)
+                return evidence
+                    .probe(self.target.boot_id(), id)
                     .is_some_and(|q| session.observe(&self.target, q));
             }
             (Cursor::Pinned { runtime, revision }, None) => {

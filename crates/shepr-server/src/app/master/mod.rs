@@ -337,7 +337,7 @@ impl Service {
         self.turn.draft = Some(rx);
         self.job = Some(Box::pin(async move {
             let event = deploy::observe(&path, &project, &target, &tx).await;
-            (process::deploy_result(event), vec![])
+            (event, vec![])
         }));
     }
 

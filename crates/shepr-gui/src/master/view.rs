@@ -134,9 +134,9 @@ impl Desktop {
             .aria_disabled(target.is_none())
             .child(label)
             .when(target.is_some(), |d| {
-                d.cursor_pointer().hover(|s| s.bg(rgb(0x315660))).on_click(
-                    cx.listener(move |this, _, _, cx| this.visit(link.clone(), None, cx)),
-                )
+                d.cursor_pointer()
+                    .hover(|s| s.bg(rgb(0x315660)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.visit(link.clone(), None, cx)))
             })
     }
 
@@ -190,7 +190,11 @@ impl Desktop {
                 .nav
                 .master_target()
                 .is_some_and(|(_, local)| local)
-            && matches!(next, Some(Event::Answer { .. }))
+            // Older ledgers recorded the result of a deploy as an answer.
+            && matches!(
+                next,
+                Some(Event::DeployResult { .. } | Event::Answer { .. })
+            )
             && matches!(
                 action,
                 Action::Publish { .. }
@@ -350,10 +354,12 @@ impl Desktop {
                 );
         }
         let block = || div().flex_none().w_full().max_w(px(840.));
-        let latest = t
-            .events
-            .iter()
-            .rposition(|e| matches!(e, Event::Answer { .. }));
+        let latest = t.events.iter().rposition(|e| {
+            matches!(
+                e,
+                Event::Answer { .. } | Event::Notice { .. } | Event::DeployResult { .. }
+            )
+        });
         if let Some(event) = t.event(i) {
             let body = match event {
                 Event::NewSession | Event::Recovered => {
@@ -374,6 +380,13 @@ impl Desktop {
                 Event::Advisory { text } => muted(style)
                     .text_color(rgb(style.blocked))
                     .child(text.clone()),
+                // Server text, never Markdown: its words are not the model's.
+                Event::Notice { text } => {
+                    muted(style).child(doc.plain(i, text.clone(), &t.selection))
+                }
+                Event::DeployResult { text } => {
+                    div().child(doc.plain(i, text.clone(), &t.selection))
+                }
                 Event::Compacted => muted(style).child("Claude compacted the conversation."),
                 Event::Owner { text } => div().flex().justify_end().w_full().child(
                     div()

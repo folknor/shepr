@@ -46,7 +46,9 @@ impl std::fmt::Display for GitCommandError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Capacity => formatter.write_str("git probe budget exhausted"),
-            Self::OutputLimit => formatter.write_str("git output exceeds the per-stream byte limit"),
+            Self::OutputLimit => {
+                formatter.write_str("git output exceeds the per-stream byte limit")
+            }
             Self::Spawn(error) => write!(formatter, "could not start git: {error}"),
             Self::TimedOut => write!(formatter, "git timed out"),
             Self::Process(error) => write!(formatter, "git process failed: {error}"),

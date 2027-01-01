@@ -176,12 +176,14 @@ impl PaneRead<'_> {
             .map_err(|error| match error {
                 SelectionError::Read(error) => EndpointError::CopyRead(error),
                 SelectionError::Changed => {
-                    EndpointError::Busy("terminal changed during selection read".into())
+                    EndpointError::Busy("the pane was resized during the copy".into())
                 }
-                SelectionError::TooLarge(actual) => EndpointError::LimitExceeded(LimitExceeded::new(
-                    Limit::new(LimitKind::EndpointResponseBytes, max_bytes),
-                    actual,
-                )),
+                SelectionError::TooLarge(actual) => {
+                    EndpointError::LimitExceeded(LimitExceeded::new(
+                        Limit::new(LimitKind::EndpointResponseBytes, max_bytes),
+                        actual,
+                    ))
+                }
             })
     }
 

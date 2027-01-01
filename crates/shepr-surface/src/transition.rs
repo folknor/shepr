@@ -3,7 +3,9 @@
 //! a pane list, which may include unchanged panes. Admission checks coverage
 //! against the recipient's baseline without requiring a minimal list.
 
-use shepr_protocol::{BootId, PaneSurfaceFrame, ProjectionRevision, SurfaceRevision, SurfaceUpdate};
+use shepr_protocol::{
+    BootId, PaneSurfaceFrame, ProjectionRevision, SurfaceRevision, SurfaceUpdate,
+};
 
 /// Named revision transition prevents swapping base and next revisions at admission.
 pub(crate) struct SurfaceTransition<'a> {

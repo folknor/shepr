@@ -293,7 +293,10 @@ impl App {
                         }
                         reset
                     });
-                    CodexReset { check, announcement }
+                    CodexReset {
+                        check,
+                        announcement,
+                    }
                 });
                 let mut readings = if usage.worker.running() {
                     readings::project(&usage.latest, self.clock.wall_now, &usage.limits)

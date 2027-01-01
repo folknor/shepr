@@ -1,6 +1,6 @@
 use crate::limits::GIT_STATUS_RETRY_DELAY;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
 use super::{
@@ -75,7 +75,8 @@ impl GitStatusCacheEntry {
             fingerprint,
             ahead_behind,
             read_errors,
-        } = self else {
+        } = self
+        else {
             return None;
         };
         if fingerprint.as_ref() != current {
@@ -538,7 +539,10 @@ fn parse_git_ahead_behind_output(stdout: &str) -> Option<AheadBehind> {
     let mut parts = stdout.split_whitespace();
     let ahead = parts.next()?.parse().ok()?;
     let behind = parts.next()?.parse().ok()?;
-    parts.next().is_none().then_some(AheadBehind { ahead, behind })
+    parts
+        .next()
+        .is_none()
+        .then_some(AheadBehind { ahead, behind })
 }
 
 #[cfg(test)]
@@ -559,6 +563,7 @@ pub(super) fn git_status_fingerprint(cwd: &Path) -> Option<GitStatusFingerprint>
 mod tests {
     use super::*;
     use crate::test_support::{git_written_fixture, temp_test_dir, write_fake_tracked_repo};
+    use std::path::PathBuf;
     use std::time::Duration;
 
     #[test]
@@ -646,14 +651,19 @@ mod tests {
         };
         let mut cache = GitStatusCache::default();
         let key = GitStatusKey::Cwd(path);
-        assert_eq!(cache.apply_refresh(vec![(key.clone(), cache_entry())]), errors);
+        assert_eq!(
+            cache.apply_refresh(vec![(key.clone(), cache_entry())]),
+            errors
+        );
         assert!(cache.apply_refresh(vec![(key, cache_entry())]).is_empty());
     }
 
     #[test]
     fn named_branch_requires_a_valid_heads_ref() {
         assert_eq!(
-            GitBranch::named("topic/sub").as_ref().and_then(GitBranch::as_deref),
+            GitBranch::named("topic/sub")
+                .as_ref()
+                .and_then(GitBranch::as_deref),
             Some("topic/sub")
         );
         assert_eq!(GitBranch::named("topic/../bad"), None);
@@ -663,7 +673,10 @@ mod tests {
     fn ahead_behind_requires_exactly_two_counts() {
         assert_eq!(
             parse_git_ahead_behind_output("2\t1\n"),
-            Some(AheadBehind { ahead: 2, behind: 1 })
+            Some(AheadBehind {
+                ahead: 2,
+                behind: 1
+            })
         );
         assert_eq!(parse_git_ahead_behind_output("2 1 0"), None);
         assert_eq!(parse_git_ahead_behind_output("2"), None);
@@ -1009,10 +1022,15 @@ mod tests {
             fingerprint,
             read_errors,
             ..
-        } = &mut cached else {
+        } = &mut cached
+        else {
             panic!("the include only affects upstream discovery");
         };
-        let config = fingerprint.repository_context.config.as_mut().expect("config");
+        let config = fingerprint
+            .repository_context
+            .config
+            .as_mut()
+            .expect("config");
         config.read_at -= GIT_STATUS_RETRY_DELAY;
         assert!(!config.current());
         *read_errors = vec![GitReadError::Capacity { cwd: root.clone() }];
@@ -1020,7 +1038,10 @@ mod tests {
         let updated = git_status_entry(&root, Some(&cached), None);
         assert_eq!(updated.fingerprint(), cached.fingerprint());
         assert!(updated.fingerprint().is_some_and(|fp| {
-            fp.repository_context.config.as_ref().is_some_and(ConfigCtx::current)
+            fp.repository_context
+                .config
+                .as_ref()
+                .is_some_and(ConfigCtx::current)
         }));
         assert!(matches!(
             updated.read_errors(),

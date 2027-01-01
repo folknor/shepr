@@ -146,34 +146,6 @@ cannot print it into the preamble, and there is no other channel to the client.
   short synthetic runtime spelling for length checks, which is appropriate. Add boundary cases
   with the profile suffix that production passes.
 
-## NET-038 - The ordinary command queue has no admission bound
-
-**Hygiene hunt, client-remote.**
-
-- **The ordinary command queue has no admission bound.** E/commands.rs enqueue coalesces only
-  matching split ratios. Each lane can hold an unlimited VecDeque plus C/shell/ledger.rs
-  entries. Its 60 second deadline starts only in send_next for a single in-flight request. A
-  peer that keeps answering health while withholding command results can leave a growing backlog
-  of old actions. E/connection_io/writer.rs bounds only frames already admitted to the writer.
-  Bound pending count, bytes and age at admission, roll back refused tickets as unsent and test
-  sustained non-coalescing input with healthy pongs and no command answers. I did not measure UI
-  event rates.
-
-**Hygiene hunt, tui-shell.**
-
-* shell/ledger.rs Ledger::open grows a HashMap for every submitted command.
-  endpoint/commands.rs enqueue grows a VecDeque behind one in-flight command,
-  coalescing just matching split ratios. sent_at starts in send_next. Neither
-  the writer byte cap nor the 60 second in-flight timeout bounds this preceding
-  backlog. A responsive transport with slow command answers and repeated focus
-  or resize commands can grow both and execute stale work much later. Reserve
-  bounded command count and byte credit before opening work, release through
-  answer/drop, and report refusal. Test a stalled answer under continuing input.
-  The opposite policy in endpoint/hub.rs window_request silently evicts the
-  oldest correlation at 32 after sending. This includes Master and live probes.
-  Refuse before sending or explicitly settle the displaced waiter as unknown.
-  Test the 33rd request and a late answer to the first.
-
 ## NET-041 - The first health window starts before the connection does
 
 **Hygiene hunt, client-remote.**
@@ -318,21 +290,6 @@ cannot print it into the preamble, and there is no other channel to the client.
   launch serialization or revalidate identity at phase changes. Test directory replacement and
   concurrent launches without claiming two active servers.
 
-## NET-054 - Operator commands name whichever program is running
-
-**Hygiene hunt, client-remote.**
-
-- **Operator commands depend on the calling executable.** L/guidance.rs operator_entrypoint uses
-  launch_executable for dev, which shepr-platform/host.rs derives from current_exe. G/session.rs
-  calls ensure_local, so a dev GUI mismatch can suggest running shepr-gui stop.
-  server_ready_entrypoint_with already locates a sibling CLI for the daemon. The fallback
-  "brokkr run --" also assumes a checkout and omits the explicit debug selection in the
-  development instructions. Release assumes shepr on PATH. Resolve the CLI once from the
-  installation and profile, test CLI, GUI, daemon and missing siblings. executable_file silently
-  collapses metadata errors and shepr-platform/executable.rs has_execute_access loses errno,
-  unlike sibling_server_executable's detailed metadata errors. Return a diagnostic with the
-  fallback.
-
 ## NET-057 - Client logs can keep private paths and command output
 
 **Hygiene hunt, client-remote.**
@@ -363,22 +320,6 @@ cannot print it into the preamble, and there is no other channel to the client.
   applicable target, generation, boot, PID, phase and cause, and require those fields per event
   in structured log checks. Test distinct host-key and refused-login messages.
 
-## NET-059 - Local wait budgets restart or use old samples
-
-**Hygiene hunt, client-remote.**
-
-- **Several local wait budgets start over or use stale time.** L/status.rs
-  read_server_presence_at converts a deadline to a duration, then read_runtime_status_at does a
-  stat before rebuilding a deadline. L/stop.rs wait_for_lease_release_or_new_boot computes
-  remaining before probe_boot and sleeps against that old value. L/local_server.rs
-  acquire_launch_lock_with and read_server_version_line sleep a full poll and check success
-  before expiry. A late result can win and advertised worst cases can slip. Pass absolute
-  deadlines through each phase, recompute after blocking operations and use the existing
-  injected now/sleep pattern from launch_with_outcome for stop and probe loops. L/status.rs uses
-  checked_add but ensure_running's timeout and R/fleet.rs send's wait can overflow Instant or
-  Duration if called directly with extreme values. Current CLI wait is capped. Use a checked
-  deadline constructor and boundary tests.
-
 ## NET-060 - Timing knobs lack one inventory across crates
 
 **Hygiene hunt, client-remote.**
@@ -397,12 +338,6 @@ cannot print it into the preamble, and there is no other channel to the client.
   a_stderr_pipe_held_by_a_background_process_does_not_block_the_result has to wait the real
   drain grace. Supply a private timing policy to runner and bridge tests.
 
-## NET-062 - A silent listener can be taken for an absent one
-
-**Design hunt, client-remote.**
-
-L/status.rs status_probe_has_no_answer groups no listener, peer gone, timeout, empty reply and EndpointBusy. read_server_presence_at rechecks liveness on silence. L/stop.rs probe_boot peels timeout and busy back out, then calls everything else Gone, including an empty reply from a listener. wait_until_socket_stopped_or_new_boot adds a liveness check, but the final probe and possible last wait_until_boot_stops can again accept silence as Gone. This is a difference in the evidence accepted, not proof that an ordinary stop prematurely succeeds. Return typed probe observations for no listener, answered, busy, timeout, peer closed and invalid answer. Require actual absence or a successor identity where disappearance matters. Preserve the separate lease, socket and final-save checks.
-
 ## NET-063 - Machine-readable SSH output is captured as a diagnostic tail
 
 **Design hunt, client-remote.**
@@ -410,12 +345,6 @@ L/status.rs status_probe_has_no_answer groups no listener, peer gone, timeout, e
 Two other boundaries matter here.
 
 - PipeCapture::spawn_tail is appropriate for diagnostics. R/process.rs also uses it for machine-readable stdout. R/limits.rs caps that at 1 MiB. Overflow silently drops the front including the output marker. normalize_remote_stdout can then report a missing marker for a successful command. Separate bounded complete output with an explicit overflow outcome from diagnostic tails. I did not establish which current drive responses reach that limit.
-
-## NET-065 - Two sites decide which command shows a location
-
-**Design hunt, client-remote.**
-
-- High confidence. E/choice/focus_lane.rs FocusLane::request and C/shell/navigation/actions.rs focus_endpoint_target independently decide that selecting a pane fills the workspace, selecting a workspace shows the whole layout and selecting a machine sends nothing. They agree. Give LocationTarget one show_command conversion. Keep different ordering, focus acknowledgement and first-frame evidence where they are.
 
 ## NET-066 - Opening a connection takes independent stream, policy and guidance
 

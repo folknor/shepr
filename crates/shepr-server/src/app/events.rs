@@ -114,13 +114,6 @@ pub(crate) struct PaneDeath {
     ended_at: Instant,
 }
 
-#[cfg(test)]
-impl PaneDeath {
-    pub(crate) fn producer(&self) -> (PaneId, RuntimeGeneration) {
-        (self.pane_id, self.generation)
-    }
-}
-
 /// The checkpoint decision `App::prepare_pane_exit` made for a pane exit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CheckpointDecision {
@@ -166,11 +159,6 @@ impl HeldPaneExit {
             death: self.death,
             decision: CheckpointDecision::Held(self.checkpoint_generation),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn producer(&self) -> (PaneId, RuntimeGeneration) {
-        self.death.producer()
     }
 }
 
@@ -289,9 +277,10 @@ impl App {
                     ended_at,
                 }));
             }
-            RuntimeEvent::PaneLaunchSettled { settlement } => {
-                AdmittedUpdate::LaunchSettled { pane_id, settlement }
-            }
+            RuntimeEvent::PaneLaunchSettled { settlement } => AdmittedUpdate::LaunchSettled {
+                pane_id,
+                settlement,
+            },
             RuntimeEvent::OwnerObserved(observation) => {
                 if observation.runtime != generation || runtime.detector_observations_ended() {
                     return None;
@@ -361,9 +350,10 @@ impl App {
     pub(crate) fn handle_admitted_event(&mut self, update: AdmittedUpdate) -> bool {
         let (changed, projection_changed) = self.observe_projection_change(|app| match update {
             AdmittedUpdate::GitRefreshed(outcome) => app.handle_git_status_refreshed(outcome),
-            AdmittedUpdate::LaunchSettled { pane_id, settlement } => {
-                app.handle_pane_launch_settled(pane_id, settlement)
-            }
+            AdmittedUpdate::LaunchSettled {
+                pane_id,
+                settlement,
+            } => app.handle_pane_launch_settled(pane_id, settlement),
             AdmittedUpdate::State(event) => app.apply_runtime_state_event(event),
         });
         changed || projection_changed
@@ -588,6 +578,20 @@ impl App {
             return;
         };
         runtime.try_send_focus_event(event);
+    }
+}
+
+#[cfg(test)]
+impl PaneDeath {
+    pub(crate) fn producer(&self) -> (PaneId, RuntimeGeneration) {
+        (self.pane_id, self.generation)
+    }
+}
+
+#[cfg(test)]
+impl HeldPaneExit {
+    pub(crate) fn producer(&self) -> (PaneId, RuntimeGeneration) {
+        self.death.producer()
     }
 }
 
@@ -1010,7 +1014,8 @@ mod runtime_generation_tests {
                 content: b"copy".to_vec(),
             }
             .enveloped(pane_id, generation),
-        ) else {
+        )
+        else {
             panic!("expected a clipboard write");
         };
         assert_eq!(writer, pane_id);

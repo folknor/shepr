@@ -23,7 +23,7 @@ pub(super) fn start() -> Action {
 
 pub(super) fn service(dir: &ScratchDir) -> Service {
     let directory = dir.path().join("master");
-    let config = dir.join("client.toml");
+    let config = dir.join("routes.toml");
     std::fs::write(
         &config,
         "[local]
@@ -542,8 +542,8 @@ fn model_keeps_reply_and_prompt_but_never_their_offers() {
         },
     ];
     for recovering in [false, true] {
-        let input = model_input(&events, events.len(), recovering, json!([]), &json!({}))
-            .expect("input");
+        let input =
+            model_input(&events, events.len(), recovering, json!([]), &json!({})).expect("input");
         assert!(input.contains("evidence"));
         assert!(input.contains("review"));
         assert!(!input.contains("marker"));
@@ -1117,7 +1117,8 @@ fn a_proposal_cannot_initialize_its_own_routes() {
     let dir = ScratchDir::new("master-unpinned");
     let mut s = service(&dir);
     s.turn.routes = None;
-    s.finish(Event::Running { action: start() }).expect("proposal");
+    s.finish(Event::Running { action: start() })
+        .expect("proposal");
     assert!(matches!(s.history.last(), Some(Event::Fault { .. })));
     assert!(s.job.is_none());
 }
@@ -1126,7 +1127,7 @@ fn a_proposal_cannot_initialize_its_own_routes() {
 fn missing_machine_stops_even_the_first_order_before_discovery() {
     let dir = ScratchDir::new("master-target");
     let mut s = service(&dir);
-    std::fs::write(dir.join("client.toml"), "[local]\nlabel='plantasjen'\n").expect("config");
+    std::fs::write(dir.join("routes.toml"), "[local]\nlabel='plantasjen'\n").expect("config");
     s.advance(Event::Owner {
         text: "List agents on bygg".into(),
     })
@@ -1181,7 +1182,7 @@ async fn deploy_cards_recheck_and_consume_one_attempt() {
         project: "fern".into(),
         target: "green".into(),
     };
-    let routes = routes::Routes::load(&dir.join("client.toml")).expect("routes");
+    let routes = routes::Routes::load(&dir.join("routes.toml")).expect("routes");
     let (progress, rx) = watch::channel(String::new());
     assert!(
         process::execute(
@@ -1731,16 +1732,26 @@ fn recovery_recaps_only_this_session_and_keeps_the_active_order() {
         Event::Answer {
             text: "background".into(),
         },
-        Event::Notice { text: "stopped".into() },
-        Event::DeployResult { text: "finished".into() },
+        Event::Notice {
+            text: "stopped".into(),
+        },
+        Event::DeployResult {
+            text: "finished".into(),
+        },
         Event::Owner { text: "now".into() },
         Event::Recovered,
     ];
-    let input = model_input(&events, events.len(), true, json!(["desk"]), &json!({})).expect("context");
+    let input =
+        model_input(&events, events.len(), true, json!(["desk"]), &json!({})).expect("context");
     let rows: serde_json::Value = serde_json::from_str(&input).expect("recap");
-    assert_eq!(rows[0]["background"], json!([
-        ["answer", "background"], ["server", "stopped"], ["deploy", "finished"]
-    ]));
+    assert_eq!(
+        rows[0]["background"],
+        json!([
+            ["answer", "background"],
+            ["server", "stopped"],
+            ["deploy", "finished"]
+        ])
+    );
     assert_eq!(input.matches("now").count(), 1);
     assert!(input.contains("desk"));
 }
@@ -2701,7 +2712,9 @@ async fn a_conversation_that_cannot_be_opened_says_why() {
 fn torn_decisions_restore_only_whole_transitions() {
     use std::fs;
 
-    for decision in ["held", "answer", "approval", "stop", "old_stop", "notice", "deploy"] {
+    for decision in [
+        "held", "answer", "approval", "stop", "old_stop", "notice", "deploy",
+    ] {
         let dir = ScratchDir::new("master-transition");
         let mut app = service(&dir);
         let directory = app.location.directory.clone();
@@ -2719,18 +2732,23 @@ fn torn_decisions_restore_only_whole_transitions() {
                 cursor: 1,
                 ..Default::default()
             };
-            app.history.stage_session(if matches!(decision, "stop" | "old_stop") {
-                history::Update::Stop(session)
-            } else {
-                history::Update::Model(session)
-            });
+            app.history
+                .stage_session(if matches!(decision, "stop" | "old_stop") {
+                    history::Update::Stop(session)
+                } else {
+                    history::Update::Model(session)
+                });
         }
         let boundary = usize::try_from(fs::metadata(&path).expect("length").len()).expect("fits");
         let event = match decision {
             "held" => Event::Owner { text },
             "approval" => Event::Approval { action: start() },
-            "notice" | "stop" => Event::Notice { text: "stop".into() },
-            "deploy" => Event::DeployResult { text: "done".into() },
+            "notice" | "stop" => Event::Notice {
+                text: "stop".into(),
+            },
+            "deploy" => Event::DeployResult {
+                text: "done".into(),
+            },
             _ => Event::Answer {
                 text: "done".into(),
             },

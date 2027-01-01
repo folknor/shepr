@@ -1,106 +1,36 @@
-//! Each order pins its own drive destinations. Parse TOML for syntax but
-//! deserialize only routing fields. A presentation edit cannot invalidate
-//! a receipt wait. The sibling receives only the pin, never the live file.
+//! Each order pins its own drive destinations. The config crate reads only
+//! the routing fields, so a presentation edit cannot invalidate a receipt
+//! wait. The sibling receives only the pin, never the live file.
 use std::collections::HashSet;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
 use serde_json::{Value, json};
 use shepr_api::schema::master::Action;
-use shepr_config::{MachineLabel, SshTarget};
+use shepr_config::{ConfigDiagnosticKind, FleetRoutes};
 
 use super::failure;
 
 #[derive(Clone)]
 pub(super) struct Routes {
     path: PathBuf,
-    mapping: Mapping,
+    mapping: FleetRoutes,
     refused: HashSet<String>,
 }
 
-#[derive(Clone, PartialEq)]
-struct Mapping {
-    local: MachineLabel,
-    machines: Vec<Machine>,
-}
-
-#[derive(Clone, PartialEq, Deserialize)]
-struct Machine {
-    label: MachineLabel,
-    ssh: SshTarget,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct Projection {
-    local: shepr_config::LocalConfig,
-    fleet_clients: Option<Vec<MachineLabel>>,
-    machines: Vec<Machine>,
-}
-
-fn read(path: &Path) -> io::Result<String> {
-    let file = match shepr_platform::open_regular_file(path) {
-        Ok(file) => file.map_err(io::Error::other)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound
-            && path.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
-        {
-            return Ok(String::new());
+fn load_mapping(path: &Path) -> io::Result<FleetRoutes> {
+    FleetRoutes::load(path).map_err(|problem| {
+        if matches!(problem.kind(), ConfigDiagnosticKind::Read(_)) {
+            return failure("Cannot read client.toml for machine routes");
         }
-        Err(e) => return Err(e),
-    };
-    let mut text = String::new();
-    file.take(shepr_config::MAX_CONFIG_BYTES + 1)
-        .read_to_string(&mut text)?;
-    if text.len() as u64 > shepr_config::MAX_CONFIG_BYTES {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    Ok(text)
-}
-
-impl Mapping {
-    fn load(path: &Path) -> io::Result<Self> {
-        let text = read(path).map_err(|_| failure("Cannot read client.toml for machine routes"))?;
-        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-        let Projection {
-            local,
-            fleet_clients,
-            mut machines,
-        } = toml::from_str(text).map_err(|error: toml::de::Error| {
-            // TOML diagnostics can quote private values. Only expose coordinates.
-            let Some(span) = error.span() else {
-                return failure("Invalid client.toml machine routes");
-            };
-            let (line, column) = shepr_core::text_position::line_column(text, span.start);
-            io::Error::other(super::CallFailure(format!(
-                "Invalid client.toml at line {line}, column {column}"
-            )))
-        })?;
-        // Same origin, self-entry and uniqueness rules as validate_client.
-        let local = local
-            .label
-            .or_else(|| MachineLabel::parse(shepr_platform::host_names()?.short()).ok())
-            .ok_or_else(|| failure("Cannot resolve client.toml local.label"))?;
-        let mut seen = HashSet::new();
-        if machines
-            .iter()
-            .any(|m| !seen.insert(m.label.as_str().to_ascii_lowercase()))
-        {
-            return Err(failure("Duplicate client.toml machines.label"));
-        }
-        if fleet_clients.is_some_and(|clients| !clients.iter().any(|l| l.same_name(&local))) {
-            machines.clear();
-        } else {
-            machines.retain(|m| !m.label.same_name(&local));
-        }
-        Ok(Self { local, machines })
-    }
+        io::Error::other(super::CallFailure(format!("client.toml: {problem}")))
+    })
 }
 
 impl Routes {
     pub(super) fn load(path: &Path) -> io::Result<Self> {
         Ok(Self {
-            mapping: Mapping::load(path)?,
+            mapping: load_mapping(path)?,
             path: path.to_owned(),
             refused: HashSet::new(),
         })
@@ -176,13 +106,15 @@ impl Routes {
     // waits. SSH can resolve different strings to one host or retarget an
     // unchanged alias. Only identical target strings can be grouped here.
     pub(super) fn pin(&self, action: &Action) -> io::Result<Value> {
-        if Mapping::load(&self.path)? != self.mapping {
+        if load_mapping(&self.path)? != self.mapping {
             return Err(failure(
                 "machine mapping changed, give a new order to check the destination",
             ));
         }
         if self.missing(action).is_some() {
-            return Err(failure("Drive destination outside the pinned machine routes"));
+            return Err(failure(
+                "Drive destination outside the pinned machine routes",
+            ));
         }
         let requested = action.machine();
         if requested.is_some_and(|name| self.refused(name)) {
@@ -236,7 +168,7 @@ palette='blue'
     #[test]
     fn receipt_checks_routes_only_and_never_quotes_bad_values() {
         let dir = ScratchDir::new("master-routes");
-        let path = dir.join("client.toml");
+        let path = dir.join("routes.toml");
         let write = |text: &str| std::fs::write(&path, text).expect("config");
         write(CONFIG);
         let routes = Routes::load(&path).expect("pin");
@@ -246,7 +178,10 @@ palette='blue'
             pane_id: "w2:p1".parse().expect("pane"),
             submission: "exact".into(),
         };
-        assert_eq!(routes.pin(&send).expect("send")["machines"][0]["ssh"], "two");
+        assert_eq!(
+            routes.pin(&send).expect("send")["machines"][0]["ssh"],
+            "two"
+        );
         write(&format!("{CONFIG}\n[keys]\nprefix=12\n"));
         assert!(routes.pin(&wait).is_ok());
         for bad in ["[private-marker", "[local]\nlabel=12 # private-marker"] {
@@ -255,22 +190,34 @@ palette='blue'
             let reason = super::super::safe_reason(&error).expect("safe location");
             assert!(reason.contains("line") && !reason.contains("private-marker"));
         }
-        for changed in [CONFIG.replace("two", "three"), CONFIG.replace("LOCAL", "other")] {
+        for changed in [
+            CONFIG.replace("two", "three"),
+            CONFIG.replace("LOCAL", "other"),
+        ] {
             write(&changed);
             let error = routes.pin(&wait).expect_err("remapped");
             assert!(error.to_string().contains("mapping changed"));
             assert_eq!(routes.labels(), json!(["local", "away", "alias", "desk"]));
         }
-        assert_eq!(Routes::load(&path).expect("new order").labels(), json!(["local"]));
+        assert_eq!(
+            Routes::load(&path).expect("new order").labels(),
+            json!(["local"])
+        );
         std::fs::remove_file(&path).expect("remove");
         std::fs::create_dir(&path).expect("unreadable");
-        assert!(routes.pin(&wait).expect_err("directory").to_string().contains("Cannot read"));
+        assert!(
+            routes
+                .pin(&wait)
+                .expect_err("directory")
+                .to_string()
+                .contains("Cannot read")
+        );
     }
 
     #[test]
     fn list_once_per_target_and_refuse_every_alias() {
         let dir = ScratchDir::new("master-fleet");
-        let path = dir.join("client.toml");
+        let path = dir.join("routes.toml");
         std::fs::write(&path, CONFIG).expect("config");
         let mut routes = Routes::load(&path).expect("pin");
         let all = list(None);

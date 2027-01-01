@@ -13,8 +13,8 @@ use ratatui::{
 };
 
 use crate::usage::{
-    Account, CODEX_RESETS_URL, Figure, RESET_SOURCE as SOURCE, Standing, login_problem, merge,
-    fleet_reset, reset_text, reset_visible,
+    Account, CODEX_RESETS_URL, Figure, RESET_SOURCE as SOURCE, Standing, fleet_reset,
+    login_problem, merge, reset_text, reset_visible,
 };
 
 pub(super) struct Panel {
@@ -390,7 +390,9 @@ mod tests {
                 check: ResetCheck::Checked,
                 announcement: Some(Announcement::Banked(match minutes {
                     None => ResetTime::Unspecified,
-                    Some(m) => std::num::NonZeroU64::new(m).map_or(ResetTime::Elapsed, ResetTime::In),
+                    Some(m) => {
+                        std::num::NonZeroU64::new(m).map_or(ResetTime::Elapsed, ResetTime::In)
+                    }
                 })),
             };
             assert_eq!(reset_text(reset, Some(30)).1, wide);
@@ -571,13 +573,19 @@ mod tests {
             (ResetCheck::Failed, "Reset check failed"),
         ] {
             state.edit_endpoint_snapshot(&remote, |s| {
-                s.codex_reset = Some(CodexReset { check, announcement: None });
+                s.codex_reset = Some(CodexReset {
+                    check,
+                    announcement: None,
+                });
             });
             let frame = state.compose(120, 40).expect("check status");
             assert!(frame_rows(&frame).join("\n").contains(text));
         }
         state.edit_endpoint_snapshot(&remote, |s| {
-            s.codex_reset = Some(CodexReset { announcement: None, ..reset });
+            s.codex_reset = Some(CodexReset {
+                announcement: None,
+                ..reset
+            });
         });
         let frame = state.compose(120, 40).expect("cleared");
         assert!(frame.hyperlinks().is_empty());

@@ -210,8 +210,7 @@ pub fn ensure_running(
         Probed::NoServer | Probed::Starting(_) | Probed::Stopping(_) => {}
     }
     require_own_runtime_address(paths)?;
-    let _lock = acquire_launch_lock(paths, lock_wait)
-        .map_err(LaunchError::LaunchLock)?;
+    let _lock = acquire_launch_lock(paths, lock_wait).map_err(LaunchError::LaunchLock)?;
     // One budget covers every socket transition while this client owns the
     // launch lock; a server that repeatedly starts and releases cannot reset it.
     let transition_deadline = launch_deadline(real_now(), timeout)?;
@@ -327,27 +326,25 @@ fn probe_server(paths: &shepr_paths::AppPaths) -> io::Result<Probed> {
 
 fn probe_server_until(paths: &shepr_paths::AppPaths, deadline: Instant) -> io::Result<Probed> {
     let deadline = deadline.min(real_now() + STATUS_REQUEST_TIMEOUT);
-    let result = observe_server_until(paths, deadline)?;
-    if real_now() >= deadline {
-        return match result {
-            Probed::NoServer => Err(io::ErrorKind::TimedOut.into()),
-            _ => Ok(Probed::Unresponsive),
-        };
-    }
-    Ok(result)
+    crate::status::read_timely_server_presence(paths.server_address().socket(), deadline)
+        .map(Probed::from)
+        .map_err(|error| with_build_guidance(paths, error))
 }
 
 fn observe_server_until(paths: &shepr_paths::AppPaths, deadline: Instant) -> io::Result<Probed> {
-    probe_server_at_until(paths.server_address().socket(), deadline).map_err(|error| {
-        if error.kind() == io::ErrorKind::InvalidData {
-            io::Error::new(
-                error.kind(),
-                format!("{error}\n\n{}", build_mismatch_guidance(paths)),
-            )
-        } else {
-            error
-        }
-    })
+    probe_server_at_until(paths.server_address().socket(), deadline)
+        .map_err(|error| with_build_guidance(paths, error))
+}
+
+/// An answer this build cannot read usually comes from another build.
+fn with_build_guidance(paths: &shepr_paths::AppPaths, error: io::Error) -> io::Error {
+    if error.kind() != io::ErrorKind::InvalidData {
+        return error;
+    }
+    io::Error::new(
+        error.kind(),
+        format!("{error}\n\n{}", build_mismatch_guidance(paths)),
+    )
 }
 
 /// Probes the server socket, and follows a live one with a bounded status
@@ -357,15 +354,19 @@ fn observe_server_until(paths: &shepr_paths::AppPaths, deadline: Instant) -> io:
 /// lead to a second server. The status request itself checks who serves the
 /// socket before writing to it.
 fn probe_server_at_until(socket: &Path, deadline: Instant) -> io::Result<Probed> {
-    Ok(
-        match crate::status::read_server_presence_until(socket, deadline)? {
-            ServerPresence::Gone => Probed::NoServer,
-            ServerPresence::Starting(status) => Probed::Starting(status.boot_id.process_id()),
-            ServerPresence::Running(status) => Probed::Running(status),
-            ServerPresence::Stopping(status) => Probed::Stopping(status.boot_id.process_id()),
-            ServerPresence::Unresponsive => Probed::Unresponsive,
-        },
-    )
+    crate::status::read_server_presence_until(socket, deadline).map(Probed::from)
+}
+
+impl From<ServerPresence> for Probed {
+    fn from(presence: ServerPresence) -> Self {
+        match presence {
+            ServerPresence::Gone => Self::NoServer,
+            ServerPresence::Starting(status) => Self::Starting(status.boot_id.process_id()),
+            ServerPresence::Running(status) => Self::Running(status),
+            ServerPresence::Stopping(status) => Self::Stopping(status.boot_id.process_id()),
+            ServerPresence::Unresponsive => Self::Unresponsive,
+        }
+    }
 }
 
 /// What a transition wait settles on: never a socket still in transition.
@@ -564,7 +565,10 @@ fn sibling_server_executable(client: &Path) -> io::Result<PathBuf> {
     if let Err(error) = shepr_platform::check_execute_access(&server) {
         return Err(io::Error::new(
             error.kind(),
-            format!("{} is not executable: {error}; {install_hint}", server.display()),
+            format!(
+                "{} is not executable: {error}; {install_hint}",
+                server.display()
+            ),
         ));
     }
     Ok(server)
@@ -716,13 +720,7 @@ fn read_server_version_line(server: &Path, timeout: Duration) -> io::Result<Stri
             format!("failed to run {} --version: {error}", server.display()),
         )
     })?;
-    let result = version_output(
-        &mut child,
-        deadline,
-        server,
-        real_now,
-        std::thread::sleep,
-    );
+    let result = version_output(&mut child, deadline, server, real_now, std::thread::sleep);
     if result.is_err() {
         // Child::kill leaves a child already reaped by try_wait alone.
         if let Err(error) = child.kill() {
@@ -806,9 +804,9 @@ fn acquire_launch_lock_with(
 }
 
 fn launch_deadline(start: Instant, timeout: Duration) -> io::Result<Instant> {
-    start.checked_add(timeout).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "launch timeout is too large")
-    })
+    start
+        .checked_add(timeout)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "launch timeout is too large"))
 }
 
 /// The production clock of the launch loops.
@@ -1242,7 +1240,8 @@ fn launch_with(
     now: &mut impl FnMut() -> Instant,
     sleep: &mut impl FnMut(Duration),
 ) -> Result<RuntimeStatus, LaunchError> {
-    launch_with_outcome(files, timeout, spawn, |_| probe(), now, sleep).map(|outcome| outcome.status)
+    launch_with_outcome(files, timeout, spawn, |_| probe(), now, sleep)
+        .map(|outcome| outcome.status)
 }
 
 #[cfg(test)]

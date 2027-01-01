@@ -698,7 +698,10 @@ mod tests {
         // Only the outer rects of panes one and two intersect the span.
         // Pane three changes metadata alone and pane four stays untouched.
         let mut next = first.clone();
-        next.surface_revision = first.surface_revision.checked_next().expect("next revision");
+        next.surface_revision = first
+            .surface_revision
+            .checked_next()
+            .expect("next revision");
         next.frame.cells_mut()[19].symbol = "x".into();
         next.frame.cells_mut()[20].symbol = "y".into();
         next.panes[2].mouse_reporting = true;

@@ -62,24 +62,27 @@ pub(crate) struct Initial {
 }
 
 impl Initial {
-    pub fn read(store: &mut Store) -> Self {
+    pub(crate) fn read(store: &mut Store) -> Self {
         let faces = [Title, Body, Terminal].map(|role| {
             let requested = store.read(Key::Font(role), |bytes| {
                 let name = std::str::from_utf8(bytes).ok()?;
                 (!name.trim().is_empty() && !name.contains(char::is_control))
                     .then(|| name.to_owned())
             });
-            let size = store.read(Key::Size(role), |b| parse_size(role, b))
+            let size = store
+                .read(Key::Size(role), |b| parse_size(role, b))
                 .unwrap_or_else(|| role.default_size());
             (role, requested, size)
         });
         let scale = store.read(Key::Scale, parse_scale).unwrap_or(SCALE_DEFAULT);
         let mut flag = |key| {
-            store.read(key, |b| match b {
-                b"true" => Some(true),
-                b"false" => Some(false),
-                _ => None,
-            }).unwrap_or_default()
+            store
+                .read(key, |b| match b {
+                    b"true" => Some(true),
+                    b"false" => Some(false),
+                    _ => None,
+                })
+                .unwrap_or_default()
         };
         Self {
             faces,
@@ -90,7 +93,7 @@ impl Initial {
         }
     }
 
-    pub fn zoom(&self) -> f32 {
+    pub(crate) fn zoom(&self) -> f32 {
         f32::from(self.scale) / 100.
     }
 }
@@ -190,9 +193,9 @@ impl Settings {
         let mut names = cx.text_system().all_font_names();
         names.retain(|n| n != "shepr Emoji Set" && n != FAMILY);
         names.insert(0, FAMILY.into());
-        let faces = initial.faces.map(|(role, requested, size)| {
-            Face::resolve(role, &names, cx, requested, size)
-        });
+        let faces = initial
+            .faces
+            .map(|(role, requested, size)| Face::resolve(role, &names, cx, requested, size));
         let mut settings = Self::new(names, faces, writer, problems);
         settings.vector = initial.vector;
         settings.scale = initial.scale;
@@ -219,19 +222,11 @@ impl Settings {
             page_scroll: Default::default(),
         }
     }
-    // The meters and build panels still pass their command names. Only
-    // these two names can reach the store through this entry point.
-    pub(super) fn save_flag(&self, name: &str, value: bool) {
-        let key = [Key::Meters, Key::Builds].into_iter()
-            .find(|key| key.name() == name)
-            .expect("known window flag");
-        self.writer.save(key, value.to_string());
-    }
-
     pub(super) fn saved(&mut self, key: Key, result: std::io::Result<()>) {
         self.problems.retain(|(k, _)| *k != key);
         if let Err(error) = result {
-            self.problems.push((key, format!("Cannot save {}: {error}", key.name())));
+            self.problems
+                .push((key, format!("Cannot save {}: {error}", key.name())));
         }
     }
 
@@ -412,7 +407,8 @@ mod tests {
         let mut s = Settings::test_new();
         s.problems = store.problems;
         assert_eq!(s.problems.len(), 2);
-        s.problems.push((Key::Names, "Ignored the saved trigger scale".into()));
+        s.problems
+            .push((Key::Names, "Ignored the saved trigger scale".into()));
         s.saved(Key::Scale, Ok(()));
         s.saved(Key::Meters, Ok(()));
         assert_eq!(s.problems.len(), 2);

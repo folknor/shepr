@@ -3,28 +3,27 @@ use super::{Device, Key, Store};
 use std::io;
 
 pub(super) fn load(store: &mut Store) -> (Device, bool) {
-    let mic = store.read(
-        Key::Microphone,
-        |bytes| {
+    let mic = store
+        .read(Key::Microphone, |bytes| {
             let (source, label) = serde_json::from_slice::<(String, String)>(bytes).ok()?;
             (!source.is_empty() && !label.is_empty()).then_some(Device { source, label })
-        },
-    )
-    .unwrap_or_default();
-    let english = store.read(
-        Key::Language,
-        |bytes| match bytes {
+        })
+        .unwrap_or_default();
+    let english = store
+        .read(Key::Language, |bytes| match bytes {
             b"English" => Some(true),
             b"Norwegian" => Some(false),
             _ => None,
-        },
-    )
-    .unwrap_or_default();
+        })
+        .unwrap_or_default();
     (mic, english)
 }
 
 pub(super) fn save_device(store: &Store, d: &Device) -> io::Result<()> {
-    store.write(Key::Microphone, &serde_json::to_vec(&(&d.source, &d.label))?)
+    store.write(
+        Key::Microphone,
+        &serde_json::to_vec(&(&d.source, &d.label))?,
+    )
 }
 
 #[cfg(test)]
@@ -44,10 +43,13 @@ mod tests {
         assert!(english);
         assert_eq!(mic.source, "default");
         assert_eq!(store.problems.len(), 1);
-        save_device(&store, &Device {
-            source: "desk".into(),
-            label: "Desk".into(),
-        })?;
+        save_device(
+            &store,
+            &Device {
+                source: "desk".into(),
+                label: "Desk".into(),
+            },
+        )?;
         let (mic, english) = load(&mut store);
         assert_eq!(mic.source, "desk");
         assert!(english);

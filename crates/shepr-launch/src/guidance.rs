@@ -42,7 +42,11 @@ pub fn status_build_mismatch_hint(address: &ServerAddress) -> String {
 /// the server. `machines_configured` adds that the servers on configured
 /// machines were left running too.
 pub fn detach_guidance(address: &ServerAddress, machines_configured: bool) -> String {
-    CLI.explain(detach_guidance_with(address, &CLI.command, machines_configured))
+    CLI.explain(detach_guidance_with(
+        address,
+        &CLI.command,
+        machines_configured,
+    ))
 }
 
 /// What to tell an operator whose command found no server at the selected
@@ -148,7 +152,10 @@ impl OperatorCli {
             })
             .err()
             .map(|error| format!("Restore the {profile} CLI at {command} first ({error})."));
-        Self { command, diagnostic }
+        Self {
+            command,
+            diagnostic,
+        }
     }
 
     fn explain(&self, guidance: String) -> String {
@@ -726,7 +733,10 @@ mod tests {
         for profile in [BuildProfile::Dev, BuildProfile::Release] {
             for name in ["shepr", "shepr-gui", "shepr-server"] {
                 let cli = OperatorCli::resolve(profile, Ok(dir.join(name)));
-                assert_eq!(cli.command, shepr_core::shell_quote::quote(&client.to_string_lossy()));
+                assert_eq!(
+                    cli.command,
+                    shepr_core::shell_quote::quote(&client.to_string_lossy())
+                );
                 assert_eq!(cli.diagnostic, None);
             }
         }
@@ -736,7 +746,11 @@ mod tests {
         assert!(note.contains("dev") && note.contains(&cli.command));
         std::fs::create_dir(&client).expect("directory at the CLI path");
         let cli = OperatorCli::resolve(BuildProfile::Release, Ok(dir.join("shepr-server")));
-        assert!(cli.diagnostic.expect("directory").contains("not a regular file"));
+        assert!(
+            cli.diagnostic
+                .expect("directory")
+                .contains("not a regular file")
+        );
         let cli = OperatorCli::resolve(BuildProfile::Release, Err(std::io::Error::other("lookup")));
         assert!(cli.diagnostic.expect("no installation").contains("lookup"));
         assert_eq!(cli.command, "/path/to/release/shepr");
@@ -815,7 +829,8 @@ mod tests {
 
     #[test]
     fn a_missing_server_names_its_socket_and_the_attach_command() {
-        let message = server_not_running(&runtime_address(), Path::new("/run/user/1/shepr"), "shepr");
+        let message =
+            server_not_running(&runtime_address(), Path::new("/run/user/1/shepr"), "shepr");
         assert!(message.ends_with(
             "no shepr server is running at /run/user/1/shepr/shepr.sock; run `shepr` to start or attach it"
         ));

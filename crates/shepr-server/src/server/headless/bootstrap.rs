@@ -117,11 +117,10 @@ impl std::fmt::Display for ServerReady {
 /// A detached thread reports readiness after the gate opens. A blocked
 /// foreground stderr can delay or lose the report without delaying service.
 ///
-/// The daemon still supplies a paths argument. Only the validated config
-/// selects the socket, data directory and startup cwd.
+/// The validated config's own paths select the socket, data directory and
+/// startup cwd.
 pub fn run_server(
     config: &shepr_config::ValidatedServerConfig,
-    _paths: &shepr_paths::AppPaths,
     on_ready: impl FnOnce(&ServerReady) + Send + 'static,
 ) -> Result<(), RunServerError> {
     let StartedServer {
