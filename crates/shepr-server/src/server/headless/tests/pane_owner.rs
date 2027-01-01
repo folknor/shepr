@@ -35,6 +35,7 @@ fn setup(env: &IsolatedEnv) -> HeadlessServer {
         )
         .expect("listener"),
     );
+    server.open_client_protocol();
     server
 }
 

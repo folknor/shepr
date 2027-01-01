@@ -134,7 +134,16 @@ fn shared_remote_text_filter_keeps_printable_lines_and_rejects_controls() {
             .to_string(),
         "Warning: added host\nbanner ?2J caf\u{e9}\ttab"
     );
-    for bad in ["", "bad\tvalue", "x\n", "\r", "\x1b", "\u{9b}", "\u{2028}", "\u{2029}"] {
+    for bad in [
+        "",
+        "bad\tvalue",
+        "x\n",
+        "\r",
+        "\x1b",
+        "\u{9b}",
+        "\u{2028}",
+        "\u{2029}",
+    ] {
         assert_eq!(RemoteText::single_line(bad).to_string(), "unknown");
     }
 }

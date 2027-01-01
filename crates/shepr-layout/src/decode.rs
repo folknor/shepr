@@ -19,17 +19,6 @@ const WIDGETS: &[(&str, Widget)] = &[
     ("notices", Widget::Notices),
 ];
 
-#[test]
-fn guide_lists_the_accepted_widgets() {
-    let guide = include_str!("../../../docs/layout.md");
-    let listed: Vec<_> = guide.lines().filter_map(|line| {
-        line.strip_prefix("| `")?.split_once("` |").map(|(name, _)| name)
-    }).collect();
-    for (name, _) in WIDGETS {
-        assert!(listed.contains(name), "missing widget {name}");
-    }
-}
-
 pub(super) fn layout(lua: &mut State) -> Result<Layout> {
     let mut tree = Tree::default();
     let root = tree.node(lua, "root", 1)?;
@@ -302,4 +291,25 @@ fn style(lua: &mut State) -> Result<Style> {
     }
     lua.pop(1)?;
     Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guide_lists_the_accepted_widgets() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/layout.md");
+        let guide = std::fs::read_to_string(path).expect("layout guide");
+        let listed: Vec<_> = guide
+            .lines()
+            .filter_map(|line| {
+                let (name, _) = line.strip_prefix("| `")?.split_once("` |")?;
+                Some(name)
+            })
+            .collect();
+        for (name, _) in WIDGETS {
+            assert!(listed.contains(name), "missing widget {name}");
+        }
+    }
 }

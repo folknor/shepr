@@ -227,8 +227,8 @@ mod tests {
 
         // The default test app has no home to resolve a profile against.
         let mut server = test_headless_server();
-        let paths = shepr_paths::AppPaths::rooted_at(env.socket_root(), Some(&home), None)
-            .expect("paths");
+        let paths =
+            shepr_paths::AppPaths::rooted_at(env.socket_root(), Some(&home), None).expect("paths");
         let config = shepr_config::ValidatedServerConfig::test_from_config_with_paths(
             shepr_config::ServerConfig::default(),
             paths.clone(),
@@ -303,7 +303,9 @@ mod tests {
             let died = server.app.from_pane_runtime(
                 pane,
                 shepr_mux::events::RuntimeEvent::PaneDied {
-                    ending: shepr_mux::pane::PaneEnding::new(shepr_mux::pane::PaneEndReason::Exited),
+                    ending: shepr_mux::pane::PaneEnding::new(
+                        shepr_mux::pane::PaneEndReason::Exited,
+                    ),
                     ended_at: server.app.clock().now,
                 },
             );
@@ -317,7 +319,8 @@ mod tests {
                 server.finish_completion(done);
                 assert_ne!(before, server.view_epoch);
             }
-            let ResponseResult::Drive(status) = rx.try_recv().expect("reply").expect("start") else {
+            let ResponseResult::Drive(status) = rx.try_recv().expect("reply").expect("start")
+            else {
                 panic!("drive status")
             };
             assert_eq!(status.profile.is_some(), profiled);

@@ -657,7 +657,9 @@ mod tests {
                     assert_eq!(reply.id, 8);
                     assert_eq!(
                         reply.clone().into_outcome(),
-                        Some(shepr_protocol::command::InterruptOutcome::Refused("changed".into()))
+                        Some(shepr_protocol::command::InterruptOutcome::Refused(
+                            "changed".into()
+                        ))
                     );
                     break;
                 }

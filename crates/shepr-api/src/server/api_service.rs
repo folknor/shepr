@@ -209,7 +209,7 @@ pub(super) fn handle_connection(
         }
         Route::App(request) => {
             let Ok(app_slot) = app_requests.try_acquire() else {
-                let busy = error_response_json(
+                let busy = refusal_response_json(
                     &request_id,
                     crate::error::ApiErrorCode::EndpointBusy,
                     APP_REQUEST_BUSY_MESSAGE.to_owned(),
@@ -363,7 +363,10 @@ fn route_request<'a>(
     // The listener binds before restore, but nothing drains the app queue
     // until afterwards. A socket timeout cannot retract a queued launch.
     // Refuse every app method here, including raw hooks and observed calls,
-    // before taking an app slot or capturing a report probe.
+    // before taking an app slot or capturing a report probe. Queueing a hook
+    // would gain nothing. Its probe expires long before a slow restore ends,
+    // a restored agent starts only once the operator resumes it, and a
+    // survivor of the previous server owns no pane here.
     if !gate.is_open() {
         return Route::Immediate(refusal_response_json(
             &id,
@@ -1018,6 +1021,7 @@ mod tests {
             serde_json::from_str(&read_line(&mut client)).expect("json");
         assert_eq!(refused["id"], "capture");
         assert_eq!(refused["error"]["code"], "endpoint_busy");
+        assert_eq!(refused["error"]["stage"], "refused");
         assert!(api_rx.try_recv().is_err(), "nothing reached the app");
         assert_eq!(
             app_requests.active_count(),

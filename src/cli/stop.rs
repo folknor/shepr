@@ -296,7 +296,11 @@ mod tests {
 
         let env = crate::test_support::IsolatedEnv::new();
         env.set(EnvVar::XdgConfigHome, "relative");
-        for value in [OsStr::new(" 1"), OsStr::from_bytes(&[0xff]), OsStr::new("0")] {
+        for value in [
+            OsStr::new(" 1"),
+            OsStr::from_bytes(&[0xff]),
+            OsStr::new("0"),
+        ] {
             env.set(EnvVar::SheprEnv, value);
             assert!(matches!(
                 run_stop_command(&Command::All),

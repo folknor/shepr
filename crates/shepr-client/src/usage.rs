@@ -242,8 +242,9 @@ mod tests {
 
     #[test]
     fn reset_link_matches_the_documented_origin() {
-        let link = format!("[Codex Resets]({CODEX_RESETS_URL})");
-        assert!(include_str!("../../../docs/layout.md").contains(&link));
+        let doc = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/layout.md");
+        let text = std::fs::read_to_string(doc).expect("doc");
+        assert!(text.contains(&format!("[Codex Resets]({CODEX_RESETS_URL})")));
         assert_eq!(CODEX_RESETS_URL, format!("https://{RESET_SOURCE}"));
     }
 

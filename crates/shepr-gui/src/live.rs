@@ -116,9 +116,14 @@ impl Backup {
     }
 }
 
-enum Edit<'a> {
-    Apply { source: String, base: Option<&'a str> },
-    Undo { evidence: Option<(&'a str, &'a str)> },
+enum Change<'a> {
+    Apply {
+        source: String,
+        base: Option<&'a str>,
+    },
+    Undo {
+        evidence: Option<(&'a str, &'a str)>,
+    },
 }
 
 fn stage_file(path: &Path, text: &str) -> io::Result<()> {
@@ -291,24 +296,28 @@ impl Files {
         )))
     }
 
-    fn change(&self, edit: Edit<'_>) -> io::Result<(Option<String>, Option<String>)> {
+    fn change(&self, edit: Change<'_>) -> io::Result<(Option<String>, Option<String>)> {
         let _guard = acquire_flock_lock(&self.edit_lock(), LockWait::FailIfHeld)?;
-        let undo = matches!(&edit, Edit::Undo { .. });
+        let undo = matches!(&edit, Change::Undo { .. });
         let (target, skipped, base, backup) = match edit {
-            Edit::Apply { source, base } => (Some(Backup::Custom(source)), Vec::new(), base, None),
-            Edit::Undo { evidence } => {
+            Change::Apply { source, base } => {
+                (Some(Backup::Custom(source)), Vec::new(), base, None)
+            }
+            Change::Undo { evidence } => {
                 let (target, skipped) = self.undo_target()?;
                 let (base, backup) = evidence.unzip();
                 (target, skipped, base, backup)
             }
         };
-        let next = target.ok_or_else(|| {
-            if skipped.is_empty() {
-                io::Error::other("No previous layout")
-            } else {
-                io::Error::other(format!("No usable previous layout. {}", skipped.join("\n")))
-            }
-        })?.installed();
+        let next = target
+            .ok_or_else(|| {
+                if skipped.is_empty() {
+                    io::Error::other("No previous layout")
+                } else {
+                    io::Error::other(format!("No usable previous layout. {}", skipped.join("\n")))
+                }
+            })?
+            .installed();
         let old = self.read().map_err(io::Error::other)?;
         if let Some(base) = base {
             if revision(&Ok(old.clone())) != base {
@@ -342,7 +351,11 @@ impl Files {
                 "layout changed during check, read it again",
             ));
         }
-        // Returning to the shipped source must follow future upgrades.
+        // A step saved without an override removes the file, so the window
+        // follows the shipped layout of every later build. A saved script is
+        // always restored as a file, even one equal to the shipped source.
+        // Applying an exported copy pins it, and only the marker tells the
+        // two apart.
         if undo {
             self.transaction(|_, _| {
                 for _ in 0..=skipped.len() {
@@ -358,15 +371,17 @@ impl Files {
             let notice = (!skipped.is_empty()).then(|| skipped.join("\n"));
             return Ok((next, notice));
         }
-        if old == next {
-            return Ok((old, None));
+        // Apply always names a script.
+        if let Some(text) = &next
+            && old != next
+        {
+            self.publish_pair(
+                old.as_deref().unwrap_or(BUILTIN),
+                text,
+                stage_file,
+                |from, to| fs::rename(from, to),
+            )?;
         }
-        self.publish_pair(
-            old.as_deref().unwrap_or(BUILTIN),
-            next.as_deref().expect("apply has a script"),
-            stage_file,
-            |from, to| fs::rename(from, to),
-        )?;
         Ok((next, None))
     }
 
@@ -585,6 +600,9 @@ impl Live {
         }
     }
 
+    /// The measured sidebar sizing belongs to the shipped script, whether it
+    /// runs embedded or from an exported copy. `active` is the revision every
+    /// other layout decision compares, so it decides here too.
     pub(super) fn uses_default_rail(&self) -> bool {
         static COPY: std::sync::LazyLock<String> =
             std::sync::LazyLock::new(|| revision(&Ok(Some(DEFAULT.into()))));
@@ -905,12 +923,18 @@ mod tests {
     fn history_resolves_absence_against_the_running_build() {
         let root = ScratchDir::new("layout-origin");
         let files = Files(root.path().to_owned());
-        for (slot, saved) in [(BUILTIN, None), (DEFAULT, Some(DEFAULT)), ("old bundle", Some("old bundle"))] {
+        for (slot, saved) in [
+            (BUILTIN, None),
+            (DEFAULT, Some(DEFAULT)),
+            ("old bundle", Some("old bundle")),
+        ] {
             fs::write(files.previous(), slot).expect("save");
-            let (target, _) = files.find_backup(|text| {
-                assert_eq!(text, saved.unwrap_or(DEFAULT));
-                Ok(())
-            }).expect("inspect");
+            let (target, _) = files
+                .find_backup(|text| {
+                    assert_eq!(text, saved.unwrap_or(DEFAULT));
+                    Ok(())
+                })
+                .expect("inspect");
             assert_eq!(target.expect("slot").installed().as_deref(), saved);
         }
         fs::write(files.path(), BUILTIN).expect("broken override");
@@ -1050,7 +1074,7 @@ mod tests {
         fs::write(root.join("previous.lua"), [0xff]).expect("newest");
         fs::write(root.join("undo-1.lua"), [0xfe]).expect("older");
         let error = files
-            .change(Edit::Undo { evidence: None })
+            .change(Change::Undo { evidence: None })
             .expect_err("no usable step")
             .to_string();
         assert!(error.contains("Skipped previous.lua"));

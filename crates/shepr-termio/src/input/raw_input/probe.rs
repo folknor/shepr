@@ -254,9 +254,30 @@ mod tests {
             )
             .expect("replies");
             assert_eq!(end, End::DeviceAttributes);
-            assert_eq!(theme.background, Some(RgbColor { r: 30, g: 30, b: 46 }));
-            assert_eq!(theme.foreground, Some(RgbColor { r: 205, g: 214, b: 244 }));
-            assert_eq!(theme.palette[2], Some(RgbColor { r: 166, g: 227, b: 161 }));
+            assert_eq!(
+                theme.background,
+                Some(RgbColor {
+                    r: 30,
+                    g: 30,
+                    b: 46
+                })
+            );
+            assert_eq!(
+                theme.foreground,
+                Some(RgbColor {
+                    r: 205,
+                    g: 214,
+                    b: 244
+                })
+            );
+            assert_eq!(
+                theme.palette[2],
+                Some(RgbColor {
+                    r: 166,
+                    g: 227,
+                    b: 161
+                })
+            );
         }
         let mut probe = Probe::default();
         for byte in opaque.chunks(1) {

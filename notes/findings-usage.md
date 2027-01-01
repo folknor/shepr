@@ -20,10 +20,12 @@ own path shorthand, listed at the end.
 
 ## USE-043 - The reset announcement hides why there is none
 
-Reset wording and warning counts now have one owner. What remains: the tracker in
-shepr-usage/src/codex_resets.rs answers nothing for no announcement, a failed
-fetch and no result yet alike, and the wire still says banked or optional minutes
-instead of a typed state.
+The tracker in shepr-usage/src/codex_resets.rs answers nothing for no
+announcement, a failed fetch and no result yet alike, and the wire still says
+banked or optional minutes instead of a typed state. Encoding a failure as a
+value would hide another host's announcement, so the check's status has to travel
+apart from the announcement: shepr-protocol/src/usage.rs, its projection.rs and
+wire tests, and the choice between hosts in `shepr-client`.
 
 ## USE-026 - Usage worker failures lack direct tests
 
@@ -210,27 +212,6 @@ High confidence in the code paths. I would keep agy's process and desktop setup 
   unsupported output, missing identity and command failures, test renamed and localized
   fixtures, and keep raw logs and emails out of diagnostics. Verify supported versions with
   captured fixtures. No local test can guarantee a future CLI contract.
-
-## USE-036 - The Codex Resets address is spelled in several clients
-
-**Hygiene hunt, usage.**
-
-- codex_resets.rs `STATUS`, client usage.rs CODEX_RESETS_URL, TUI shell/sidebar/usage.rs `SOURCE`,
-  GUI usage.rs reset_banner, web assets/index.html, docs/layout.md and docs/web.md independently
-  name codex-resets.com. scripts/window/mocks.py and the Rust loopback test also pin the API
-  path, scripts/web/test.py pins link text. The test fixtures should stay independent checks.
-  Export one public origin and derive the display host and API URL, or check the static HTML and
-  docs against the runtime constant at build time. Provider URLs, beta version, request headers
-  and response keys are external contracts. I found no evidence justifying removal of Claude's
-  legacy response forms. Check them against sanitized multi-version fixtures.
-
-**Hygiene hunt, web-chat.**
-
-- index.html duplicates shepr-client usage.rs CODEX_RESETS_URL and the
-  codex-resets.com label in GUI usage.rs, TUI shell/sidebar/usage.rs and
-  docs/web.md. usage.rs snapshot already supplies the notice. Include its
-  destination and label there or validate all static copies in the build.
-  scripts/web/test.py checks link text, not the target.
 
 ## USE-037 - Provider window vocabulary is interpreted at every layer
 

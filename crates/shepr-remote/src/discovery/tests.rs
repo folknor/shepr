@@ -540,7 +540,11 @@ fn remote_sibling_text_is_filtered_before_local_output() {
         identity: Err("line one\nline two\t\x1b".into()),
     }));
     let error = ensure_remote_sibling_build(&host, &broken).expect_err("broken sibling");
-    assert!(error.to_string().contains("/bin/bl\u{e5} mappe/shepr-server"));
+    assert!(
+        error
+            .to_string()
+            .contains("/bin/bl\u{e5} mappe/shepr-server")
+    );
     assert!(error.to_string().contains("line one\nline two\t?"));
 
     let hostile = client_status_with_sibling(Some(shepr_api::schema::SiblingServerJson {

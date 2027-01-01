@@ -22,13 +22,16 @@ async fn report_completion_reconciles_the_watch_even_after_the_queue_spent_the_b
         .expect("child");
     let paths = server.app.test_paths().clone();
     let (tx, mut rx) = mpsc::channel(1);
-    let _listener = shepr_api::start_server(
-        tx,
-        Arc::clone(server.lifecycle.stop_signal()),
-        &paths,
-        server.client_shell_boot_id.clone(),
-    )
-    .expect("socket");
+    server.api_server = Some(
+        shepr_api::start_server(
+            tx,
+            Arc::clone(server.lifecycle.stop_signal()),
+            &paths,
+            server.client_shell_boot_id.clone(),
+        )
+        .expect("socket"),
+    );
+    server.open_client_protocol();
     // Settle the fixture launch before starting the real socket deadline.
     target
         .probe(None, false, Instant::now() + Duration::from_secs(5))

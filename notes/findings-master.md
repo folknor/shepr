@@ -60,19 +60,13 @@ remains: an exec that fails after the ready byte still appears as an ordinary
 unsuccessful exit, and no test drives the launcher as a process.
 `crates/shepr-server/src/claude.rs` and Master's process module.
 
-## MST-100 - Master reports a missing Claude launcher without its cause
-
-Drive and resume name why the Claude launcher is unavailable.
-shepr-server/src/app/master/process.rs maps the same lookup failure to a generic
-message. Found by reading, not observed.
-
 ## MST-101 - A deploy host written with capitals is never matched
 
-shepr lowercases the deploy host before comparing it with what the deploy tool
-prints, but the tool prints the host as it is configured. A host with capitals
-in `deploy.toml` would fail the list check, the survey heading and the status
-heading. `crates/shepr-server/src/app/master/deploy.rs`. Found by reading, not
-observed.
+crates/shepr-config/src/projects.rs lowercases the deploy host when it reads the
+destination, while the deploy tool prints the host as it is configured. Master
+compares the two exactly in the list, the survey and the status, so a host with
+capitals in `deploy.toml` fails all three. Keeping the configured spelling in the
+destination, and lowercasing only where hosts are matched, would fix it.
 
 ## MST-016 - The whole client config is reloaded and validated before every call
 
@@ -185,16 +179,6 @@ Represent review as a reason attached to the checked operation. Currently proces
 **Hygiene hunt, master-server.**
 
 * process.rs `INSTRUCTIONS` independently defines action spellings, enum values, examples, wrappers, default agent and ordering. response parses text up to three ways. Orders accepts only sends while Routine accepts any Action. Empty/oversize batches fall through, and malformed action text becomes a fault only if it begins with a brace. draft repeats the brace heuristic. Fenced tool JSON or a leading explanation becomes visible prose. Pin examples with a build test using the real proposal parser, restrict wrappers by type and test the draft/final classification together. Human-language intent, including Codex choice, quoted tasks and a request to navigate, still needs model evaluation and cannot be guaranteed by a text lint.
-
-## MST-035 - Model input carries offers and fields the model never needs
-
-**Hygiene hunt, master-server.**
-
-* model_input uses serde_json::to_value(Event) directly. A Read report's opaque offer and a checked Prompt's offer are forwarded although the model never needs to choose that token. process::drive already strips offer and last_reply for Show. Schema's privacy comment says offers belong only on the wire and in private history. crates/shepr-web/src/master.rs render filters actions but passes Report through. Project a minimal model DTO and test markers in report, prompt, recap and draft. Keep the full evidence in the private ledger. This is unnecessary disclosure to the provider, not evidence of a log leak.
-
-**Design hunt, master-server.**
-
-Keep unstructured external payloads where needed inside typed variants. Event::Report currently permits an arbitrary output paired with an unrelated started link. model_input serializes almost every event wholesale, including offer strings in read reports and resolved prompts. The model has no job supplying these. Use an explicit model projection, separate from the owner's transcript and the server's evidence. This reduces accidental exposure of new fields and makes the Show omission structural.
 
 ## MST-036 - Master talks to its sibling drive process through a command line
 

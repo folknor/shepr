@@ -118,11 +118,16 @@ pub enum RemoteFailureClass {
 impl RemoteFailureClass {
     pub const ALL: [Self; 4] = [Self::Repair, Self::Retry, Self::NoServer, Self::Stopping];
 
-    /// Attach, start and wait all probe the same local socket. An IO
-    /// error here says nothing about the SSH link that reached this host.
+    /// Attach, start and wait all work on the same local socket, files and
+    /// processes. An IO error here says nothing about the SSH link that
+    /// reached this host, so a network kind gets no retry of its own.
     pub fn launch_io(kind: io::ErrorKind) -> Self {
         match kind {
-            io::ErrorKind::TimedOut
+            // An interrupted call or a momentary shortage, such as a process
+            // limit that refuses a spawn, clears without anyone's help.
+            io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::TimedOut
             | io::ErrorKind::ConnectionReset
             | io::ErrorKind::ConnectionRefused
             | io::ErrorKind::ConnectionAborted
@@ -393,18 +398,31 @@ mod tests {
     #[test]
     fn launch_retry_and_link_reachability_answer_different_questions() {
         use RemoteFailureClass::{Repair, Retry};
-        assert_eq!(RemoteFailureClass::launch_io(io::ErrorKind::BrokenPipe), Retry);
+        assert_eq!(
+            RemoteFailureClass::launch_io(io::ErrorKind::BrokenPipe),
+            Retry
+        );
         assert!(!is_link_error_kind(io::ErrorKind::BrokenPipe));
         assert_eq!(
             RemoteFailureClass::launch_io(io::ErrorKind::ConnectionReset),
             Retry
         );
         assert!(is_link_error_kind(io::ErrorKind::ConnectionReset));
-        assert_eq!(RemoteFailureClass::launch_io(io::ErrorKind::NotFound), Repair);
-        assert_eq!(
-            RemoteFailureClass::launch_io(io::ErrorKind::PermissionDenied),
-            Repair
-        );
+        for kind in [io::ErrorKind::Interrupted, io::ErrorKind::WouldBlock] {
+            assert_eq!(RemoteFailureClass::launch_io(kind), Retry);
+            assert!(!is_link_error_kind(kind));
+        }
+        for kind in [
+            io::ErrorKind::HostUnreachable,
+            io::ErrorKind::NetworkUnreachable,
+            io::ErrorKind::NetworkDown,
+        ] {
+            assert_eq!(RemoteFailureClass::launch_io(kind), Repair);
+            assert!(is_link_error_kind(kind));
+        }
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::PermissionDenied] {
+            assert_eq!(RemoteFailureClass::launch_io(kind), Repair);
+        }
     }
 
     #[test]

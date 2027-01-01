@@ -14,6 +14,7 @@ use shepr_launch::local_server;
 use shepr_launch::status::ServerPresence;
 use shepr_platform::{DirectoryWake, DirectoryWatch};
 
+use crate::host::local_io_failure;
 use crate::limits::{
     SERVER_WAIT_MAX, SERVER_WAIT_RECHECK, SERVER_WAIT_SETTLING_RECHECK,
     SERVER_WAIT_UNWATCHED_RECHECK,
@@ -72,17 +73,6 @@ pub fn wait_for_server(paths: &shepr_paths::AppPaths) -> io::Result<ServerWaitEn
             max: SERVER_WAIT_MAX,
         },
     )
-}
-
-/// Polling the directory and stdin can be interrupted or temporarily
-/// unavailable independently of the server probe.
-fn watch_failure(error: &io::Error) -> io::Error {
-    let class = match error.kind() {
-        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => RemoteFailureClass::Retry,
-        kind if shepr_launch::failure::is_link_error_kind(kind) => RemoteFailureClass::Retry,
-        kind => RemoteFailureClass::launch_io(kind),
-    };
-    crate::host::classified_bridge_failure(class, error.kind(), error)
 }
 
 /// What one check of the host's server found.
@@ -157,13 +147,7 @@ fn wait_for_server_with(
                 }
             }
         }
-        let seen = check_server().map_err(|error| {
-            crate::host::classified_bridge_failure(
-                RemoteFailureClass::launch_io(error.kind()),
-                error.kind(),
-                &error,
-            )
-        })?;
+        let seen = check_server().map_err(|error| local_io_failure(&error))?;
         if seen == ServerSeen::Ready {
             return Ok(ServerWaitEnd::Ready);
         }
@@ -178,10 +162,10 @@ fn wait_for_server_with(
         let wake = match &watch {
             Some(watch) => watch
                 .wait_for_entry(input, socket_name, remaining.min(recheck))
-                .map_err(|error| watch_failure(&error))?,
+                .map_err(|error| local_io_failure(&error))?,
             None => {
                 if shepr_platform::poll_fd_readable(input, remaining.min(recheck))
-                    .map_err(|error| watch_failure(&error))?
+                    .map_err(|error| local_io_failure(&error))?
                 {
                     DirectoryWake::Input
                 } else {
@@ -195,7 +179,7 @@ fn wait_for_server_with(
             watch = None;
         }
         if wake == DirectoryWake::Input
-            && input_closed(input).map_err(|error| watch_failure(&error))?
+            && input_closed(input).map_err(|error| local_io_failure(&error))?
         {
             return Ok(ServerWaitEnd::ClientGone);
         }

@@ -109,9 +109,7 @@ impl WindowButton {
         use ContextMenuAction as A;
         matches!(
             self.choice,
-            Choice::Item(
-                A::SplitRight | A::ToggleRightClickPassthrough | A::Close | A::ClosePane
-            )
+            Choice::Item(A::SplitRight | A::ToggleRightClickPassthrough | A::Close | A::ClosePane)
         )
     }
 

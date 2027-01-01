@@ -48,16 +48,6 @@ own path shorthand, listed at the end.
 
 - **Ordering has two definitions.** shepr-vt/src/lib.rs Terminal::write documents both byte order and the exception for scanner-only replies. apply_scan_event sends cell size, colour scheme and XTGETTCAP immediately, while vte defers earlier core queries inside mode 2026. src/effects.rs describes PtyResponse and pty_responses as byte/parser order without that qualification. The DA1 sentinel explains the choice. Specify actual emission order at the public drain and test a core query, scanner query and sentinel in a single synchronized frame, split over reads and ending by timeout. A shared parser dispatch point could restore request order without losing the sentinel.
 
-## TRM-020 - Reading text repeats cell and wrap rules
-
-**Hygiene hunt, terminal.**
-
-- **Read formatting repeats cell and wrap rules.** shepr-vt/src/format.rs push_cell_text reimplements src/cell.rs cell_text_into except for clearing the destination. format_range reads `WRAPLINE` separately from src/read.rs row_wrap and retains a Vec of cell references for an entire soft-wrapped line, even though only the last physical row is trimmed. shepr-mux/src/pane/terminal/helpers.rs terminal_extract_selection uses this path. Share an append operation and wrap accessor, stream completed rows and track the last nonblank byte offset. Test a long wrapped selection, spacer boundaries and trailing blank rows. read_text_screen clamps columns via grid_point while viewport_hyperlink_uri returns ColumnOutOfRange. Make the selection clamp explicit in a selection-specific API and test it apart from strict point lookup.
-
-**Design hunt, terminal.**
-
-For pane reads, keep the distinction between physical detection rows, search with spans and selected text. shepr-vt/src/format.rs format_range and shepr-mux/src/pane/terminal/text.rs TextBufferBuilder independently suppress wide spacers and join soft wraps. The former reads raw flags and buffers a Vec of cell references for the whole logical line. The latter receives CellWide and RowWrap through visit_screen_row_text. Their trim policies differ. Selection trims CellText::Empty only on the final physical row, search uses Unicode trim_end on the joined line, and terminal_screen_row_into in mux terminal/helpers.rs trims each detection row. Do not force all three to return one string. Expose a borrowed row with wrap, cell coverage and blank classification from VT. Stream selection directly into its output with a last-kept byte offset, retaining the special start-on-wide-tail rule. Let search add spans and motion add atoms separately. The two boolean switches on TextBufferBuilder currently allow building neither, and building both is used by the test-only OwnedTextBuffer. Exercise the live separate paths against the same fixtures.
-
 ## TRM-021 - Render snapshots do not know their terminal
 
 **Hygiene hunt, terminal.**
@@ -138,12 +128,6 @@ Emit a parsed frame once with the evidence callers need. Use explicit legacy and
 
 48. **Bracketed paste framing is duplicated.** mux/pane/runtime/input.rs paste_payload hardcodes both delimiters in removal and formatting. shepr-term/src/seq.rs already owns BRACKETED_PASTE_START and END. They agree today. Move framing and delimiter removal into a shared term helper with the pane's control filtering explicit. Keep literal byte tests for nested markers and ordinary whitespace and lint production spellings outside the owner.
 
-## TRM-036 - Mode and key tables check only their last variant
-
-**Hygiene hunt, terminal.**
-
-- **Table checks stop at a named last variant.** shepr-vt/src/modes.rs `MODES` indexes shepr-term/src/modes.rs DecMode by discriminant. The compile-time assertion ends at InBandResize. Appending a variant and its number after that one leaves the assertion and uniqueness loop green while lookup can index past the array. Generate the enum and complete list together or use an exhaustive match. Similarly shepr-term/src/key/tables.rs functional_keys! repeats the matched KeyCode and returned KeyCode on each row. Generate both from one expression or check every row in both directions. Current rows appear consistent.
-
 ## TRM-037 - Help rows and editing rules live with the wrong owner
 
 **Hygiene hunt, terminal.**
@@ -163,32 +147,6 @@ TextEditor::handle_key currently reaches a printable character via input/keybind
 **Hygiene hunt, terminal.**
 
 - **Clipboard route and fallback are split.** shepr-termio/src/host_term/title.rs write_clipboard_bytes tries helpers then OSC 52. shepr-client/src/clipboard_forwarding.rs write_server_clipboard tries helpers itself, checks shutdown, then calls back through forward_clipboard with forced Osc52. No helper runs twice today. Put the decision in one route operation accepting a guarded terminal fallback, with the shutdown check immediately before actual output. Test helper success, timeout and shutdown during the helper. shepr-client/src/terminal_host.rs intentionally waits synchronously for user copies, so a slow helper stalls that event loop up to its deadline. Keep the user/program distinction explicit if moving this work to a queue. docs/clipboard.md still describes successful pane dictation as never pressing Enter, inconsistent with the conditional send described in docs/drive.md and the current scope. Link to the single authoritative decision rule and test ordinary paste separately from dictation.
-
-## TRM-039 - The preview leaves a reader on the terminal
-
-**Hygiene hunt, terminal.**
-
-- **Preview query lifetime is detached from raw mode.** shepr-palette-preview/src/query.rs query_terminal_theme spawns a blocking stdin reader, never joins it and drops RawMode while the reader can still consume another read. On return to a slow output sink it can take subsequent input. stdin and stdout being terminals does not prove they are the same terminal. RawMode::drop ignores restore failure, the while-let loses read errors, and recv_timeout conflates timeout and disconnection with a successful partial theme. A missing background can therefore be reported as a colour limitation after an IO failure. Use one pollable terminal handle and an explicit fallible restore with Drop as backup, returning separate completion, partial, EOF and error outcomes. Inject a reader, writer and clock and test each failure, including terminal mismatch. The existing preview dependency rule would need a termio adapter to reach platform polling.
-
-**Design hunt, terminal.**
-
-*Host probes have different definitions of a reply*
-
-High confidence. shepr-palette-preview/src/query.rs scan_replies and osc_end reframe OSC and CSI despite sharing the color payload parsers in shepr-termio/src/host_term/theme.rs. The preview accepts any private CSI ending in c as the device-attributes sentinel, including `CSI ? c`. termio input/raw_input.rs parse_host_keyboard_probe_response requires nonempty digits or semicolons. consume_host_keyboard_probe_responses skips bracketed paste and opaque control strings. The preview can take a pasted color or sentinel as a reply. It rescans accumulated bytes on each receive, uses an unbounded channel and leaves a blocking stdin reader alive while rendering.
-
-Use one bounded probe reader in termio based on shepr-client/src/terminal_setup.rs query_host_escape_disambiguation and shepr_platform::{poll_fd_readable,read_fd}. Share frame recognition, DA completion and opaque regions, with per-probe accumulation and a deadline. The TUI must retain unrelated bytes. The preview can discard them and keep partial colors on timeout. Distinguish timeout, EOF and read failure from a completed probe lacking a background. Today the thread silently turns a read error into a partial theme and main.rs can blame the terminal's missing color. This is a small development tool, so remove the second reader rather than building a general query scheduler.
-
-## TRM-040 - Preview input is collected without a limit
-
-**Hygiene hunt, terminal.**
-
-- **Preview collection is unbounded by bytes.** The same function uses an unbounded mpsc channel of 4096-byte chunks, accumulates a Vec and rescans the whole prefix per chunk. The two-second deadline begins after writes and is checked only after each scan. It bounds neither queue bytes nor a blocked write. In contrast shepr-client/src/terminal_setup.rs limits startup input to 64 KiB and uses a deadline. Both specify a 4096-byte read in their own limits.rs. Give the preview a bounded incremental decoder, a total byte budget and one IO deadline. Test endless input, fragmented OSC and a missing sentinel with virtual time. A shared terminal read adapter could own the chunk size.
-
-## TRM-041 - Two reply framers disagree
-
-**Hygiene hunt, terminal.**
-
-- **Two reply framers disagree.** preview query.rs DEVICE_ATTRIBUTES_QUERY repeats the suffix of shepr-term/src/seq.rs HOST_KEYBOARD_QUERY_SEQUENCE. scan_replies accepts any CSI starting with ? and ending in c, even an empty parameter list, while shepr-termio/src/input/raw_input.rs parse_host_keyboard_probe_response requires nonempty digits/semicolons. Preview osc_end and termio osc_string_terminator independently recognize BEL/ST. Preview can also recognize reply-shaped text inside bracketed paste or another control string, which consume_host_keyboard_probe_responses explicitly skips. The assertion that every terminal replies in order conflicts with the timeout fallback. Share a bounded reply tokenizer and DA1 recognizer. Test opaque strings, an early sentinel and late replies, and label partial results. Real host ordering cannot be enforced.
 
 ## TRM-042 - Palette replies are assumed to carry one colour
 

@@ -246,12 +246,6 @@ Use a GUI-owned coordinator with a recording identity, input origin (wake, modif
 
 Use a pure event reducer with effects for worker commands, name requests, dispatch and notices. Test the cross product that the current local tests miss, especially release A, start B, late cancel A, failed B, out-of-order names replies, dialog transitions and owner input during finalization. Keep the audio FIFO in Listening::complete and the GUI FIFO for network replies. They order different operations.
 
-## VOX-054 - Interrupt answers can contradict themselves
-
-**Design hunt, voice.**
-
-For interrupts, headless/endpoint_requests.rs interrupt_agent, pane_input.rs check_interrupt and interrupt return static prose for changed work, duplicate interrupt, missing hint, foreground change and queue failure. shepr-protocol/src/command.rs InterruptReply permits sent with a refusal reason or failure without one. shepr-gui/src/session.rs synthesizes a refusal and GUI/listener.rs adds unknown on timeout. Replace the pair with Queued or Refused(reason), leaving unknown delivery to the transport. Preserve server-side once-per-sequence tracking and the explicit no-retry behavior.
-
 # How each report spells its paths
 
 **Defect hunt, agents-host.**

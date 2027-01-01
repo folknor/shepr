@@ -48,8 +48,8 @@ mod render;
 mod rows;
 mod scan;
 pub use cell::{CellBasicData, CellColor, CellStyle, CellText, CellView, CellWide};
-use cell::{cell_text, cell_wide};
 pub use cell::{ColorSource, RenderColors, RowWrap};
+use cell::{cell_text, cell_wide};
 // The terminal vocabulary the emulator speaks lives in `shepr-term`, so the
 // client can share it without linking the emulator; it is re-exported here so
 // emulator users name one crate.

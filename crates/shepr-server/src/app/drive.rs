@@ -151,10 +151,11 @@ impl App {
         profile: Option<LaunchProfile>,
         geometry: super::SpawnGeometry,
     ) -> (Outcome, EndpointEffects) {
-        let (creation, view_changed) = self.observe_projection_change(|app| {
-            app.create_drive_workspace(params, profile, geometry)
-        });
-        let effects = creation.as_ref().map(EndpointEffects::from).unwrap_or_default();
+        let (creation, view_changed) = self
+            .observe_projection_change(|app| app.create_drive_workspace(params, profile, geometry));
+        let effects = creation
+            .as_ref()
+            .map_or_else(|_| EndpointEffects::default(), EndpointEffects::from);
         let response = creation.and_then(|outcome| {
             let public = self
                 .state
@@ -520,6 +521,7 @@ pub(crate) fn resolve_profile(
     select_profile(&profiles, p.agent, name).map_err(|error| error.to_string())
 }
 
+#[derive(Debug)]
 pub(super) enum ProfileError {
     Unavailable(DriveAgent, Vec<String>),
     Invalid,
@@ -619,6 +621,7 @@ pub(super) fn test_arguments(
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
 #[test]
 fn codex_sandbox_and_approval_switches_belong_to_profiles() {
     let submission = Prompt::new("review").expect("submission");

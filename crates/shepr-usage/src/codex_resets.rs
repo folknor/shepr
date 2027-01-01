@@ -12,18 +12,9 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-pub const ORIGIN: &str = "https://codex-resets.com";
-
-#[test]
-fn reset_links_match_the_anonymous_check() {
-    // The fetcher and clients have no direct dependency on each other.
-    for doc in [
-        include_str!("../../../docs/layout.md"),
-        include_str!("../../../docs/web.md"),
-    ] {
-        assert!(doc.contains(&format!("[Codex Resets]({ORIGIN})")));
-    }
-}
+/// The clients link to this site but cannot depend on this crate. Each side
+/// checks its own copy against the documented link.
+const ORIGIN: &str = "https://codex-resets.com";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Schedule {
@@ -304,6 +295,18 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
     use std::io::{BufRead, BufReader, Write};
+
+    #[test]
+    fn reset_links_match_the_anonymous_check() {
+        let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
+        for name in ["layout.md", "web.md"] {
+            let text = std::fs::read_to_string(docs.join(name)).expect("doc");
+            assert!(
+                text.contains(&format!("[Codex Resets]({ORIGIN})")),
+                "{name}"
+            );
+        }
+    }
 
     fn status(scheduled: &Value) -> String {
         json!({

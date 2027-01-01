@@ -48,7 +48,11 @@ impl PinnedLocation {
 fn eligible_workspaces(
     endpoints: &[ClientShellEndpoint],
 ) -> impl DoubleEndedIterator<
-    Item = (&ClientEndpointId, &ClientShellSnapshot, ConnectionGeneration),
+    Item = (
+        &ClientEndpointId,
+        &ClientShellSnapshot,
+        ConnectionGeneration,
+    ),
 > {
     endpoints.iter().filter_map(|endpoint| {
         if endpoint.state.stale() {
@@ -105,10 +109,18 @@ impl ClientShellState {
         let local = active.filter(|_| !fleet).map(|s| (presented, s));
         let machines = eligible_workspaces(if fleet { &self.endpoints } else { &[] })
             .map(|(id, snapshot, _)| (id, snapshot));
-        let rows = local.into_iter().chain(machines).flat_map(|(id, snapshot)| {
-            snapshot.workspaces.iter().map(move |w| (id, w.workspace_id))
-        });
-        let current = |(id, workspace)| id == presented && Some(workspace) == focused;
+        let rows = local
+            .into_iter()
+            .chain(machines)
+            .flat_map(|(id, snapshot)| {
+                snapshot
+                    .workspaces
+                    .iter()
+                    .map(move |w| (id, w.workspace_id))
+            });
+        let current = |(id, workspace): (&ClientEndpointId, WorkspaceId)| {
+            id == presented && Some(workspace) == focused
+        };
         if backwards {
             other_workspace(rows.rev(), current)
         } else {

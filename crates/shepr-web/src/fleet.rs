@@ -394,10 +394,9 @@ impl Browser {
             }
             _ => {}
         }
-        let v = self
-            .view
-            .as_mut()
-            .filter(|v| v.id == id && v.live(session) && matches!(v.cursor, Cursor::Pinned { .. }))?;
+        let v = self.view.as_mut().filter(|v| {
+            v.id == id && v.live(session) && matches!(v.cursor, Cursor::Pinned { .. })
+        })?;
         if op == "take" {
             let intent = msg["intent"].as_u64().filter(|n| *n > v.intent)?;
             v.intent = intent;

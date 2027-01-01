@@ -223,20 +223,6 @@ cannot print it into the preamble, and there is no other channel to the client.
   cancellation followed by late answers across the two lanes. No practical
   counter exhaustion or current id collision found.
 
-## NET-046 - The stop-all guard rereads the environment and hides errors
-
-**Hygiene hunt, client-remote.**
-
-- **The stop-all guard reads the environment again and loses errors.** P/profile.rs
-  in_own_profile_pane returns false when marker parsing reports problems. Its comment relies on
-  path resolution reporting them. The ordinary config path in P/app_paths.rs reads only the
-  profile, never SHEPR_ENV. Thus a padded or non-UTF-8 SHEPR_ENV can fail resolve_for_client but
-  pass src/cli/stop.rs run_stop_command's guard. A well-formed value other than "1" is also
-  treated as outside by both. Carry a fallible, once-resolved pane owner into the guard, test
-  malformed text before any fleet work and keep valid cross-profile use. P/profile.rs marker,
-  from_marker and the error message independently spell release and dev. Derive decoding from
-  marker and test the actual marker round trip as well as cargo profile mapping.
-
 ## NET-047 - Runtime root rules are scattered and need HOME
 
 **Hygiene hunt, client-remote.**
@@ -347,32 +333,6 @@ cannot print it into the preamble, and there is no other channel to the client.
   unlike sibling_server_executable's detailed metadata errors. Return a diagnostic with the
   fallback.
 
-## NET-055 - Build ids are printed twice and parsed loosely
-
-**Hygiene hunt, client-remote.**
-
-- **Build displays duplicate the ID.** L/guidance.rs running_build_mismatch and
-  remote_sibling_mismatch print build_version() followed by a separate BUILD_ID.
-  shepr-protocol/lib.rs and build.rs already format version+id. C/handshake.rs
-  local_build_mismatch separately flattens guidance and R/machine_ssh.rs attempt writes another
-  install instruction. Use a common structured pair and assert one occurrence per displayed
-  identity. L/invocation.rs parse_server_version_line also accepts a missing separator after
-  shepr-server because strip_prefix is followed by trim. Require the emitted delimiter and test
-  fused words and trailing garbage.
-
-## NET-056 - Legitimate names are shown as unknown
-
-**Hygiene hunt, client-remote.**
-
-- **Some status fields lose usable names.** R/server_lifecycle.rs remote_display_value and
-  L/guidance.rs remote_sibling_mismatch duplicate the printable ASCII predicate. A legitimate
-  non-ASCII socket path becomes "unknown", while binary and other fields pass through L/text.rs
-  RemoteText, which permits printable Unicode and newlines. Define separate single-line and
-  multiline renderers once, test Unicode, control bytes and tabs. R/discovery.rs
-  client_build_mismatch also has unknown-identity fallbacks unreachable through
-  parse_client_status_json's identity filter. Represent a validated status with mandatory
-  identity or give missing identity its own error before selection.
-
 ## NET-057 - Client logs can keep private paths and command output
 
 **Hygiene hunt, client-remote.**
@@ -437,22 +397,6 @@ cannot print it into the preamble, and there is no other channel to the client.
   a_stderr_pipe_held_by_a_background_process_does_not_block_the_result has to wait the real
   drain grace. Supply a private timing policy to runner and bridge tests.
 
-## NET-061 - Unused exit codes and a hidden client command
-
-**Hygiene hunt, client-remote.**
-
-- **Exit and grammar leftovers.** L/daemon_exit.rs FAILED_EXIT_CODE has no use beyond its
-  definition in the Rust tree I searched. DaemonExit::code is used by its own round-trip test
-  while production emits process_status().code(). L/stop.rs ServerStopExit repeats the mapping
-  in discriminants, process_status and from_code, although numeric values already come from
-  L/process_status.rs. Use one projection with round-trip tests and remove unused public
-  aliases. The hidden top-level client command in src/cli/spec.rs, src/cli.rs and src/main.rs is
-  the distinct route to C/startup.rs run_client without normal preflight. I found parser tests
-  but no in-tree operator or script invocation of that bare command in my search. Candidate for
-  deletion only, with lower confidence because external use is unknown. Keep status client and
-  the bridge commands. A build check can inventory hidden commands and their producer or
-  documented purpose.
-
 ## NET-062 - A silent listener can be taken for an absent one
 
 **Design hunt, client-remote.**
@@ -466,12 +410,6 @@ L/status.rs status_probe_has_no_answer groups no listener, peer gone, timeout, e
 Two other boundaries matter here.
 
 - PipeCapture::spawn_tail is appropriate for diagnostics. R/process.rs also uses it for machine-readable stdout. R/limits.rs caps that at 1 MiB. Overflow silently drops the front including the output marker. normalize_remote_stdout can then report a missing marker for a successful command. Separate bounded complete output with an explicit overflow outcome from diagnostic tails. I did not establish which current drive responses reach that limit.
-
-## NET-064 - The same probe error is classified twice
-
-**Design hunt, client-remote.**
-
-One actual duplicated policy is how to classify IO from local_server::server_presence on the remote host. R/host.rs attached_server_status uses L/local_server.rs LaunchError::remote_failure_class and L/failure.rs launch_io_allows_retry. R/server_wait.rs classified_wait_failure adds Interrupted, WouldBlock and the host/network unreachable and network-down kinds via is_link_error_kind. These paths can report Repair and Retry for the same probe. Put the shared probe decision in launch. Classify directory-watch errors separately if needed.
 
 ## NET-065 - Two sites decide which command shows a location
 

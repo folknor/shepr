@@ -107,13 +107,13 @@ impl App {
             }
             // Both need loop-owned preparation. In particular, the app cannot
             // interpret a missing lookup result as a request for defaults.
-            AppMethod::Master(_) | AppMethod::DriveStart(_) => Err(
-                shepr_api::error::ApiError::new(
+            AppMethod::Master(_) | AppMethod::DriveStart(_) => {
+                Err(shepr_api::error::ApiError::new(
                     shepr_api::error::ApiErrorCode::ServerUnavailable,
                     "request requires the headless dispatcher",
                 )
-                .refused(),
-            ),
+                .refused())
+            }
             AppMethod::DriveList(_) => Ok(self.drive_list()),
             AppMethod::DrivePrompt(params) => self.drive_prompt(&params),
             AppMethod::DriveRead(target) => self.drive_read(&target.pane_id),

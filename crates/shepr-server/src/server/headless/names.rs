@@ -387,7 +387,10 @@ mod tests {
             service.matches.lane(extra.clone()),
             Err(LookupFailure::Full)
         ));
-        assert!(matches!(service.refresh.lane(extra), Err(LookupFailure::Full)));
+        assert!(matches!(
+            service.refresh.lane(extra),
+            Err(LookupFailure::Full)
+        ));
         let starts = Lanes::<PathBuf>::default();
         let start = starts.lane("fern".into());
         assert_eq!(lookup(start, NAME_LOOKUP_TIMEOUT, || 42).await, Ok(42));

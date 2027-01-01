@@ -163,10 +163,11 @@ impl ClientShellState {
             action,
             KeybindAction::PreviousWorkspace | KeybindAction::NextWorkspace
         ) {
-            if let Some((endpoint, workspace)) =
-                self.workspace_step(action == KeybindAction::PreviousWorkspace)
-            {
-                self.focus_or_activate(Location::workspace(endpoint.clone(), workspace), outcome);
+            let target = self
+                .workspace_step(action == KeybindAction::PreviousWorkspace)
+                .map(|(endpoint, workspace)| Location::workspace(endpoint.clone(), workspace));
+            if let Some(target) = target {
+                self.focus_or_activate(target, outcome);
             }
             return true;
         }

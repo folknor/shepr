@@ -501,7 +501,9 @@ impl Desktop {
                     let list = self.sidebar(cx, widget, &scroll);
                     if widget == Widget::Sidebar {
                         let rail = d
-                            .when(self.live.uses_default_rail(), |d| d.pb(self.indicator_height()))
+                            .when(self.live.uses_default_rail(), |d| {
+                                d.pb(self.indicator_height())
+                            })
                             .flex()
                             .flex_col()
                             .child(

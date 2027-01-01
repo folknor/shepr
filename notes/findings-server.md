@@ -562,44 +562,13 @@ unrepresentable. Test stale producer, detector after child exit, clipboard
 to a hidden workspace and replacement during a held death together at this
 boundary.
 
-## SRV-054 - Observer and interrupt requests allow invalid combinations
+## SRV-054 - Observer and interrupt messages can still spell invalid states
 
-**Design hunt, server-core.**
-
-*Observer and interrupt are weaker protocols inside a typed endpoint*
-
-High confidence. shepr-protocol/command.rs has ObserverRequest with a u64
-id, Option<u64> runtime and independent action. Read can supply a revision
-without a runtime, Input can omit the runtime, Follow can have neither form
-of evidence. Input accepts all ClientPaneInputEvent variants. In
-server/headless/endpoint_requests.rs::observe_pane the runtime's typed
-generation is stripped with get(). The handler rejects some combinations
-and admits only paste, dictation and key press without generated text.
-Read with a revision but no pin can return Unchanged without ever handing
-the caller a generation. shepr-web/fleet.rs::View normally keeps these in
-step. This is a representable error, not a claim of misdelivery by that UI.
-
-Use Open, Follow(evidence), Read(pin, since) and Input(pin, observer input).
-A pin carries pane and boot-scoped generation. Share the opaque generation
-type below mux and protocol, leaving allocation with the producer. Keep
-the envelope boot check. Give Follow evidence two cases, a nonempty start
-submission or an existing agent with optional origin. Compare
-shepr-client/master_pane.rs::probe, shepr-web/fleet.rs::link and the
-server's Follow arm. All currently encode that distinction through the
-presence of agent. Preserve fresh drive evidence at admission. Extract the
-typed live observation behind App::drive_read so this arm need not stringify
-a PublicPaneId and unpack a JSON API ResponseResult.
-
-ObserverReply returns Result<Observation, String>. InterruptReply has sent
-and an optional reason, allowing success with a failure reason.
-interrupt_agent, check_interrupt and interrupt in server/pane_input.rs
-collapse lost focus, changed work, already interrupted, absent evidence
-and queue failure to prose. Use separate typed results with Display for
-the existing notices. Keep observer and interrupt ids distinct from each
-other and from the envelope RequestId. A read should only answer text or
-unchanged. An input should only acknowledge queueing or explain refusal.
-View::reply currently ignores unexpected successful read variants and
-reports any successful pending input variant as success.
+Both ends now check observer requests and interrupt answers and refuse the
+contradictory ones. What remains: the wire types in
+crates/shepr-protocol/src/command.rs still allow those combinations, the ids are
+bare numbers and the refusals travel as prose. A page key from an observer that
+only scrolls locally is also answered as queued.
 
 ## SRV-055 - The shared projection reads live state once per client
 

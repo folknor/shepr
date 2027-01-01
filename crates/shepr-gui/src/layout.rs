@@ -63,7 +63,6 @@ impl Plan {
             widgets: Vec::new(),
         };
         plan.place(&layout.root, full, &|w| match w {
-            // Old layouts may still name the retired dictation slot.
             Widget::Tabs => !master,
             Widget::Usage => usage,
             Widget::Notices => notices,

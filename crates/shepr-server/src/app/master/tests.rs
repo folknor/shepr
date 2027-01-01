@@ -503,7 +503,9 @@ fn a_new_batch_cannot_repeat_an_uncertain_start() {
 #[test]
 fn model_keeps_reply_and_prompt_but_never_their_offers() {
     let events = [
-        Event::Owner { text: "read".into() },
+        Event::Owner {
+            text: "read".into(),
+        },
         Event::Report {
             output: json!({"offer":"read-marker","last_reply":"evidence"}),
             started: None,

@@ -428,9 +428,11 @@ impl ClientShellState {
             }
             ContextMenuAction::Zoom => {
                 // A toggle must still mean the direction printed on the row.
-                if snapshot.workspaces.iter().any(|w| {
-                    w.workspace_id == *pane_id.workspace_id() && w.zoomed == zoomed
-                }) && let Some(pane_id) = self.endpoints.active.zoom_target(pane_id)
+                if snapshot
+                    .workspaces
+                    .iter()
+                    .any(|w| w.workspace_id == *pane_id.workspace_id() && w.zoomed == zoomed)
+                    && let Some(pane_id) = self.endpoints.active.zoom_target(pane_id)
                 {
                     self.push_endpoint_command(
                         EndpointCommand::PaneZoom(PaneZoomParams { pane_id }),

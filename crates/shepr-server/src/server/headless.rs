@@ -1059,10 +1059,12 @@ impl HeadlessServer {
         else {
             match reply {
                 PendingReply::Api(tx) => {
-                    let _sent = tx.send(Err(shepr_api::error::ApiError::new(
+                    // No worker took the request, so nothing was handed off.
+                    let busy = shepr_api::error::ApiError::new(
                         shepr_api::error::ApiErrorCode::EndpointBusy,
                         "Server busy",
-                    )));
+                    );
+                    let _sent = tx.send(Err(busy.refused()));
                 }
                 PendingReply::Endpoint(client, boot, request) => self.queue_endpoint_reply(
                     client,

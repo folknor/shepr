@@ -563,7 +563,9 @@ impl EndpointHub {
             if let Some(pending) = position.and_then(|i| self.window_requests.remove(i)) {
                 match result {
                     Ok(EndpointReply::Observed(a))
-                        if pending.observation.is_some_and(|expected| expected.accepts(a)) =>
+                        if pending
+                            .observation
+                            .is_some_and(|expected| expected.accepts(a)) =>
                     {
                         shell.observed.push(a.clone());
                     }

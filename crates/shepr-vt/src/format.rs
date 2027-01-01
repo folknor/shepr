@@ -15,7 +15,10 @@ impl Terminal {
         if start.row.0 >= self.total_rows() || end.row.0 >= self.total_rows() {
             return Err(ReadError::RowNotRetained);
         }
-        let last = self.cols().checked_sub(1).ok_or(ReadError::RowNotRetained)?;
+        let last = self
+            .cols()
+            .checked_sub(1)
+            .ok_or(ReadError::RowNotRetained)?;
         start.col = start.col.min(last);
         end.col = end.col.min(last);
         let mut out = String::new();

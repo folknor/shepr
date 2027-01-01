@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 
 /// An announced, still pending reset for Codex. This is fleet-wide,
 /// independent of a particular subscription's reported limits.
-/// Clients take the first announcement across hosts. Publishing a failed
-/// check as Some would mask another host's announcement in that selection.
+/// Clients take the first one any host sends, so send None after a failed
+/// check. Anything else would hide an announcement another host did read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodexReset {
     pub banked: bool,

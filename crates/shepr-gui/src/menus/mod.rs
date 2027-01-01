@@ -165,7 +165,11 @@ impl Desktop {
         }
         match &command.action {
             Run::Shell(shell) => self.display.destination()?.disabled_reason(shell.binding()),
-            Run::Index(action) => self.display.destination()?.disabled_reason(*action),
+            // `None` enables a row, so a missing destination needs its own reason.
+            Run::Index(action) => self
+                .display
+                .destination()
+                .map_or(Some("Pane unavailable"), |d| d.disabled_reason(*action)),
             Run::Local("copy_meters") if self.figures().is_none() => {
                 Some("Enable meters and wait for a sample")
             }

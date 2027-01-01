@@ -1047,22 +1047,13 @@ fn model_input(
         // content at the CLI before the report reaches the ledger.
         let mut row = match e {
             Event::Report { output, .. } => {
-                serde_json::json!({"kind":"report","output":Event::public_output(output)})
-            }
-            Event::Running { action } | Event::Approval { action } => {
-                let mut action = serde_json::to_value(action)?;
-                if let Some(fields) = action.as_object_mut() {
-                    fields.remove("offer");
-                }
-                let kind = if matches!(e, Event::Running { .. }) {
-                    "running"
-                } else {
-                    "approval"
-                };
-                serde_json::json!({"kind":kind,"action":action})
+                serde_json::json!({"kind":"report","output":Event::without_offer(output)})
             }
             _ => serde_json::to_value(e)?,
         };
+        if matches!(e, Event::Running { .. } | Event::Approval { .. }) {
+            row["action"] = Event::without_offer(&row["action"]);
+        }
         if matches!(e, Event::Owner { .. }) {
             row["machines"] = machines.clone();
             if let (Some(target), Some(data)) = (row.as_object_mut(), extra.as_object()) {

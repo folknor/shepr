@@ -430,21 +430,6 @@ terminal_setup.rs HostMouseMode and HostMouseInputProbe split the applied shepr_
   intentional. I found no independent defect in conditional sidebar token
   evaluation, scroll-lane ticket handling or the list reveal calculations.
 
-## TUI-050 - Menus offer actions that execution would refuse
-
-**Design hunt, tui-shell.**
-
-*Compute action availability from the same targets as execution*
-
-High confidence. Several answers already differ.
-
-- shepr-gui/src/sidebar.rs command_counts returns three usize values for the selected machine's workspace count, focused workspace's pane count and non-stale agents. shepr-gui/src/menus/mod.rs disabled feeds them to shell/window.rs WindowCommand::disabled_reason. PreviousWorkspace and NextWorkspace are disabled with one local-to-that-machine workspace even if a second machine has a workspace. shell/navigation/endpoint_navigation.rs handle_endpoint_navigation cycles the whole eligible fleet whenever multi_endpoint_active. Indexed workspace switching in shell/navigation/actions.rs is machine-local, so changing the one count to a fleet total would break a different command.
-- The window enables LastPane when previous_pane_id is Some. ActiveProjection::accept in shell/endpoints.rs records the previous focus even if removed. plain_command_for_action in navigation/actions.rs checks existence and inequality, so closing the previous pane can leave an enabled command with no action.
-- shell/overlays/context_menu.rs open_pane_context_menu and items allow SwapWithFocusedPane for any different focused pane. shell/window.rs window_panel hides the item across workspaces, after assigning panel.selected from the unfiltered index. ContextMenuOverlay::move_selection and activate still use the original list. activate_pane_context_action submits a swap and a separate focus. shepr-server/src/app/api/panes/geometry.rs handle_pane_swap treats cross-workspace pairs as a successful no-op. A native agent menu can therefore have different keyboard and visible rows. I did not confirm that the TUI can open this menu on a foreign workspace.
-- Zoom's lone-pane rule is independently encoded by open_pane_context_menu, plain_command_for_action and disabled_reason. These agree on the normal case. Keep the server's independent enforcement on current state.
-
-Have a shared action resolver produce an available plan with concrete targets or a typed disabled reason from a snapshot and fleet index. Use it for the menu, palette and binding paths. Resolve again at dispatch against current evidence. Give menu rows stable actions, derive the selected visible index after filtering and let both renderers consume the same eligible list. Keep local-only window commands in GPUI.
-
 ## TUI-051 - Fleet navigation depends on sidebar rendering
 
 **Design hunt, tui-shell.**

@@ -345,9 +345,9 @@ impl ActiveProjection {
     ) -> Option<shepr_protocol::PublicPaneId> {
         let panes = &self.snapshot()?.panes;
         (panes.iter().any(|p| p.pane_id == id)
-            && panes.iter().any(|p| {
-                p.pane_id != id && p.pane_id.workspace_id() == id.workspace_id()
-            }))
+            && panes
+                .iter()
+                .any(|p| p.pane_id != id && p.pane_id.workspace_id() == id.workspace_id()))
         .then_some(id)
     }
 

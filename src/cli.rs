@@ -5,9 +5,8 @@ use clap::ArgMatches;
 use shepr_api::client::{ApiClient, ApiClientError};
 use shepr_api::schema::{Request, ResponseResult};
 use shepr_launch::invocation::{
-    COMMAND_DETECT, COMMAND_MAN, COMMAND_REMOTE_CLIENT_BRIDGE,
-    COMMAND_REMOTE_WAIT_FOR_SERVER, COMMAND_STATUS, COMMAND_STOP, FLAG_START,
-    option_name_from_flag,
+    COMMAND_DETECT, COMMAND_MAN, COMMAND_REMOTE_CLIENT_BRIDGE, COMMAND_REMOTE_WAIT_FOR_SERVER,
+    COMMAND_STATUS, COMMAND_STOP, FLAG_START, option_name_from_flag,
 };
 
 /// Writes CLI output to stdout, as `std::print!` does (a failed write

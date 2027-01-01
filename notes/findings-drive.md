@@ -38,28 +38,6 @@ reading a partial manifest grammar. Custom install roots (`CARGO_HOME`) and the
 full build selection are not covered. Either the build tool publishes an install
 inventory, or shepr keeps a documented subset and says unknown outside it.
 
-## DRV-013 - Profiled and plain starts take different dispatch paths
-
-**Defect hunt, drive-api.**
-
-- The comment in `server/headless/api_dispatcher.rs` says no socket method changes topology. DriveStart creates a workspace, and profiled starts commit later through `server/headless/names.rs`. Both routes invalidate the view by different means. The comment is stale. I did not establish a missed render.
-
-**Hygiene hunt, drive-api.**
-
-- server/server/headless/api_dispatcher.rs says no socket method changes topology. drive.start creates a workspace. server/server/headless.rs dispatch_api_request branches on profile presence before draining internal events, syncing titles, observing projection changes, creating an automatic workspace and using send_api_response. names.rs instead posts a completion that calls drive_start, marks the view on success and drops the reply send result. app/api.rs would pass None for every start if called directly. The comment is false today. I did not establish a missed repaint or a launch after shutdown. Give both paths one commit handler with the same lifecycle check, effects and reply handling. Test completion racing shutdown and a pane death with and without a profile. The typed workspace endpoint already models committed effects separately from success.
-
-**Design hunt, drive-api.**
-
-*Route by execution owner and settle workspace creation once*
-
-High confidence in the split, medium in visible consequences. api/schema.rs define_methods already provides a sound single source for wire names, logging and socket versus app routing. Inside the app route, server/server/headless.rs dispatch_api_request intercepts Master and profiled starts. server/app/api.rs still has a Master error arm and calls drive_start(params, None) for everything that reaches its start arm. The profiled half is in server/server/headless/names.rs profile_start beside dictation vocabulary. It runs lookup in a bounded lane, then posts a closure to call drive_start and mark_view_changed directly. Ordinary starts drain internal events, synchronize titles, compare projection revisions and check automatic workspace creation. The two paths also answer through different send helpers.
-
-server/server/headless/api_dispatcher.rs says no socket method changes topology. drive_start creates a workspace through app/creation.rs create_workspace_with_agent. app/api/workspaces.rs handle_workspace_create turns the same WorkspaceCreationOutcome into EndpointEffects. app/api/endpoint.rs treats membership changes as immediate PTY source changes and server/headless/endpoint_requests.rs reconciles locations and syncs focus. Drive discards the creation outcome after obtaining the root. The paths already disagree on how to settle the same mutation. A newly added headless workspace may have no viewers, so I am not claiming a demonstrated focus or resize bug.
-
-Give the headless dispatcher an explicit preparation route and a common commit for both starts. Extract the bounded filesystem lane facility from names, preserve fresh uncached lookup, and return a prepared launch or typed failure. Feed the committed workspace effect to one settlement routine with optional requester navigation. Never navigate a client because a drive workspace appeared. Keep shutdown admission and response completion explicit. Test both launches with attached clients, a pending pane death, lookup delay and shutdown. App-only tests cannot reach the profiled dispatch.
-
-Move endpoint-only layouts, workspace, pane copy, geometry, cwd and navigation out of app/api into an endpoint module. Move panes/reports to JSON integration handling, and session.rs ProjectionInput beside app/agents.rs and shell projection. Today panes.rs imports two protocols and reports.rs receives its JSON vocabulary through use super::*. Split panes/tests.rs along copy, geometry, focus and launch behaviors. Keep the shared projection revision observer and typed effects on errors. A refusal can follow a real mutation.
-
 ## DRV-014 - Drive describes an agent by the workspace's construction directory
 
 **Defect hunt, drive-api.**
@@ -80,12 +58,6 @@ Move endpoint-only layouts, workspace, pane copy, geometry, cwd and navigation o
 High confidence. The same DriveStart.project string names a project in src/cli/drive.rs parse and an absolute directory after Action::method. project_path drops PathBuf into a String. server/app/drive.rs drive_start rebuilds AbsolutePath. An unprofiled direct JSON request accepts any absolute directory. A profiled request asks Catalog::effective_profiles for any present entry at the same path. Neither operation can still identify which catalog key was selected. An entry that moves between listing and launch can be silently selected at its new location even with an unchanged expected_profile. I did not establish whether direct absolute-path starts are intentionally a separate capability.
 
 Use ProjectName for the target lookup and a resolved project carrying key, absolute path and provenance for launch. If explicit absolute directory starts are desired, name them separately. Keep the target responsible for its own registry, retain Programs fallback and conflicting-path refusal, and make a changed listed path observable when the caller depends on that listing. The final chdir is a necessary recheck. shepr-pty/src/command.rs agent already calls require_cwd, so the fresh shell's fallback does not accidentally apply to drive.
-
-## DRV-016 - The guide overstates the Codex read-only default
-
-**Hygiene hunt, drive-api.**
-
-- No profile bypasses profile_args entirely, including approval, summary and sandbox switches. docs/drive.md says omission uses agent defaults, then describes Codex as taking read-only by default and never approval. Qualify the latter as profiled launches. Pin separate argv fixtures for bare, profiled default and workspace-write. Keep profile defaults out of a second prose-only policy.
 
 ## DRV-018 - Launch failures lose their stage and cause
 
@@ -233,12 +205,6 @@ Two budgets deserve explicit treatment. shepr-launch/src/limits.rs allows a 60-s
 **Hygiene hunt, drive-api.**
 
 - API/server/listener.rs Dispatch::classify_and_serve drops the unclassified ConnectionSlot before admitting. When admission is full it runs serve inline, including reject_busy_connection or refuse_client. Those threads now hold neither classification nor service slots and bypass the bounded refuser queue. Repeated peers that send their first byte just after classification can create more simultaneously waiting refusal threads than the advertised caps. This is a structural gap, with actual concurrency dependent on scheduling. Keep the slot through inline refusal or route all refusals through the bounded queue. Test delayed first bytes while service slots are occupied and count live workers. hand_off on a full queue also writes an idless refusal on the accept thread. Keep that fallback strictly nonblocking.
-
-## DRV-045 - App requests queue during restore and can run after their timeout
-
-**Hygiene hunt, drive-api.**
-
-- API/server/api_service.rs route_request checks stopping for app methods but gate.is_open only contributes to pong. Raw app requests can queue during restore and execute later, even after the socket timeout. CLI drive checks starting, src/cli.rs ensure_server_build_matches for detect checks only build. The timeout response explicitly warns work may still run. Decide admission per method at the gate and test a slow restore with a queued start and hook. Keep ping and conditional stop available throughout.
 
 ## DRV-047 - API logging loses codes and uses inconsistent levels
 

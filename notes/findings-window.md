@@ -49,16 +49,6 @@ tests. Separately, live/command.rs and shepr-server/src/app/master/process.rs
 report whether windows accepted a saved layout through the exit status and
 prose, so a caller cannot tell saved, accepted and rejected apart.
 
-## WIN-017 - The retired voice widget is still accepted
-
-**Defect hunt, window.**
-
-- The layout validator still accepts the unlisted voice widget in crates/shepr-layout/src/decode.rs. layout.rs intentionally hides it and tests the behavior. This is a surviving compatibility exception, not evidence that a voice slot is promised.
-
-**Hygiene hunt, window.**
-
-- **Retired Voice is still legal and can never draw.** shepr-layout/lib.rs Widget::Voice, decode.rs widget, layout.rs Plan::for_view and main.rs content accept then always hide it. The unknown-widget list and docs/layout.md omit it. legacy_voice_and_hidden_tabs_collapse_with_their_gaps and shepr-layout/tests/layout.rs duplicate-voice fixture explicitly exercise compatibility. This is live parsing for a dead slot, not proof no personal script still names it. Remove it and change the fixtures to rejection if dropping that compatibility. Derive the diagnostic names and a guide roster check from the accepted set.
-
 ## WIN-022 - Clipboard and receipt slots are locked during desktop calls
 
 **Hygiene hunt, window.**
@@ -90,20 +80,6 @@ Local restart offers in session.rs connect and main.rs use formatted question te
 **Hygiene hunt, window.**
 
 - **There is a log sink but almost no local event trail.** main.rs initializes shepr-gui.log. I found no structured_log calls in the non-voice GUI sources. Session termination, layout publication loss, listener exit, history read failure, child verification failure and settings save failure are examples where UI-only strings or discarded Results leave no durable cause here. Lower layers can log their own failures. Use shepr_platform::structured_log with the existing client or appropriate subsystem from scripts/check_structured_logs.py, once per transition, with operation, window, machine or revision and error kind. Avoid per-frame, per-poll and per-glyph spam. Test captured events with sentinel secrets. The existing script checks emitted calls, not missing events. Keep the standalone stdout handoffs, especially the server's layout command protocol and SSH answer pipe.
-
-## WIN-028 - Layout undo forgets whether the default was in use
-
-**Hygiene hunt, window.**
-
-- **Undo loses the meaning of default.** Files::change stores `DEFAULT` bytes for an absent override. Undo infers absence by comparing to the current build's `DEFAULT`. After a default change it can install the old shipped text as a permanent override. A deliberate override byte-identical to the default is indistinguishable. Conversely applying exported default text creates an override. main.rs content uses Live::is_default to stack usage and pad the indicator, so an exported and reapplied script can render differently from the embedded one. Store default as a tagged history entry and give default-only layout behavior a defined owner. Test upgrade, explicit identical override and export/apply with usage. docs/layout.md should explain any intentional distinction.
-
-**Design hunt, window.**
-
-*The undo stack loses the origin of the default*
-
-High confidence, observable even without an upgrade. live.rs Source distinguishes Ok(None) from Ok(Some(text)). revision calls one default and hashes the other. Desktop::content in main.rs gives only the default a measured stack for usage and reserves indicator space. Files::change passes old.as_deref().unwrap_or(`DEFAULT`) to publish_pair and undo reconstructs absence by next == `DEFAULT`. Applying an explicit copy of default.lua, applying another layout, then undoing removes layout.lua and changes the rail policy. Conversely, after the bundled source changes, an old backup of absence can come back as a pinned custom file. Files::reset retains an existing file by rename but the same undo inference applies.
-
-Store BuiltIn or Custom(source) in each history entry and derive revision from that identity. Reset should retain a recoverable unreadable original where possible. Keep the active layout.lua directly editable. Replace change(Option<String>, Option<(&str, Option<&str>)>) with apply and undo intents carrying the appropriate base and backup evidence. Keep the compare under the edit lock and the reread after evaluation. Those checks cover real races. Test explicit identical bytes, a changed bundled version and reset of a broken file.
 
 ## WIN-029 - Layout revisions cannot tell builds or failures apart
 
@@ -341,6 +317,13 @@ Move pane arrival to the visit controller described above. Move shared native pr
 **Design hunt, window.**
 
 session.rs drive also multiplexes three request maps with bare u64 keys. Master allocates a local counter and retains WindowTarget, names and interrupts use caller ids and keep only senders. Only Master prunes on target loss. The hub already checks connection and request identity. Keep those checks. Give the bridge typed pending requests with target and cancellation, distinguish failure before dispatch from a lost answer, and let the bridge own completion on disconnect. I did not find a demonstrated cross-map collision.
+
+## WIN-100 - A command menu row can look available and do nothing
+
+`Desktop::disabled` in crates/shepr-gui/src/menus/mod.rs judges a row by the
+displayed destination, while opening the menu and running a row also require that
+destination to have the focus. Rows that run a shell command look available even
+with no destination at all. Found by reading, not observed.
 
 # How each report spells its paths
 

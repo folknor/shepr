@@ -153,11 +153,12 @@ pub(crate) fn meter(
 // limits-exempt: launcher status byte on the private Master pipe.
 pub(crate) const READY: u8 = 1;
 pub(crate) const MISSING: u8 = 2;
-pub(crate) const PATH_FAILED: u8 = 5;
-pub(crate) const HOME_FAILED: u8 = 6;
 // limits-exempt: launcher status byte on the private Master pipe.
 pub(crate) const LOGIN_FAILED: u8 = 3;
 pub(crate) const NO_DIRECTORY: u8 = 4;
+// limits-exempt: launcher status byte on the private Master pipe.
+pub(crate) const PATH_FAILED: u8 = 5;
+pub(crate) const HOME_FAILED: u8 = 6;
 
 fn refused(master: bool, code: u8, reason: impl Into<String>) -> String {
     if master {

@@ -114,9 +114,6 @@ impl LaunchError {
                 // means the next attempt can probe the competing occupant.
                 DaemonExit::Clean | DaemonExit::AlreadyRunning => Retry,
             },
-            // A timeout, or a peer that went away mid-answer (a server dying
-            // or restarting while the boot probe talks to it), is transient;
-            // any other IO failure is the host's to fix.
             Self::LaunchLock(error) | Self::Io(error) => {
                 RemoteFailureClass::launch_io(error.kind())
             }

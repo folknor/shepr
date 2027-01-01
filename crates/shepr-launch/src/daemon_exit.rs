@@ -9,12 +9,6 @@
 
 use crate::process_status::ProcessStatus;
 
-// The local launcher tests script child exits with these two codes.
-#[cfg(test)]
-pub(crate) const ALREADY_RUNNING_EXIT_CODE: i32 = DaemonExit::AlreadyRunning.process_status() as i32;
-#[cfg(test)]
-pub(crate) const CONFIG_REFUSED_EXIT_CODE: i32 = DaemonExit::ConfigRefused.process_status() as i32;
-
 /// The class of a server daemon's end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DaemonExit {
@@ -58,6 +52,13 @@ impl DaemonExit {
         }
     }
 }
+
+// The local launcher tests script child exits with these two codes.
+#[cfg(test)]
+pub(crate) const ALREADY_RUNNING_EXIT_CODE: i32 =
+    DaemonExit::AlreadyRunning.process_status() as i32;
+#[cfg(test)]
+pub(crate) const CONFIG_REFUSED_EXIT_CODE: i32 = DaemonExit::ConfigRefused.process_status() as i32;
 
 #[cfg(test)]
 mod tests {

@@ -568,8 +568,9 @@ impl ObserverRequest {
 impl ObserverExpectation {
     pub fn accepts(self, reply: &ObserverReply) -> bool {
         match (self, &reply.result) {
-            (_, Err(_)) | (Self::Input, Ok(Observation::Queued)) => true,
-            (Self::Read(_), Ok(Observation::Unchanged)) => true,
+            (_, Err(_))
+            | (Self::Input, Ok(Observation::Queued))
+            | (Self::Read(_), Ok(Observation::Unchanged)) => true,
             (Self::Read(pin), Ok(Observation::Text { runtime, .. })) => {
                 pin.is_none_or(|generation| generation == *runtime)
             }
@@ -937,7 +938,15 @@ mod reply_contract_tests {
             (false, None),
             (false, Some(String::new())),
         ] {
-            assert_eq!(InterruptReply { id: 1, sent, reason }.into_outcome(), None);
+            assert_eq!(
+                InterruptReply {
+                    id: 1,
+                    sent,
+                    reason
+                }
+                .into_outcome(),
+                None
+            );
         }
         assert_eq!(
             InterruptReply::new(1, Ok::<(), &str>(())).into_outcome(),
@@ -975,8 +984,13 @@ mod reply_contract_tests {
         assert!(request(Some(1), follow).expectation().is_err());
 
         let reader = request(Some(1), read()).expectation().expect("pinned read");
-        let writer = request(Some(1), paste()).expectation().expect("pinned input");
-        let reply = |answer| ObserverReply { id: 1, result: Ok(answer) };
+        let writer = request(Some(1), paste())
+            .expectation()
+            .expect("pinned input");
+        let reply = |answer| ObserverReply {
+            id: 1,
+            result: Ok(answer),
+        };
         let text = |runtime| {
             reply(Observation::Text {
                 runtime,

@@ -49,6 +49,16 @@ pub fn classified_bridge_failure(
     )
 }
 
+/// The record for an IO failure on this host, under the class a launch gives
+/// the same failure.
+pub(crate) fn local_io_failure(error: &io::Error) -> io::Error {
+    classified_bridge_failure(
+        RemoteFailureClass::launch_io(error.kind()),
+        error.kind(),
+        error,
+    )
+}
+
 /// Relays this process's stdio to the server socket until either side
 /// closes or the idle watchdog fires. Before anything else it writes this
 /// executable's own build preamble, so the client can tell a replaced
@@ -123,13 +133,8 @@ fn run_remote_client_bridge_with_answer(
 /// stopping one and one that does not answer each fail with their own
 /// classification record.
 fn attached_server_status(paths: &shepr_paths::AppPaths) -> io::Result<RuntimeStatus> {
-    let presence = local_server::server_presence(paths).map_err(|error| {
-        classified_bridge_failure(
-            RemoteFailureClass::launch_io(error.kind()),
-            error.kind(),
-            &error,
-        )
-    })?;
+    let presence =
+        local_server::server_presence(paths).map_err(|error| local_io_failure(&error))?;
     let socket = paths.server_address().socket().display();
     match presence {
         ServerPresence::Running(status) | ServerPresence::Starting(status) => Ok(status),

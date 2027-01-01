@@ -49,12 +49,6 @@ one is not known.
 
 10. **Three notions of snapshot time.** app/session.rs supplies wall_now at submission, mux/persist/recovery.rs SnapshotState::copied remembers that time even after a long save, initialize reads mtime on restart, and preserve_opened_source orders filenames by a synthetic increasing nanosecond key. A backwards clock makes duration_since fail and bypasses the interval, and copied or coarse mtimes change restart eligibility. Retention names still sort. Use a monotonic in-boot cadence and one defined restart timestamp with explicit future-time handling. Test rollback, restart with changed mtime and delayed publication. The filename width and sequence cap already have a compile-time fit assertion.
 
-## PAN-023 - Saved agent data is validated differently by route
-
-**Hygiene hunt, panes-persist.**
-
-12. **Validation depends on the representation used to deserialize.** mux/persist/schema.rs SavedPaneSnapshot reads agent_session through serde_json::Value then from_value. Duplicate nested object keys collapse before the strict typed decoder sees them. Other struct fields deserialize directly. persist/restore.rs gives a usable session precedence over a disagreeing saved agent without reporting the conflict. An unusable session with no agent and no recognizable source falls through to an automatic shell launch, while a recognized source waits for New shell. The latter distinction matters for the choice guarantee in docs/config.md. Define one decoded pane variant for plain, waiting, resumable and damaged data, with an explicit conflict rule. Test raw JSON with duplicate fields, mismatched agent and source, and an unknown source without agent. Preserve the existing partial-restore backup behavior.
-
 ## PAN-024 - The layout tree is walked by several separate traversals
 
 **Hygiene hunt, panes-persist.**
@@ -175,15 +169,11 @@ one is not known.
 
 50. **OSC paths and saved paths accept different names.** mux/pane/osc7.rs parse_reported_cwd trims whitespace and quotes and requires UTF-8 even after percent decoding. mux/persist/schema.rs path_bytes supports arbitrary Linux path bytes. A literal path with a trailing space can resolve to an existing different directory, and an encoded non-UTF-8 directory is discarded. pane/runtime/cwd.rs ReportedCwd::resolve can prefer the reported path when the shell observation is unchanged. Decode URI bytes to OsString, separate protocol delimiter rules from path text and test two directories differing only in trailing whitespace plus a non-UTF-8 name. Local hostname matching also depends on the startup HostNames snapshot, so aliases other than localhost, the full name and its short form are ignored.
 
-## PAN-055 - A runtime's pane id is supplied twice
+## PAN-055 - A runtime's pane id is still supplied beside the runtime
 
-**Hygiene hunt, panes-persist.**
-
-51. **Runtime identity is supplied twice.** mux/pane/runtime_registry.rs insert takes both a PaneId and a PaneRuntime already carrying its pane id. From<HashMap> accepts arbitrary pairings. mux/events.rs EventSender stamps the runtime's own identity and generation, so a mismatched insertion can make real events fail admission. Derive the map key from the runtime, distinguish new from replacement and construct restore registries through the same path. No actual mismatched call found. Keep runtime generations independent of public pane numbers.
-
-**Design hunt, panes-persist.**
-
-Related identity hole, high confidence in the API only. pane/runtime_registry.rs::insert accepts an independent PaneId beside a PaneRuntime that already owns its ID. From<HashMap<...>> bypasses even that seam. app/events.rs::install_runtime and persist/restore.rs::SessionRestorePlan::launch both supply the key. Derive it from the runtime in a registry insertion method, including boot restore. A wrong pairing would route input and fail generation admission of the child's own events. I saw no actual mismatched call.
+Restore now builds the registry directly and refuses a duplicate. What remains:
+`insert` in crates/shepr-mux/src/pane/runtime_registry.rs takes an id beside a
+runtime that carries its own. No mismatched call is known.
 
 ## PAN-057 - Some pane time limits cannot be injected
 
@@ -264,6 +254,12 @@ High confidence. shepr-mux/cwd.rs already distinguishes UsableCwd from AbsoluteP
   the required Git capability explicit in fixture preflight and name
   missing support in failures. I found no confirmed production scratch
   write into another tool's cache in the surveyed code.
+
+## PAN-100 - The restore summary counts waiting panes as resumes
+
+The summary after a restore counts panes that wait for New shell among the
+planned resumes. `crates/shepr-mux/src/persist/restore.rs`. Found by reading, not
+observed.
 
 # How each report spells its paths
 
