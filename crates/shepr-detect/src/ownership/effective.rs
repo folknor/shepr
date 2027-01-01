@@ -5,8 +5,8 @@ impl AgentOwnership {
     /// affects diagnostics and detector pause, but emits no state change.
     pub(super) fn mutation_since(
         &self,
-        before: lifecycle::EffectiveRow,
-        session: Option<shepr_agent::resume::PersistedAgentSession>,
+        before: &lifecycle::EffectiveRow,
+        session: Option<&shepr_agent::resume::PersistedAgentSession>,
         agent_released: bool,
     ) -> AgentOwnershipMutation {
         let after = self.effective_row();
@@ -16,7 +16,8 @@ impl AgentOwnership {
                     previous_state: before.state,
                     state: after.state,
                 }),
-            session_ref_changed: session != self.current_session_identity_for_persistence(),
+            session_ref_changed: session
+                != self.current_session_identity_for_persistence().as_ref(),
             agent_released,
         }
     }
@@ -34,7 +35,8 @@ impl AgentOwnership {
         self.detected_agent
     }
     pub fn fallback_state(&self) -> AgentState {
-        self.fallback.map_or(AgentState::Unknown, |f| f.verdict.state())
+        self.fallback
+            .map_or(AgentState::Unknown, |f| f.verdict.state())
     }
     pub fn state_owner(&self) -> EffectiveStateSource {
         self.effective_row().source
@@ -73,11 +75,7 @@ mod tests {
     fn an_equal_state_hook_records_the_winning_source() {
         let mut ownership = AgentOwnership::new();
         let now = Instant::now();
-        ownership.observe_screen_at(
-            Some(Agent::Codex),
-            Detection::Idle { visible: false },
-            now,
-        );
+        ownership.observe_screen_at(Some(Agent::Codex), Detection::Idle { visible: false }, now);
         assert_eq!(ownership.state_owner(), EffectiveStateSource::Screen);
         let session = shepr_agent::resume::AgentSessionRef::id("session").expect("session ref");
         let mutation = ownership
@@ -92,11 +90,7 @@ mod tests {
     fn equal_state_authority_changes_still_move_the_detector_pause() {
         let mut ownership = AgentOwnership::new();
         let now = Instant::now();
-        ownership.observe_screen_at(
-            Some(Agent::Omp),
-            Detection::Idle { visible: false },
-            now,
-        );
+        ownership.observe_screen_at(Some(Agent::Omp), Detection::Idle { visible: false }, now);
         // Only a full-lifecycle source (Omp, not Codex) pauses detection, and
         // it owns the state only once a session anchors it.
         let session = shepr_agent::resume::AgentSessionRef::id("session").expect("session ref");

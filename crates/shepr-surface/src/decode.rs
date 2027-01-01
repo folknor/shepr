@@ -711,16 +711,24 @@ mod tests {
             epoch: Default::default(),
         });
         let mut decoder = Decoder::default();
-        decoder.decode(ServerMessage::PaneSurface(first.clone())).expect("baseline");
-        let update = |meta| ServerMessage::SurfaceUpdate(SurfaceUpdate {
-            boot_id: first.boot_id.clone(),
-            base_projection_revision: first.projection_revision,
-            projection_revision: first.projection_revision,
-            base_surface_revision: first.surface_revision,
-            surface_revision: crate::test_counters::surface(2),
-            meta,
-            spans: vec![PaneSurfacePatchRow { x: 1, y: 0, cells: vec![cell("z")] }],
-        });
+        decoder
+            .decode(ServerMessage::PaneSurface(first.clone()))
+            .expect("baseline");
+        let update = |meta| {
+            ServerMessage::SurfaceUpdate(SurfaceUpdate {
+                boot_id: first.boot_id.clone(),
+                base_projection_revision: first.projection_revision,
+                projection_revision: first.projection_revision,
+                base_surface_revision: first.surface_revision,
+                surface_revision: crate::test_counters::surface(2),
+                meta,
+                spans: vec![PaneSurfacePatchRow {
+                    x: 1,
+                    y: 0,
+                    cells: vec![cell("z")],
+                }],
+            })
+        };
         let mut bad = first.clone();
         bad.panes[0].pane_id = right.pane_id;
         let mut double_focus = first.clone();
@@ -743,7 +751,10 @@ mod tests {
         let mut invalid = right.clone();
         invalid.scrollbar_rect = Some(first.panes[0].rect);
         for panes in [vec![right.clone(), right], vec![invalid]] {
-            let patch = update(SurfaceMeta::Patch(SurfacePatchMeta { cursor: None, panes }));
+            let patch = update(SurfaceMeta::Patch(SurfacePatchMeta {
+                cursor: None,
+                panes,
+            }));
             assert!(decoder.decode(patch).is_err());
             assert_eq!(decoder.current_surface().as_ref(), Some(&first));
         }
@@ -770,7 +781,10 @@ mod tests {
             y: 0,
             cells: vec![cell("x"), cell("y")],
         };
-        assert!(!shepr_protocol::row_touches_rect(&row, SurfaceRect::new(1, 0, 0, 1)));
+        assert!(!shepr_protocol::row_touches_rect(
+            &row,
+            SurfaceRect::new(1, 0, 0, 1)
+        ));
         first.panes = vec![visible, empty];
         Decoder::default()
             .decode(ServerMessage::PaneSurface(first))

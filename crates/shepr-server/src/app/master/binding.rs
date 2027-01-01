@@ -1,7 +1,9 @@
 //! Keep the flat phone command at the boundary. Only the worker can bind
 //! the displayed generation and revision to its current history. Read cursors
 //! can lag that revision and must never authorize an order.
-use shepr_api::schema::master::{Account, Command, Conversation, State, decision};
+use shepr_api::schema::master::{
+    Account, Command, Conversation, DECISION_WARNING, State, decision,
+};
 
 pub(super) struct ConversationId(pub String);
 
@@ -67,7 +69,7 @@ impl Refusal {
             Self::ActiveSession => "The session has not expired",
             Self::NoProposal => "No pending approval",
             Self::Text => "Enter a nonblank order within the message size limit",
-            Self::Answer => "Answer yes, ja, no or nei.",
+            Self::Answer => DECISION_WARNING,
             Self::Range => "Invalid turn range",
             Self::Page => "Invalid page",
             Self::Cursor => "Invalid conversation cursor",

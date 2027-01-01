@@ -1723,9 +1723,16 @@ fn input_requires_a_live_control_even_with_a_working_title() {
         let screen = format!("{status}\n{tail}\n{prompt}");
         assert_eq!(escape_hint_row(Agent::Codex, &screen, 12), None, "{tail}");
     }
-    assert_eq!(escape_hint_row(Agent::Claude, "say esc to interrupt", 12), None);
     assert_eq!(
-        escape_hint_row(Agent::Claude, "\u{23f5}\u{23f5} mode \u{b7} esc to interrupt", 12),
+        escape_hint_row(Agent::Claude, "say esc to interrupt", 12),
+        None
+    );
+    assert_eq!(
+        escape_hint_row(
+            Agent::Claude,
+            "\u{23f5}\u{23f5} mode \u{b7} esc to interrupt",
+            12
+        ),
         Some(0)
     );
     let viewer = "\u{203a} \n\u{2191}/\u{2193} to scroll pgup/pgdn to home/end to jump q to quit esc to edit prev";
@@ -1733,7 +1740,10 @@ fn input_requires_a_live_control_even_with_a_working_title() {
         osc_title: Some("\u{280b} Working"),
         ..screen_input(viewer)
     };
-    assert_eq!(detect_with_osc(Agent::Codex, input).state(), AgentState::Working);
+    assert_eq!(
+        detect_with_osc(Agent::Codex, input).state(),
+        AgentState::Working
+    );
     assert_eq!(input_detection(Agent::Codex, input), AgentDetection::Skip);
 }
 
@@ -1746,5 +1756,8 @@ fn prompt_position_checks_the_ink_at_the_composer_column() {
     });
     assert_eq!(position, Some(PromptPosition { row: 1, column: 2 }));
     assert_eq!(empty_prompt(Agent::Codex, screen, |_| None), None);
-    assert_eq!(empty_prompt(Agent::Codex, screen, |_| Some((0, None))), None);
+    assert_eq!(
+        empty_prompt(Agent::Codex, screen, |_| Some((0, None))),
+        None
+    );
 }

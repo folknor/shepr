@@ -22,11 +22,6 @@ impl DetectionSeq {
         self.0 = self.0.wrapping_add(1);
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_test(value: u64) -> Self {
-        Self(value)
-    }
-
     /// The raw sequence for assertions about the number of mutations.
     pub fn get(self) -> u64 {
         self.0
@@ -79,5 +74,12 @@ pub(crate) struct DefaultColorGeneration(u64);
 impl DefaultColorGeneration {
     pub(super) fn advance(&mut self) {
         self.0 = self.0.wrapping_add(1);
+    }
+}
+
+#[cfg(test)]
+impl DetectionSeq {
+    pub(crate) fn for_test(value: u64) -> Self {
+        Self(value)
     }
 }

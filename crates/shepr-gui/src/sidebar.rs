@@ -217,7 +217,7 @@ impl Navigation {
     ) -> shepr_protocol::DictationIntent {
         use shepr_protocol::DictationIntent;
         if self.agents.iter().any(|a| {
-            shepr_protocol::supports_dictation_enter(a.snapshot.agent)
+            a.snapshot.agent.supports_dictation_enter()
                 && !a.stale
                 && a.state != AgentStatus::Blocked
                 && self.machines[a.machine]
@@ -818,8 +818,13 @@ impl Desktop {
                     .children(self.speech_hint()),
             )
             .child(
-                button(Icon::Commands, "Commands", shepr_config::WindowKey::Commands, self.menus.open())
-                    .on_click(cx.listener(|this, _, _, cx| this.open_commands(cx))),
+                button(
+                    Icon::Commands,
+                    "Commands",
+                    shepr_config::WindowKey::Commands,
+                    self.menus.open(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.open_commands(cx))),
             )
             .child(
                 button(
@@ -831,16 +836,20 @@ impl Desktop {
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_builds(cx))),
             )
             .child(
-                button(Icon::Settings, "Settings", shepr_config::WindowKey::Settings, self.settings.open).on_click(
-                    cx.listener(|this, _, window, cx| {
-                        window.focus(&this.focus, cx);
-                        if this.settings.open {
-                            this.close_settings(cx);
-                        } else {
-                            this.open_settings(cx);
-                        }
-                    }),
-                ),
+                button(
+                    Icon::Settings,
+                    "Settings",
+                    shepr_config::WindowKey::Settings,
+                    self.settings.open,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    window.focus(&this.focus, cx);
+                    if this.settings.open {
+                        this.close_settings(cx);
+                    } else {
+                        this.open_settings(cx);
+                    }
+                })),
             )
     }
 

@@ -192,31 +192,6 @@ Move the private call and result vocabulary below both binaries. Reuse schema/dr
 - Which returned identity belongs to a send? process.rs drive/link builds AgentLink for starts. policy.rs wait independently extracts machine, pane and submission for starts and prompts. preview accepts a remote start row with matching machine and any string submission, even without a pane. policy::accepted compares all three fields on a wait and excludes errors. crates/shepr-gui/src/master/view.rs receipt reconstructs the same triple on both reports to fold them. crates/shepr-client/src/master_pane.rs MasterPane::report additionally requires a nonempty start submission and no failure or error. The different thresholds for navigation, preview and acceptance are legitimate. The parsing of identity is inconsistent on incomplete rows. Introduce one SendIdentity with distinct SubmissionId, machine label and PublicPaneId. Bind a prompt result to its requested pane as well as its machine. Derive the start link, wait and receipt match from it. Keep live pane verification independent and immediate.
 - Which result proves delivery? src/cli/drive.rs check handles a replaced submission and Report::render gives failed launch priority over acceptance. policy::accepted uses a rendered word plus identity and error absence. The exact-match recheck is valuable. Carry a typed observation and one classification function, then require the matching observation at the batch boundary. Preserve unknown for missing evidence. A failed preview is advisory, as process::execute already recognizes. Keep it a different outcome type from send failure.
 
-## MST-042 - Spoken and typed decisions are parsed in more than one place
-
-**Hygiene hunt, master-server.**
-
-* Schema decision and mod.rs Say agree on the parser. The warning text is repeated in shepr-gui/src/master/mod.rs. Web assets/app.js independently trims punctuation and enumerates yes, ja, no, nei for speech. Its publish exclusion is deliberate per docs/web.md. Share Rust wording and a cross-language corpus including punctuation, negative cases and publish speech. Schema Action::description uses Debug for the agent and hand-writes the pane label. Pin visible agent names independently of enum refactors. It also says Nothing is sent for Show and Read while actually making observations. Name the effect on the pane explicitly.
-
-**Hygiene hunt, web-chat.**
-
-- app.js duplicates schema/master.rs decision in the record handler, including
-  trimming, punctuation and four answers. JS lowercases Unicode and trims
-  different whitespace from Rust's ASCII case conversion and Rust trim.
-  For example a leading U+FEFF is trimmed by JS. The deployment exception is
-  a negative string test against 'publish', so an unrecognized future action
-  qualifies. Return typed voice eligibility from the action owner and use
-  decision on the corrected or fallback words in Rust. Test all action kinds,
-  punctuation, whitespace and unknowns against the shared decision fixtures.
-
-**Design hunt, web-chat.**
-
-*Put Master semantics at the API boundary*
-
-High confidence on the differences. Two policies in app.js already have Rust owners or close equivalents.
-
-- Which words decide an approval? The Record callback lowercases, strips punctuation and tests yes, ja, no and nei, then tests the positive subset again. shepr-api/src/schema/master.rs decision does this for shepr-gui/src/master/mod.rs send_at and the server's blocked Say path. The basic vocabulary agrees. JS trim and Unicode lowercase differ from Rust trim and ASCII lowercase. For example a leading U+FEFF trims in JS. Have the web adapter classify the corrected words with decision, including the uncorrected fallback, and return an explicit undecided outcome for review. Keep the browser's visibility and revision checks. There is a separate policy difference worth resolving explicitly. The phone excludes Publish from dictated decisions. GUI speech_target accepts any painted Approval and speech_with_original reaches send_at. I found no Publish exclusion there. Preserve the phone exclusion and encode permitted decision sources on the proposal so a new action needs a conscious choice. I did not verify all desktop capture entry points.
-
 ## MST-048 - The Claude launcher drops lookup errors and shares one helper budget
 
 **Hygiene hunt, master-server.**
@@ -294,12 +269,6 @@ High confidence on the differences. Two policies in app.js already have Rust own
 High confidence in structure. External output conventions unverified. deploy.rs mixes local inventory admission, gh and git probes, a version-specific dry-run parser, presentation, private output, Python supervision and restart observation. process::execute owns final comparison. Separate a survey adapter, a checked plan and a durable attempt observer. Give PublishedCommit, tree observation, sanitized destination, plan binding and attempt record distinct types. Compare the structured observations and normalized survey binding, then render the card. Currently whole Action equality includes English tree and steps prose. A wording change can participate in authorization. Keep the final fresh survey and the warning that deploy fetches again.
 
 The lock inherited by the supervisor, private output file and atomically renamed exit record are a good seam. Keep them and the absence of a PID-based recovery or relaunch path. shepr-paths/src/lib.rs deploy_record, deploy_running and deploy_tail already share file conventions, but publish and observe build extension sets by hand. Give one attempt handle ownership of these names. Only expose the private read path to the local viewer.
-
-## MST-066 - Conversation coordinates are bare strings and numbers, and refusals collapse
-
-**Design hunt, master-server.**
-
-- **Conversation coordinates and errors.** Schema Command repeats String id and usize revision, with independent booleans for session choice and decision. History::Session.id is a different Claude identifier. Use ConversationId, ClaudeSessionId, a displayed revision together with its conversation, separate event indices and explicit choice enums. Bind once before state mutation. Keep Event::state and decision as common rules. Service::request, dispatch and invalid currently reduce stale generation, stale revision, busy, held, missing proposal and invalid text to InvalidRequest. App::master_request maps both full and closed try_send to the same advice to check storage and restart. Distinguish overload (ApiErrorCode::EndpointBusy exists), unavailable worker, lost response and definite rejection. The headless master_query task currently returns without a reply on a dropped oneshot. An explicit unknown outcome would avoid leaving clients to infer it from a timeout. Never imply a lost mutation is safe to repeat.
 
 ## MST-067 - Clients predict an order's log position instead of being told
 

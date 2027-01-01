@@ -108,18 +108,6 @@ High confidence. main.rs Browser::receive removes type by mutating a Value. mast
 
 Use a web-only, tagged inbound enum with strict per-operation payloads and explicit host and pane destinations. Make outbound events typed projections, including optional rendered draft, routing evidence and causes. Build the limited action view directly from Action::description and the candidate policy. Keep the narrow API allowlist and do not expose private deployment output. Serialize once at the socket edge. In JS, dispatch by subsystem to a Master controller, a pane controller and a recording controller. app.js currently owns reconnect, read scheduling, receipt knowledge, transcript DOM, approval review, navigation, dictation and usage cards. Put DOM and scroll measurements at the edges of those controllers. Test message ordering using fake timers and a scripted transport, retaining scripts/web for actual rendering and device integration.
 
-## WEB-027 - The phone shows machine labels meant for other clients
-
-**Hygiene hunt, web-chat.**
-
-- fleet.rs list exposes local status with Debug and remote status with
-  MachineState action labels from shepr-client shell/endpoints.rs
-  (for example Restart (other build)). The phone offers no such action.
-  fleet.js filters on literal 'blocked', styles literal states and guesses
-  workspace from p.id.split(':'). Pass presentation labels and stable state
-  kinds from the shared client, provide the fallback workspace there and
-  test disconnected, unavailable-login, mismatched-build and unknown states.
-
 ## WEB-031 - Recording starts before the model is ready
 
 **Hygiene hunt, web-chat.**
@@ -303,31 +291,6 @@ Block currently combines optional heading number, code and rule flags, text and 
 Two scale issues are visible without measurements.
 
 - main.rs uses a current-thread runtime. master.rs does render on a blocking worker, but connection calls Value::to_string on that one runtime thread. fleet.rs builds, compares and deep-clones the full JSON list on changed redraws. app.js replaces the streaming DOM on each draft poll and retains every appended event and every older page until reset. Bound the live DOM around a scroll anchor, preserve selections and the displayed approval, and skip unchanged drafts. Compare typed projections and move large encodes off the socket loop if profiling confirms contention. The server's bounded pages do not bound browser retention.
-
-## WEB-050 - Clients title the same events differently
-
-**Hygiene hunt, web-chat.**
-
-- app.js entry and shepr-client shell/master/transcript.rs event independently
-  title the same event vocabulary. Compacted is "Conversation compacted"
-  versus "Context compacted", Recovered is "Recovered" versus "Session
-  recovered". New variants fall back to raw kind on the phone. master.rs
-  already uses Action::description. Give event presentation an exhaustive
-  Rust mapping alongside it and test every variant. app.js also formats
-  report titles from truthy output fields and pretty-prints arbitrary JSON
-  directly. Provide a typed report summary and keep the inspectable body.
-
-## WEB-051 - Host and delivery wording has several owners
-
-**Hygiene hunt, web-chat.**
-
-- master.rs offline, app.js status and reconnect, index.html startup and
-  docs/web.md repeat speilegg while fleet.rs names uses the API HOST constant.
-  Delivery-unknown wording also has two owners. master.rs sends error text
-  that app.js ignores for unknown in favor of index.html #uncertain.
-  Supply the host and safe status codes once, choose operator wording in
-  one presentation layer, and check the startup page and all error states.
-  Test that a fresh poll does not erase a still-actionable warning.
 
 ## WEB-052 - Asset names and theme colours are repeated
 

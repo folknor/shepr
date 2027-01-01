@@ -25,6 +25,7 @@ use crate::preferences::{Key, Saved, Store, Writer};
 use crate::{Action, Desktop, session::SpeechReply};
 use gpui::{Context, Div, Keystroke, prelude::*};
 use shepr_client::WindowDestination;
+use shepr_config::{SpeechDestination, WindowKey};
 use shepr_protocol::{ClientKeyKind as Kind, DictationIntent, names::single_line};
 use shepr_voice::{Control, Language, Outcome, Progress};
 use std::sync::Arc;
@@ -55,7 +56,9 @@ impl Target {
 }
 
 fn pane_label(label: &str, send: bool) -> String {
-    let verb = if send { "Try to send" } else { "Paste" };
+    // Read at a glance while speaking. The server's own check can still
+    // leave Enter to the owner, which the drive guide explains.
+    let verb = if send { "Send" } else { "Paste" };
     format!("{verb} in {label}")
 }
 
@@ -69,7 +72,8 @@ struct Recording {
     target: Target,
     control: Arc<Control>,
     held: bool,
-    master_key: bool,
+    /// What the pressed key asked for. `target` is where the words go.
+    destination: SpeechDestination,
     ending: bool,
 }
 
@@ -86,8 +90,8 @@ impl Recording {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shortcut {
-    Hold(bool),
-    Toggle(bool),
+    Hold(SpeechDestination),
+    Toggle(SpeechDestination),
     Language,
     Microphone,
     Dismiss,
@@ -98,12 +102,21 @@ fn shortcut(d: &Desktop, k: &Keystroke) -> Option<Shortcut> {
         return Some(Shortcut::Dismiss);
     }
     [
-        (shepr_config::WindowKey::Speech, Shortcut::Hold(false)),
-        (shepr_config::WindowKey::SpeechMaster, Shortcut::Hold(true)),
-        (shepr_config::WindowKey::ToggleSpeech, Shortcut::Toggle(false)),
-        (shepr_config::WindowKey::ToggleSpeechMaster, Shortcut::Toggle(true)),
-        (shepr_config::WindowKey::Language, Shortcut::Language),
-        (shepr_config::WindowKey::Microphone, Shortcut::Microphone),
+        (WindowKey::Speech, Shortcut::Hold(SpeechDestination::Here)),
+        (
+            WindowKey::SpeechMaster,
+            Shortcut::Hold(SpeechDestination::Master),
+        ),
+        (
+            WindowKey::ToggleSpeech,
+            Shortcut::Toggle(SpeechDestination::Here),
+        ),
+        (
+            WindowKey::ToggleSpeechMaster,
+            Shortcut::Toggle(SpeechDestination::Master),
+        ),
+        (WindowKey::Language, Shortcut::Language),
+        (WindowKey::Microphone, Shortcut::Microphone),
     ]
     .into_iter()
     .find_map(|(name, action)| d.window_binding(name, k).then_some(action))
@@ -555,14 +568,14 @@ impl Desktop {
             Shortcut::Microphone => self.microphones(cx),
             Shortcut::Dismiss => self.voice.dismiss(),
             Shortcut::Language => self.switch_language(cx),
-            Shortcut::Hold(master) if self.voice.can_start() => {
-                self.start_voice(master, true, cx);
+            Shortcut::Hold(destination) if self.voice.can_start() => {
+                self.start_voice(destination, true, cx);
                 if let Some(r) = &mut self.voice.recording {
                     r.hold_key = Some(k.key.clone());
                 }
             }
             Shortcut::Hold(_) => {}
-            Shortcut::Toggle(master) => self.toggle_speech(master, cx),
+            Shortcut::Toggle(destination) => self.toggle_speech(destination, cx),
         }
         cx.notify();
         true
@@ -596,8 +609,8 @@ impl Desktop {
         .then(|| shown.destination.clone())
     }
 
-    fn speech_destination(&self, master_key: bool) -> Option<Target> {
-        if master_key || self.master.open {
+    fn speech_target(&self, destination: SpeechDestination) -> Option<Target> {
+        if destination == SpeechDestination::Master || self.master.open {
             self.master.speech_target().map(Target::Master)
         } else {
             let pane = self.pane_destination();
@@ -612,21 +625,21 @@ impl Desktop {
         }
     }
 
-    fn checked_destination(&self, master_key: bool) -> Option<Target> {
-        self.speech_destination(master_key)
+    fn checked_destination(&self, destination: SpeechDestination) -> Option<Target> {
+        self.speech_target(destination)
             .filter(|target| !matches!(target, Target::Pane(Some(d), _) if d.awaiting_restore))
     }
 
     fn wake_destination(&self) -> Option<Target> {
-        let master_key = !self.voice.choices.pane;
+        let destination = self.voice.choices.destination();
         let covered = self.input_owner().covers();
         if self.settings.open
             || self.voice.picker.is_some()
-            || (!master_key && (covered || self.master.open))
+            || (destination == SpeechDestination::Here && (covered || self.master.open))
         {
             return None;
         }
-        let mut target = self.checked_destination(master_key)?;
+        let mut target = self.checked_destination(destination)?;
         if let Target::Master((_, revision)) = &mut target
             && covered
             && !self.master.idle_for_speech()
@@ -636,15 +649,20 @@ impl Desktop {
         Some(target)
     }
 
-    fn start_voice(&mut self, master_key: bool, held: bool, cx: &mut Context<'_, Self>) {
-        self.begin_voice(master_key, held, None, cx);
+    fn start_voice(
+        &mut self,
+        destination: SpeechDestination,
+        held: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.begin_voice(destination, held, None, cx);
     }
 
     // A wake brings the control it started with and the destination that was
     // checked for it.
     fn begin_voice(
         &mut self,
-        master_key: bool,
+        destination: SpeechDestination,
         held: bool,
         wake: Option<(Arc<Control>, Target)>,
         cx: &mut Context<'_, Self>,
@@ -670,12 +688,12 @@ impl Desktop {
         self.master.speaking();
         let (wake, target) = match wake {
             Some((control, target)) => (Some(control), Some(target)),
-            None => (None, self.checked_destination(master_key)),
+            None => (None, self.checked_destination(destination)),
         };
         let woke = wake.is_some();
         self.voice.scroll = Default::default();
         let Some(target) = target else {
-            if self.speech_destination(master_key).is_some() {
+            if self.speech_target(destination).is_some() {
                 self.voice
                     .notify_briefly("Choose Resume or New shell before dictating", cx);
             } else {
@@ -721,7 +739,7 @@ impl Desktop {
             target,
             control,
             held,
-            master_key,
+            destination,
             ending: false,
         });
         let Some(lease) = standalone else {
@@ -930,12 +948,7 @@ impl Desktop {
                             .any(|m| m.selected && m.label == label && m.target.is_some())
                         && self
                             .actions
-                            .send(Action::Speech(
-                                destination,
-                                v.text.clone(),
-                                r.release == DictationIntent::CheckForEnter,
-                                tx,
-                            ))
+                            .send(Action::Speech(destination, v.text.clone(), r.release, tx))
                             .is_ok()
                 }) {
                     worker::failure(&v.device.source, "paste", "Pane changed or unavailable");
@@ -1048,7 +1061,7 @@ mod tests {
 
     #[test]
     fn decision_and_unavailable_pane_labels_follow_the_destination() {
-        assert_eq!(pane_label("work", true), "Try to send in work");
+        assert_eq!(pane_label("work", true), "Send in work");
         assert_eq!(pane_label("work", false), "Paste in work");
         let master = Target::Master(("chat".into(), Some(1)));
         assert_eq!(master.label(false), "Send to Master");
@@ -1073,7 +1086,7 @@ mod tests {
                 target: Target::Master(("chat".into(), Some(1))),
                 control: Arc::clone(&control),
                 held: false,
-                master_key: true,
+                destination: SpeechDestination::Master,
                 ending: false,
             };
             self.finishing.extend(self.recording.replace(recording));

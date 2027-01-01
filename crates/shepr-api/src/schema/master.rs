@@ -511,6 +511,9 @@ opaque!(
     Action
 );
 
+/// Shown by every client, and sent as the refusal, when [`decision`] is none.
+pub const DECISION_WARNING: &str = "Answer yes, ja, no or nei.";
+
 /// A submitted answer never doubles as a new order.
 pub fn decision(text: &str) -> Option<bool> {
     match text

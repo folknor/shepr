@@ -19,20 +19,8 @@ pub(super) struct ManagedAsset {
 
 impl ManagedAsset {
     pub(super) fn is_python3_shell(&self) -> bool {
-        matches!(self.reporter.map(|r| r.kind), Some(Kind::Python3Shell { .. }))
+        matches!(self.reporter.map(|r| r.kind), Some(Kind::Python3Shell))
     }
-}
-
-/// The shell around a Python decoder: its gates and bookkeeping.
-#[derive(Clone, Copy)]
-#[cfg(test)]
-pub(super) struct ShellHook {
-    /// A file of agent-specific shell gates, run after the shared ones.
-    pub(super) gate: Option<&'static str>,
-    /// Whether the shell stamps the report's seq when the hook starts.
-    pub(super) early_seq: bool,
-    /// Whether exits print an empty JSON object, as the agent expects.
-    pub(super) empty_object: bool,
 }
 
 /// Each kind keeps its own delivery policy, written by hand in its kit: the
@@ -41,10 +29,7 @@ pub(super) struct ShellHook {
 /// agents' lifecycles do; one shared policy is not wanted.
 #[derive(Clone, Copy)]
 pub(super) enum Kind {
-    Python3Shell {
-        #[cfg(test)]
-        hook: ShellHook,
-    },
+    Python3Shell,
     /// The OpenCode and Kilo server plugins: one attempt per report.
     Plugin(&'static str),
     /// The OpenCode TUI plugin, which keeps its own selection transport.
@@ -55,34 +40,19 @@ pub(super) enum Kind {
     Extension(&'static str),
 }
 
-macro_rules! python3_shell {
-    ($gate:expr, $early:expr, $empty:expr) => {
-        Kind::Python3Shell {
-            #[cfg(test)]
-            hook: ShellHook {
-                gate: $gate,
-                early_seq: $early,
-                empty_object: $empty,
-            },
-        }
-    };
-}
-
 /// The server contract replays shell reporters directly and loads a pinned
-/// trace for each Bun reporter. Decoder templates are needed only to generate
-/// the committed bytes in this crate's tests.
+/// trace for each Bun reporter. Which decoder and shell template make each asset
+/// is known only to the generator in this crate's tests.
 #[derive(Clone, Copy)]
 pub struct Reporter {
     pub asset: &'static str,
     pub(super) kind: Kind,
-    #[cfg(test)]
-    pub(super) decoder: &'static str,
 }
 
 impl Reporter {
     pub fn bun_trace(self) -> Option<&'static str> {
         match self.kind {
-            Kind::Python3Shell { .. } => None,
+            Kind::Python3Shell => None,
             Kind::Plugin(name)
             | Kind::Tui(name)
             | Kind::TuiEntrypoint(name)
@@ -144,7 +114,6 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             registration: Registration::DirectoryLoaded,
             primary_asset: reporter!(
                 "pi/shepr-agent-state.ts",
-                "pi.ts",
                 Kind::Extension("pi"),
                 &[super::PI_EXTENSION_INSTALL_NAME],
                 Some(ArtifactRole::Extension),
@@ -158,7 +127,6 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             registration: Registration::DirectoryLoaded,
             primary_asset: reporter!(
                 "omp/shepr-agent-state.ts",
-                "omp.ts",
                 Kind::Extension("omp"),
                 &[super::OMP_EXTENSION_INSTALL_NAME],
                 Some(ArtifactRole::Extension),
@@ -180,8 +148,7 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             },
             primary_asset: reporter!(
                 "claude/shepr-agent-state.sh",
-                "claude.py",
-                python3_shell!(Some("claude.gate.sh"), false, false),
+                Kind::Python3Shell,
                 &["hooks", super::CLAUDE_HOOK_INSTALL_NAME],
                 Some(ArtifactRole::Hook),
             ),
@@ -208,8 +175,7 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             },
             primary_asset: reporter!(
                 "codex/shepr-agent-state.sh",
-                "codex.py",
-                python3_shell!(None, true, false),
+                Kind::Python3Shell,
                 &[super::CODEX_HOOK_INSTALL_NAME],
                 Some(ArtifactRole::Hook),
             ),
@@ -230,8 +196,7 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             },
             primary_asset: reporter!(
                 "copilot/shepr-agent-state.sh",
-                "copilot.py",
-                python3_shell!(None, false, false),
+                Kind::Python3Shell,
                 &["hooks", super::COPILOT_HOOK_INSTALL_NAME],
                 Some(ArtifactRole::Hook),
             ),
@@ -252,8 +217,7 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             },
             primary_asset: reporter!(
                 "devin/shepr-agent-state.sh",
-                "devin.py",
-                python3_shell!(None, false, false),
+                Kind::Python3Shell,
                 &[super::DEVIN_HOOK_INSTALL_NAME],
                 Some(ArtifactRole::Hook),
             ),
@@ -274,8 +238,7 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             },
             primary_asset: reporter!(
                 "droid/shepr-agent-state.sh",
-                "droid.py",
-                python3_shell!(None, false, false),
+                Kind::Python3Shell,
                 &["hooks", super::DROID_HOOK_INSTALL_NAME],
                 Some(ArtifactRole::Hook),
             ),
@@ -291,8 +254,7 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             },
             primary_asset: reporter!(
                 "kimi/shepr-agent-state.sh",
-                "kimi.py",
-                python3_shell!(None, true, false),
+                Kind::Python3Shell,
                 &["hooks", super::KIMI_HOOK_INSTALL_NAME],
                 Some(ArtifactRole::Hook),
             ),
@@ -305,7 +267,6 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             registration: Registration::Opencode,
             primary_asset: reporter!(
                 "opencode/shepr-agent-state.js",
-                "opencode.js",
                 Kind::Plugin("opencode"),
                 &["plugins", super::OPENCODE_PLUGIN_INSTALL_NAME],
                 Some(ArtifactRole::Plugin),
@@ -313,14 +274,12 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             additional_assets: &[
                 reporter!(
                     "opencode/shepr-tui-session.js",
-                    "opencode_tui.js",
                     Kind::Tui("opencode_tui_v1"),
                     &[super::OPENCODE_TUI_PLUGIN_INSTALL_NAME],
                     Some(ArtifactRole::TuiPlugin),
                 ),
                 reporter!(
                     "opencode/tui.js",
-                    "opencode_tui_entry.js",
                     Kind::TuiEntrypoint("opencode_tui_v2"),
                     &[super::OPENCODE_V2_TUI_PLUGIN_DIR, "tui.js"],
                     None,
@@ -334,7 +293,6 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             registration: Registration::DirectoryLoaded,
             primary_asset: reporter!(
                 "kilo/shepr-agent-state.js",
-                "kilo.js",
                 Kind::Plugin("kilo"),
                 &["plugin", super::KILO_PLUGIN_INSTALL_NAME],
                 Some(ArtifactRole::Plugin),
@@ -356,8 +314,7 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             },
             primary_asset: reporter!(
                 "cursor/shepr-agent-state.sh",
-                "cursor.py",
-                python3_shell!(None, false, false),
+                Kind::Python3Shell,
                 &[super::CURSOR_HOOK_INSTALL_NAME],
                 Some(ArtifactRole::Hook),
             ),
@@ -378,8 +335,7 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             },
             primary_asset: reporter!(
                 "mastracode/shepr-agent-state.sh",
-                "mastracode.py",
-                python3_shell!(None, true, false),
+                Kind::Python3Shell,
                 &["hooks", super::MASTRACODE_HOOK_INSTALL_NAME],
                 Some(ArtifactRole::Hook),
             ),
@@ -395,8 +351,7 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             },
             primary_asset: reporter!(
                 "antigravity_cli/shepr-agent-state.sh",
-                "antigravity_cli.py",
-                python3_shell!(None, false, true),
+                Kind::Python3Shell,
                 &["hooks", super::ANTIGRAVITY_CLI_HOOK_INSTALL_NAME],
                 Some(ArtifactRole::Hook),
             ),
@@ -412,8 +367,7 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
             },
             primary_asset: reporter!(
                 "grok/shepr-agent-state.sh",
-                "grok.py",
-                python3_shell!(None, false, false),
+                Kind::Python3Shell,
                 &["hooks", super::GROK_HOOK_INSTALL_NAME],
                 Some(ArtifactRole::Hook),
             ),
@@ -422,13 +376,6 @@ const fn spec_for(target: Target) -> &'static IntegrationSpec {
         },
     }
 }
-
-#[cfg(test)]
-pub(super) const OPENCODE_TUI_PLUGIN_ASSET: &str =
-    spec_for(Target::Opencode).additional_assets[0].contents;
-#[cfg(test)]
-pub(super) const OPENCODE_V2_TUI_PLUGIN_ASSET: &str =
-    spec_for(Target::Opencode).additional_assets[1].contents;
 
 pub(super) fn resolve_target_directory(
     environment: &IntegrationEnvironment,
@@ -446,11 +393,6 @@ pub(super) fn target_directory(
     target: Target,
 ) -> InstallResult<PathBuf> {
     paths.directory(target)
-}
-
-#[cfg(test)]
-pub(super) fn target_path(paths: &AgentIntegrationPaths, target: Target) -> InstallResult<PathBuf> {
-    installed_path(paths, spec_for(target))
 }
 
 /// The path, under the agent directory, of the file `target`'s registered
@@ -525,8 +467,10 @@ fn grok_hook_config_is_valid(config_path: &Path, timeout: Duration) -> InstallRe
     };
     // Status counts an ambiguous document as outdated. Installation
     // reports the specific conflict before publishing the reporter.
-    Ok(super::json_edit::grok_hook_config_matches(&content, config_path, &expected_config)
-        .unwrap_or(false))
+    Ok(
+        super::json_edit::grok_hook_config_matches(&content, config_path, &expected_config)
+            .unwrap_or(false),
+    )
 }
 
 fn opencode_tui_integration_is_valid(plugin_path: &Path, state_dir: &Path) -> InstallResult<bool> {
@@ -602,10 +546,7 @@ fn codex_hooks_feature_enabled(config_path: &Path) -> InstallResult<bool> {
     Ok(feature_enabled == Some(true))
 }
 
-fn kimi_hooks_registered(
-    config_path: &Path,
-    timeout: Duration,
-) -> InstallResult<bool> {
+fn kimi_hooks_registered(config_path: &Path, timeout: Duration) -> InstallResult<bool> {
     let Some(content) = read_config_content(config_path)? else {
         return Ok(false);
     };
@@ -635,14 +576,13 @@ fn hook_registration_is_current(
                 &paths.opencode_state_directory()?,
             );
         }
-        Registration::Kimi { file, timeout } => {
-            kimi_hooks_registered(&dir.join(file), timeout)?
-        }
+        Registration::Kimi { file, timeout } => kimi_hooks_registered(&dir.join(file), timeout)?,
         Registration::AntigravityCli { file, timeout } => {
             let expected_block = super::targets::antigravity_cli_hook_block_with_timeout(timeout)?;
             let path = dir.join(file);
             json_registration_current(&path, |content| {
                 super::json_edit::install_block(
+                    spec.target,
                     content,
                     &path,
                     super::ANTIGRAVITY_CLI_HOOK_BLOCK_NAME,
@@ -662,6 +602,7 @@ fn hook_registration_is_current(
             let path = dir.join(hooks);
             json_registration_current(&path, |content| {
                 super::json_edit::install_json(
+                    spec.target,
                     content,
                     &path,
                     HooksRoot::HooksKey,
@@ -683,6 +624,7 @@ fn hook_registration_is_current(
             let path = dir.join(file);
             json_registration_current(&path, |content| {
                 super::json_edit::install_json(
+                    spec.target,
                     content,
                     &path,
                     root,
@@ -750,6 +692,18 @@ fn integration_status_at_with_paths(
         state,
         outdated_reason,
     })
+}
+
+#[cfg(test)]
+pub(super) const OPENCODE_TUI_PLUGIN_ASSET: &str =
+    spec_for(Target::Opencode).additional_assets[0].contents;
+#[cfg(test)]
+pub(super) const OPENCODE_V2_TUI_PLUGIN_ASSET: &str =
+    spec_for(Target::Opencode).additional_assets[1].contents;
+
+#[cfg(test)]
+pub(super) fn target_path(paths: &AgentIntegrationPaths, target: Target) -> InstallResult<PathBuf> {
+    installed_path(paths, spec_for(target))
 }
 
 #[cfg(test)]
@@ -1021,6 +975,7 @@ mod registration_tests {
         let json_status = || {
             json_registration_current(&json_path, |text| {
                 super::super::json_edit::install_block(
+                    Target::AntigravityCli,
                     text,
                     &json_path,
                     "shepr",
@@ -1232,8 +1187,8 @@ mod registration_tests {
         let hook = dir.join("hooks").join(super::super::KIMI_HOOK_INSTALL_NAME);
         write_current_hook(IntegrationTarget::Kimi, &hook);
         let config_path = dir.join("config.toml");
-        let config = super::super::config_edit::build_kimi_config_with_hooks("")
-            .expect("test precondition");
+        let config =
+            super::super::config_edit::build_kimi_config_with_hooks("").expect("test precondition");
         fs::write(&config_path, &config).expect("test precondition");
         assert_eq!(
             state(IntegrationTarget::Kimi, &hook),

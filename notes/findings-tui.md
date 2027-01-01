@@ -235,20 +235,6 @@ Use an exhaustive command classification and typed delivery outcomes for unsent,
   before restore, preserving the no-late-OSC invariant. Test blocked output,
   not just immediate io::Error, during quit and mode changes.
 
-## TUI-030 - Terminal size is probed twice and loses errors
-
-**Hygiene hunt, tui-shell.**
-
-* terminal_geometry.rs current_host_geometry_with models two probes. Production
-  calls crossterm::terminal::window_size().ok() and then shepr_platform::
-  terminal_grid_size in crates/shepr-platform/src/host.rs, which calls the
-  same ioctl again. A perfectly good grid without pixel data causes two reads
-  every 100 ms. The first error is lost, second failure detaches, and a second
-  reading with pixels still yields an estimate. Derive both from one Result
-  and specify any retry for transient errors. Test no pixels, zero dimensions
-  and a changing scripted source with call counts. launch.rs only arms the cell
-  query at startup, so loss of pixel data later uses the last pitch or default.
-
 ## TUI-031 - Pixel extent and mouse mode can come from different moments
 
 **Hygiene hunt, tui-shell.**
@@ -264,48 +250,6 @@ Use an exhaustive command classification and typed delivery outcomes for unsent,
   the gesture. Test a resize between fragmented mouse bytes and resize delivery.
   The poisoned RwLock also logs every failed publish but silently maps a failed
   read to missing pixels. Use one poison policy and test a single diagnostic.
-
-## TUI-033 - Failed host mode changes share one tracker and lack a retry time
-
-**Hygiene hunt, tui-shell.**
-
-* terminal_output.rs has one mode_write_failure for all mode operations.
-  terminal_host.rs after_event can log a mouse retry failure followed by
-  "recovered" for a successful no-op keyboard sync. Repeated failures then
-  log every event. stdin reassertion bypasses the policy, warns every time and
-  never schedules retry. The retry flag can be consumed at the end of the same
-  event that set it. Track each desired mode separately and record recovery
-  only for its successful write. Test alternating failures with no-op success.
-  Frame backoff also schedules a wake but present_pending never checks due
-  before fresh dirty frames. Continuous changes still retry at event rate.
-  Coalesce pending redraws until due and count attempts under a fake clock.
-
-**Design hunt, tui-shell.**
-
-*Give host mode recovery a deadline and publish one applied mouse mode*
-
-High confidence in implementation. Medium confidence in frequency.
-
-terminal_output.rs host_write_failure_action distinguishes transient terminal mode failures from fatal ones. record_host_mode_write sets retry_host_modes. terminal_host.rs after_event retries immediately, but another transient failure leaves a bool with no wake deadline. Host::retry_deadline and retry cover only RefusedOutputRetry for frames. client_loop/mod.rs next_timer_deadline consequently has no reason to wake specifically for an unapplied mode. Other traffic may hide the problem. The one mode_write_failure tracker is also shared by mouse and keyboard, so a successful unrelated operation can announce recovery from the other's failure.
-
-Give pending mode changes their own due time and per-mode failure tracking. Reuse the bounded delay mechanism for scheduling. Keep the initial required-mode failure fatal, probe failures optional and the pre-write restore mask conservative. In terminal_geometry.rs the three query wrappers all test a Fatal branch that HostWritePurpose::Probe cannot currently produce. Appearance returns a bool that launch.rs and terminal_host.rs discard while theme and cell queries return ProbeAvailability. Separate probe emission and arming from geometry acquisition. Use a single probe result where arming depends on success.
-
-terminal_setup.rs HostMouseMode and HostMouseInputProbe split the applied shepr_term::mouse::HostMouseCapture enum into two independent atomic booleans. input.rs uses them for framing and idle flush. Publish one enum snapshot and preserve the framer's mode pin for partial input. client_loop/window.rs HostEffect::Mouse independently spells enabled as mode != Off and ignores Clear. terminal_host.rs clear_endpoint_host_effects restores the configured preference. A native window can retain an outgoing application's override until another Mouse effect arrives. I did not prove how long that interval lasts. Resolve effective capture from preference plus optional endpoint request for both hosts, with terminal pixel eligibility handled by HostMouseCapture::effective.
-
-## TUI-034 - Host probes share flags and dead branches
-
-**Hygiene hunt, tui-shell.**
-
-* terminal_geometry.rs's three query wrappers each test for Fatal, unreachable
-  for HostWritePurpose::Probe in terminal_output.rs. The appearance bool is
-  discarded at both call sites in launch.rs and terminal_host.rs. launch.rs
-  sets color_scheme_query from the palette query, and input.rs uses that flag
-  for palette replies, scheme tracking and focus rearming together. A failed
-  palette write disables tracking even if appearance succeeds. Keyboard query
-  errors in terminal_setup.rs are debug while these optional probes warn.
-  Give each probe an availability result and a common reporting policy.
-  Exercise independent success/failure combinations and fragmented replies.
-  Remove the impossible fatal branch and unused bool if probes stay optional.
 
 ## TUI-035 - Host theme updates are merged in two places
 
@@ -497,6 +441,12 @@ shell/notices/mod.rs ClientEndpointNoticeKey is a product of two optional identi
 Use variants for a boot notice with endpoint and boot, a command outcome with boot and kind, a machine diagnostic and a local notice. Derive deduplication, lifetime and severity there. Keep variable details where they distinguish genuinely different messages. shell/input/mod.rs paste_rejected_notice and navigation/actions.rs receive_paste_rejection build a local string and title while receive_server_notice maps LimitKind::InputPayloadBytes to the same title and code. Use the typed limit vocabulary in shepr-protocol/src/limit_exceeded.rs for both.
 
 There is an observable mismatch in dismissal. shell/view/mod.rs FrameCommit carries notice_revision and checks it before starting a lifetime. shell/window.rs DismissNotice checks that same revision. The terminal mouse branch uses the previous view's notification_toast rect and advances whatever is visible now. If card B replaces A but the write fails, clicking A can discard B unseen. Store the revision on the committed NoticeCard and use one dismiss-if-current operation. Test it with the existing refused-frame writer. Keep boot queueing, diagnostic reopening and the independent transient error timeout.
+
+## TUI-100 - A partly failed terminal write hides how much arrived
+
+`SharedHostWriter::write` in crates/shepr-client/src/clipboard_forwarding.rs writes
+everything or fails, so the keyboard mode tracker cannot tell how many bytes of a
+failed change reached the terminal. Found by reading, not observed.
 
 # How each report spells its paths
 

@@ -115,7 +115,9 @@ impl WindowBindings {
     /// adapter uses Null, which GPUI cannot produce, for a missing prefix.
     pub fn shell(&self) -> LiveKeybindConfig {
         LiveKeybindConfig {
-            prefix: self.prefix.unwrap_or(KeyChord::new(KeyCode::Null, KeyModifiers::NONE)),
+            prefix: self
+                .prefix
+                .unwrap_or(KeyChord::new(KeyCode::Null, KeyModifiers::NONE)),
             keybinds: Arc::clone(&self.keybinds),
         }
     }
@@ -163,7 +165,11 @@ impl WindowBindings {
     }
 
     pub fn modifier_speech(&self, shift: bool) -> Option<SpeechDestination> {
-        let gesture = if shift { Gesture::AltShift } else { Gesture::Alt };
+        let gesture = if shift {
+            Gesture::AltShift
+        } else {
+            Gesture::Alt
+        };
         self.holds
             .iter()
             .find(|h| h.gesture == gesture)
@@ -200,7 +206,9 @@ impl Speech {
                 "alt" => Gesture::Alt,
                 "alt+shift" | "shift+alt" => Gesture::AltShift,
                 _ => {
-                    if let Some(binding) = parse_action_binding(field, raw, registry, errors, source) {
+                    if let Some(binding) =
+                        parse_action_binding(field, raw, registry, errors, source)
+                    {
                         bindings.push(binding);
                         position += 1;
                     }
@@ -356,17 +364,22 @@ mod tests {
         }
         for (section, defaults) in [("[keys]", tui), ("[window_keys]", WINDOW_DEFAULTS)] {
             let expected: BTreeMap<_, _> = defaults.iter().copied().collect();
-            let template = crate::DEFAULT_CLIENT_CONFIG.lines()
+            let template = crate::DEFAULT_CLIENT_CONFIG
+                .lines()
                 .skip_while(|line| *line != section)
                 .skip(1)
                 .take_while(|line| !line.starts_with('['))
                 .filter_map(|line| line.strip_prefix("# "))
-                .filter(|line| line.split_once(" = ").is_some_and(|(name, _)| !name.contains(' ')))
+                .filter(|line| {
+                    line.split_once(" = ")
+                        .is_some_and(|(name, _)| !name.contains(' '))
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
             let written: BTreeMap<String, String> = toml::from_str(&template).expect("template");
             let compare = |values: &BTreeMap<String, String>| {
-                let actual: BTreeMap<_, _> = values.iter()
+                let actual: BTreeMap<_, _> = values
+                    .iter()
                     .map(|(k, v)| (k.as_str(), v.as_str()))
                     .collect();
                 assert_eq!(actual, expected, "{section}");
@@ -375,7 +388,8 @@ mod tests {
 
             let heading = format!("## {section}");
             let mut manual = BTreeMap::new();
-            for row in guide.lines()
+            for row in guide
+                .lines()
                 .skip_while(|line| *line != heading.as_str())
                 .skip(1)
                 .take_while(|line| !line.starts_with("## "))
@@ -401,7 +415,10 @@ mod tests {
                     };
                     assert!(manual.insert(name.to_owned(), value).is_none(), "{row}");
                 }
-                assert!(values.eq_ignore_ascii_case("unbound") || bindings.next().is_none(), "{row}");
+                assert!(
+                    values.eq_ignore_ascii_case("unbound") || bindings.next().is_none(),
+                    "{row}"
+                );
             }
             compare(&manual);
         }
@@ -409,20 +426,26 @@ mod tests {
 
     #[test]
     fn holds_keep_their_place_and_destination_among_chords() {
-        let config: ClientConfig = toml::from_str(r#"
+        let config: ClientConfig = toml::from_str(
+            r#"
             [window_keys]
             prefix = "ctrl+a"
             speech = ["f5", "shift+alt", "prefix+s"]
             speech_master = "Alt"
             focus_agent = ["prefix+2", "alt+2"]
             navigate_open = "f5"
-        "#).expect("shortcuts");
+        "#,
+        )
+        .expect("shortcuts");
         let mut errors = Vec::new();
         let keys = config.validate_window_keys(&mut errors);
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(keys.modifier_speech(false), Some(SpeechDestination::Master));
         assert_eq!(keys.modifier_speech(true), Some(SpeechDestination::Here));
-        assert_eq!(keys.window_label(WindowKey::Speech), "f5 / alt+shift / ctrl+a s");
+        assert_eq!(
+            keys.window_label(WindowKey::Speech),
+            "f5 / alt+shift / ctrl+a s"
+        );
         assert_eq!(keys.window_label(WindowKey::Open), "f5");
         assert_eq!(
             keys.indexed_labels(IndexedAction::FocusAgent),
@@ -474,7 +497,10 @@ mod tests {
         let mut config = ClientConfig::default();
         let mut errors = vec![];
         let defaults = config.validate_window_keys(&mut errors);
-        assert_eq!(defaults.window_label(WindowKey::ResetLayout), "ctrl+shift+l");
+        assert_eq!(
+            defaults.window_label(WindowKey::ResetLayout),
+            "ctrl+shift+l"
+        );
         for (name, chord) in [
             ("prefix", "ctrl+a"),
             ("reset_layout", "prefix+tab"),

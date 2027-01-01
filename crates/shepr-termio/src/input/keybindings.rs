@@ -127,24 +127,24 @@ mod tests {
         assert!(default.keybinds.clear_pane.bindings.is_empty());
         let config =
             crate::test_config::validated("[keys]\nclear_pane = [\"super+k\", \"prefix+ctrl+k\"]");
-        let keybinds = config.live_keybinds().keybinds.clone();
+        let keybinds = &config.live_keybinds().keybinds;
         assert!(matches!(
             resolve_direct_binding(
-                &keybinds,
+                keybinds,
                 &TerminalKey::new(KeyCode::Char('k'), KeyModifiers::SUPER)
             ),
             Some(KeybindAction::ClearPane)
         ));
         assert!(matches!(
             resolve_prefix_binding(
-                &keybinds,
+                keybinds,
                 &TerminalKey::new(KeyCode::Char('k'), KeyModifiers::CONTROL)
             ),
             Some(KeybindAction::ClearPane)
         ));
         assert!(matches!(
             resolve_prefix_binding(
-                &keybinds,
+                keybinds,
                 &TerminalKey::new(KeyCode::Char('k'), KeyModifiers::SHIFT)
             ),
             Some(KeybindAction::SwapPaneUp)
@@ -153,41 +153,37 @@ mod tests {
 
     #[test]
     fn one_shared_resolver_handles_direct_prefix_and_indexed_bindings() {
-        let keybinds = crate::test_config::validated("[keys]\nnext_workspace = \"ctrl+n\"\n")
-            .live_keybinds()
-            .keybinds
-            .clone();
+        let config = crate::test_config::validated("[keys]\nnext_workspace = \"ctrl+n\"\n");
+        let keybinds = &config.live_keybinds().keybinds;
 
         let direct = TerminalKey::new(KeyCode::Char('n'), KeyModifiers::CONTROL);
         assert!(matches!(
-            resolve_direct_binding(&keybinds, &direct),
+            resolve_direct_binding(keybinds, &direct),
             Some(KeybindAction::NextWorkspace)
         ));
 
         let help = TerminalKey::new(KeyCode::Char('?'), KeyModifiers::empty());
         assert!(matches!(
-            resolve_prefix_binding(&keybinds, &help),
+            resolve_prefix_binding(keybinds, &help),
             Some(KeybindAction::Help)
         ));
 
         let one = TerminalKey::new(KeyCode::Char('1'), KeyModifiers::empty());
         assert!(matches!(
-            resolve_prefix_binding(&keybinds, &one),
+            resolve_prefix_binding(keybinds, &one),
             Some(KeybindAction::SwitchWorkspace(0))
         ));
     }
 
     #[test]
     fn prefix_resolution_uses_shared_generated_character_fallback() {
-        let keybinds = crate::test_config::validated("")
-            .live_keybinds()
-            .keybinds
-            .clone();
+        let config = crate::test_config::validated("");
+        let keybinds = &config.live_keybinds().keybinds;
         let key = TerminalKey::new(KeyCode::Char('/'), KeyModifiers::SHIFT)
             .with_generated_text(Some("?".to_owned()));
 
         assert!(matches!(
-            resolve_prefix_binding(&keybinds, &key),
+            resolve_prefix_binding(keybinds, &key),
             Some(KeybindAction::Help)
         ));
     }

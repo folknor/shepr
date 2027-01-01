@@ -258,7 +258,13 @@ mod tests {
         foreground_group: Option<Pgid>,
         lifecycle_authority_active: bool,
     ) -> ProbeScheduleDecision {
-        let tick = TickContext::new(now, foreground_group, None, lifecycle_authority_active, false);
+        let tick = TickContext::new(
+            now,
+            foreground_group,
+            None,
+            lifecycle_authority_active,
+            false,
+        );
         scheduler.schedule(&tick, agent)
     }
 

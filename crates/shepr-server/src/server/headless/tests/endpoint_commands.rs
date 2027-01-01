@@ -551,7 +551,11 @@ async fn a_master_worker_that_vanishes_does_not_refuse_the_order() {
         serde_json::from_str(&answer.body).expect("an error answer");
     assert_eq!(
         error.error.code,
-        shepr_api::error::ApiErrorCode::ServerUnavailable
+        shepr_api::error::ApiErrorCode::TransportError
+    );
+    assert_eq!(
+        error.error.stage,
+        shepr_api::error::FailureStage::Unconfirmed
     );
 }
 

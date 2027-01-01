@@ -221,7 +221,9 @@ impl Desktop {
             Run::Local(W::CopyMeters) if self.figures().is_none() => {
                 Some("Enable meters and wait for a sample")
             }
-            Run::Local(W::Limits) if self.display.accounts.is_empty() => Some("No limits available"),
+            Run::Local(W::Limits) if self.display.accounts.is_empty() => {
+                Some("No limits available")
+            }
             Run::Local(W::Attention) if self.display.nav.next_blocked().is_none() => {
                 Some("No blocked agent")
             }
@@ -264,7 +266,10 @@ impl Desktop {
     }
 
     fn run_command(&mut self, index: usize, window: &mut gpui::Window, cx: &mut Context<'_, Self>) {
-        if self.disabled(index, self.menus.focus(&self.display)).is_some() {
+        if self
+            .disabled(index, self.menus.focus(&self.display))
+            .is_some()
+        {
             return;
         }
         let menu = std::mem::take(&mut self.menus);

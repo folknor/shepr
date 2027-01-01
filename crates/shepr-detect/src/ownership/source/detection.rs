@@ -16,9 +16,10 @@ impl AgentOwnership {
         let exit = matches!(observation, Observation::Exit(_));
         if self.pane_ended
             || self.detector_observed_at.is_some_and(|at| now < at)
-            || self.process_evidence.exit().is_some_and(|last| {
-                now < last.observed_at || (exit && now == last.observed_at)
-            })
+            || self
+                .process_evidence
+                .exit()
+                .is_some_and(|last| now < last.observed_at || (exit && now == last.observed_at))
         {
             return AgentOwnershipMutation::default();
         }
@@ -31,7 +32,7 @@ impl AgentOwnership {
         let session = self.current_session_identity_for_persistence();
         self.observe_detection(observation, now, session.as_ref());
         let released = exit && before.agent.is_some();
-        self.mutation_since(before, session, released)
+        self.mutation_since(&before, session.as_ref(), released)
     }
 
     /// The caller has ordered this change by runtime and revision. Process
@@ -74,7 +75,7 @@ impl AgentOwnership {
             self.observe_detection(Observation::Presence(new), now, None);
         }
         self.check_hook_invariants();
-        self.mutation_since(before, session, previous.is_some())
+        self.mutation_since(&before, session.as_ref(), previous.is_some())
     }
 
     fn observe_detection(
@@ -214,7 +215,7 @@ impl AgentOwnership {
             self.apply_source_effect(AuthorityEffect::Keep, identity);
         }
         let released = before.agent.is_some();
-        self.mutation_since(before, previous_session, released)
+        self.mutation_since(&before, previous_session.as_ref(), released)
     }
 
     /// The final save after a termination signal: pane deaths are no longer

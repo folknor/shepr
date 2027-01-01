@@ -310,7 +310,9 @@ impl ModeWrite {
         match result {
             Ok(()) => self.retry.clear(),
             Err(error) => match error.kind() {
-                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+                io::ErrorKind::Interrupted
+                | io::ErrorKind::WouldBlock
+                | io::ErrorKind::TimedOut => {
                     self.retry.arm(now);
                 }
                 _ => return Err(LoopExit::HostTerminal(error)),

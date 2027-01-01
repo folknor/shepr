@@ -29,7 +29,7 @@ pub(super) fn open(agent: Agent, session: &str, id: String, pane: String) -> Off
             let mut stream = match connect(target).await {
                 Ok(stream) => stream,
                 Err(result) => {
-                    tracing::warn!(%pane, stage = "handshake", ?result, "drive transport");
+                    shepr_platform::structured_log!(WARN, event = agent.drive_transport, outcome = Error, %pane, stage = "handshake", error = ?result, "drive transport");
                     return;
                 }
             };
@@ -39,14 +39,14 @@ pub(super) fn open(agent: Agent, session: &str, id: String, pane: String) -> Off
             };
             ("feedback", result)
         };
-        let _ = slot.set(result);
+        slot.get_or_init(|| result);
         if matches!(
             result,
             DriveTransport::Written | DriveTransport::QueueSucceeded | DriveTransport::HookClosed
         ) {
             tracing::debug!(%pane, stage, ?result, "drive transport");
         } else {
-            tracing::warn!(%pane, stage, ?result, "drive transport");
+            shepr_platform::structured_log!(WARN, event = agent.drive_transport, outcome = Error, %pane, stage, error = ?result, "drive transport");
         }
     });
     Offer {
@@ -123,10 +123,7 @@ async fn connect(address: String) -> Result<UnixStream, HandshakeFailure> {
     }
 }
 
-async fn deliver(
-    stream: &mut UnixStream,
-    rx: oneshot::Receiver<String>,
-) -> Option<DriveTransport> {
+async fn deliver(stream: &mut UnixStream, rx: oneshot::Receiver<String>) -> Option<DriveTransport> {
     // EOF can race a successful handoff. Publish the outcome in the same
     // slot even if the worker never took the message out of the channel.
     let text = tokio::select! {
@@ -139,11 +136,13 @@ async fn deliver(
     };
     let mut line = serde_json::Value::String(text).to_string();
     line.push('\n');
-    Some(match timeout(DRIVE_IO, stream.write_all(line.as_bytes())).await {
-        Err(_) => DriveTransport::WriteTimeout,
-        Ok(Err(_)) => DriveTransport::WriteFailed,
-        Ok(Ok(())) => DriveTransport::Written,
-    })
+    Some(
+        match timeout(DRIVE_IO, stream.write_all(line.as_bytes())).await {
+            Err(_) => DriveTransport::WriteTimeout,
+            Ok(Err(_)) => DriveTransport::WriteFailed,
+            Ok(Ok(())) => DriveTransport::Written,
+        },
+    )
 }
 
 #[cfg(test)]

@@ -311,6 +311,27 @@ fn server_summary_request_and_answer_round_trip() {
 }
 
 #[test]
+fn a_result_names_its_kind_without_its_payload() {
+    for (result, kind) in [
+        (ResponseResult::Ok {}, "ok"),
+        (
+            ResponseResult::ServerStopCompleted {
+                final_save_error: Some("private".into()),
+            },
+            "server_stop_completed",
+        ),
+        (
+            ResponseResult::DriveList {
+                workspaces: Vec::new(),
+            },
+            "drive_list",
+        ),
+    ] {
+        assert_eq!(result.kind(), kind);
+    }
+}
+
+#[test]
 fn unknown_method_is_rejected() {
     let json = r#"{"id":"req_1","method":"nope","params":{}}"#;
     let err = serde_json::from_str::<Request>(json)

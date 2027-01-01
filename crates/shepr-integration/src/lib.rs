@@ -6,7 +6,7 @@ use crate::limits::HOOK_TIMEOUT;
 // The target comes from the enclosing installation row. Use the same literal
 // for the embedded bytes and the file the generator and contract tests open.
 macro_rules! reporter {
-    ($asset:literal, $decoder:literal, $kind:expr, $path:expr, $role:expr,) => {
+    ($asset:literal, $kind:expr, $path:expr, $role:expr,) => {
         ManagedAsset {
             contents: include_str!(concat!("assets/", $asset)),
             path: $path,
@@ -14,8 +14,6 @@ macro_rules! reporter {
             reporter: Some(Reporter {
                 asset: $asset,
                 kind: $kind,
-                #[cfg(test)]
-                decoder: $decoder,
             }),
         }
     };

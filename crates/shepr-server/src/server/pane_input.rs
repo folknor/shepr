@@ -227,7 +227,10 @@ pub(super) struct OrdinaryBatch<'a>(&'a [ClientPaneInputEvent]);
 
 impl<'a> OrdinaryBatch<'a> {
     pub(super) fn checked(events: &'a [ClientPaneInputEvent]) -> Result<Self, PaneInputFailures> {
-        if events.iter().any(|e| matches!(e, ClientPaneInputEvent::Dictation(_))) {
+        if events
+            .iter()
+            .any(|e| matches!(e, ClientPaneInputEvent::Dictation(_)))
+        {
             return Err(PaneInputFailures {
                 errors: vec![(PaneInputError::UnacknowledgedDictation, events.len())],
                 refused: events.iter().filter(|e| must_be_repeated(e)).count(),
@@ -468,14 +471,19 @@ pub(super) fn interrupt(
     }
 }
 
-/// Only positive live states can accompany an empty prompt. Skip keeps
-/// the previous owner state for presentation, never for submitting input.
-fn live_prompt_state(detection: shepr_detect::AgentDetection) -> bool {
+/// Whether the fresh screen verdict leaves an empty prompt free to submit.
+/// Unknown does: the Codex manifest reads idle from the window title alone, so
+/// an idle Codex without a title has no verdict while its empty composer is in
+/// plain view. The composer match, the foreground check and the owner's state
+/// carry the decision then. A blocker forbids Enter, and so does Skip, where
+/// the prompt belongs to a history viewer.
+fn verdict_allows_enter(detection: shepr_detect::AgentDetection) -> bool {
     use shepr_detect::{AgentDetection, Detection};
     match detection {
-        AgentDetection::State(Detection::Idle { .. } | Detection::Working) => true,
-        AgentDetection::Skip
-        | AgentDetection::State(Detection::Unknown | Detection::Blocked { .. }) => false,
+        AgentDetection::State(Detection::Idle { .. } | Detection::Working | Detection::Unknown) => {
+            true
+        }
+        AgentDetection::Skip | AgentDetection::State(Detection::Blocked { .. }) => false,
     }
 }
 
@@ -499,17 +507,17 @@ pub(super) fn dictate(
         | (_, None, _)
         | (_, _, AgentState::Unknown | AgentState::Blocked) => None,
         (DictationIntent::CheckForEnter, Some(agent), AgentState::Idle | AgentState::Working) => {
-            Some(agent).filter(|a| shepr_protocol::supports_dictation_enter(*a))
+            Some(agent).filter(|agent| agent.supports_dictation_enter())
         }
     };
     let submit = candidate.and_then(|agent| {
         let revision = runtime.read().content_revision()?;
         let input = runtime.read().agent_detection_inputs().ok()?;
-        (live_prompt_state(input_detection(agent, &input))
+        (verdict_allows_enter(input_detection(agent, &input))
             && empty_agent_prompt(runtime.read(), Some(revision), agent, &input.screen_text)
             // A shell can already be back before the next detection tick.
             && foreground(runtime) == Some(agent))
-            .then_some(revision)
+        .then_some(revision)
     });
     if let Err(e) = runtime.try_send_dictation(line.into_string(), submit) {
         failures.record(send_error(&e, InputKind::Paste));
@@ -611,7 +619,12 @@ fn apply_key(
     let bytes = match shepr_mux::pane::PaneRuntime::encode_terminal_key(key, input_modes) {
         KeyEncoding::Bytes(bytes) => bytes,
         KeyEncoding::SuppressedRelease => return Ok(Admission::Local),
-        KeyEncoding::Unsupported => return Err(PaneInputError::Encoding(InputKind::Key)),
+        // A key the pane's protocol cannot spell, such as F13 or a lock key,
+        // is not lost input: an error here would put a notice before the owner.
+        KeyEncoding::Unsupported => {
+            tracing::debug!("key without an encoding dropped");
+            return Ok(Admission::Local);
+        }
     };
     // No release leaves history, here or for a button below. It ends a press
     // that already did, so the owner scrolled since, or another viewer of the
@@ -775,32 +788,41 @@ mod tests {
                     shepr_detect::manifest::empty_prompt(agent, screen, |_| Some((1, None)))
                         .is_some()
                 });
-            assert_eq!(shepr_protocol::supports_dictation_enter(agent), recognized);
+            assert_eq!(agent.supports_dictation_enter(), recognized, "{agent}");
         }
     }
 
     #[test]
-    fn dictation_needs_live_evidence_even_with_an_empty_composer() {
+    fn an_empty_composer_submits_without_a_verdict_but_never_against_one() {
         use shepr_agent::Agent::Codex;
         use shepr_agent::AgentState::{Blocked, Idle, Unknown, Working};
         use shepr_detect::{AgentDetection, Detection};
         use shepr_protocol::DictationIntent::{CheckForEnter, PasteOnly};
-        assert!(!live_prompt_state(AgentDetection::Skip));
-        assert!(!live_prompt_state(AgentDetection::State(Detection::Unknown)));
+        assert!(!verdict_allows_enter(AgentDetection::Skip));
+        for visible in [true, false] {
+            let blocked = AgentDetection::State(Detection::Blocked { visible });
+            assert!(!verdict_allows_enter(blocked));
+        }
         let title = "\x1b]0;Codex\x07";
         for (intent, agent, state, osc, expected) in [
             (PasteOnly, Some(Codex), Idle, title, "words"),
             (CheckForEnter, None, Idle, title, "words"),
             (CheckForEnter, Some(Codex), Unknown, title, "words"),
             (CheckForEnter, Some(Codex), Blocked, title, "words"),
-            (CheckForEnter, Some(Codex), Idle, "", "words"),
+            // Codex without a window title gets no verdict from its manifest.
+            (CheckForEnter, Some(Codex), Idle, "", "words\r"),
+            (CheckForEnter, Some(Codex), Unknown, "", "words"),
             (CheckForEnter, Some(Codex), Idle, title, "words\r"),
             (CheckForEnter, Some(Codex), Working, title, "words\r"),
         ] {
             let screen = format!("{osc}\u{203a} \x1b[2mAsk Codex\x1b[0m\x1b[1;3H");
             let (runtime, mut rx) =
                 shepr_mux::pane::PaneRuntime::test_with_channel_and_scrollback_bytes(
-                    40, 5, 0, screen.as_bytes(), 1,
+                    40,
+                    5,
+                    0,
+                    screen.as_bytes(),
+                    1,
                 );
             dictate(
                 |_| Some(Codex),
@@ -811,7 +833,10 @@ mod tests {
                 state,
             )
             .expect("queue");
-            assert_eq!(rx.try_recv().expect("one write"), Bytes::from_static(expected.as_bytes()));
+            assert_eq!(
+                rx.try_recv().expect("one write"),
+                Bytes::from_static(expected.as_bytes())
+            );
             assert!(rx.try_recv().is_err());
         }
     }
@@ -1076,7 +1101,10 @@ mod tests {
             60, 5, 0, b"\x1b]0;\xe2\xa0\x8b Working\x07Allow command?\r\npress enter to confirm or esc to cancel", 2,
         );
         let input = runtime.read().agent_detection_inputs().expect("screen");
-        assert_eq!(input_detection(Agent::Codex, &input).state(), AgentState::Blocked);
+        assert_eq!(
+            input_detection(Agent::Codex, &input).state(),
+            AgentState::Blocked
+        );
         for state in [AgentState::Blocked, AgentState::Idle, AgentState::Working] {
             dictate(
                 |_| Some(Agent::Codex),
@@ -1206,6 +1234,26 @@ mod tests {
         runtime.test_process_pty_bytes(b"\x1b[?1000h\x1b[?1006h");
         let failures = apply_client_pane_input_events(&runtime, &[release]).expect_err("closed");
         assert_eq!(failures.refused(), 0, "a lost release needs no repeat");
+    }
+
+    #[tokio::test]
+    async fn a_key_without_an_encoding_is_dropped_without_a_failure() {
+        let (runtime, mut rx) =
+            shepr_mux::pane::PaneRuntime::test_with_channel_and_scrollback_bytes(20, 5, 0, b"", 1);
+        let events = [
+            shepr_protocol::ClientKeyKind::Press,
+            shepr_protocol::ClientKeyKind::Release,
+        ]
+        .map(|kind| ClientPaneInputEvent::Key {
+            code: shepr_protocol::ClientKeyCode::F(13),
+            modifiers: shepr_protocol::WireModifiers::NONE,
+            kind,
+            shifted_codepoint: None,
+            generated_text: None,
+        });
+
+        apply_client_pane_input_events(&runtime, &events).expect("nothing to report");
+        assert!(rx.try_recv().is_err(), "no bytes reach the pane");
     }
 
     #[tokio::test]

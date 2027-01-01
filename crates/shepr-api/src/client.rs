@@ -192,7 +192,7 @@ impl ApiClient {
                 blocked_agents,
             }),
             result => Err(ApiClientDeadlineError::Request(
-                ApiClientError::UnexpectedResult(format!("{result:?}")),
+                ApiClientError::UnexpectedResult(result.kind()),
             )),
         }
     }
@@ -244,7 +244,7 @@ fn pong(response: SuccessResponse) -> Result<Pong, ApiClientError> {
             stopping,
             starting,
         }),
-        result => Err(ApiClientError::UnexpectedResult(format!("{result:?}"))),
+        result => Err(ApiClientError::UnexpectedResult(result.kind())),
     }
 }
 

@@ -992,12 +992,13 @@ A leftover directory still counts. The server skips absent directories
 until its next launch, leaves current integrations alone and attempts to
 repair missing or outdated ones. Installation failures go to the server log.
 
-The installer leaves old script names and unrecognised commands in shared
-hook lists alone. An old command can still run alongside the current one.
-Check for duplicate registrations after a rename. The installer stops if
-it finds an unfamiliar Claude drive command with the shepr marker, or if it
-cannot safely replace the Kimi or Antigravity hook block or Grok's
-`hooks/shepr.json`. Review the affected config before restarting the server.
+The installer replaces the hook commands of earlier shepr builds, including
+those under an old script name. It leaves every other command in shared
+hook lists alone, including a shepr command you have extended. Such a
+command still runs alongside the current one. Installation fails and
+leaves the agent's config file unchanged if it cannot be parsed, or if the
+Kimi or Antigravity hook block or Grok's `hooks/shepr.json` holds a command
+that is not shepr's. Move that command out before restarting the server.
 
 Drive uses inline Python for Claude Stop feedback (registered in release,
 process-local for dev starts) and Codex completion (process-local in both).

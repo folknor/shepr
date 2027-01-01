@@ -322,7 +322,7 @@ fn send_request(paths: &shepr_paths::AppPaths, request: &Request) -> CliResult<R
 fn unexpected_result(result: &ResponseResult) -> CliError {
     std::io::Error::new(
         std::io::ErrorKind::InvalidData,
-        format!("unexpected api result: {result:?}"),
+        format!("unexpected api result: {}", result.kind()),
     )
     .into()
 }

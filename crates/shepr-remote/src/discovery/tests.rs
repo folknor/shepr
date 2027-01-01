@@ -610,9 +610,7 @@ fn exhausted_discovery_names_a_path_rejected_for_shell_quoting() {
     );
     let oversized = "x".repeat(MAX_REMOTE_EXECUTABLE_BYTES + 1);
     let mut rejected = None;
-    assert!(
-        remote_executable_from_path_recording_rejection(&oversized, &mut rejected).is_none()
-    );
+    assert!(remote_executable_from_path_recording_rejection(&oversized, &mut rejected).is_none());
     assert_eq!(
         rejected.expect("oversized relative path").path,
         format!("<{} bytes>", oversized.len())
@@ -850,11 +848,7 @@ fn candidate_mismatch_class_excludes_other_remote_compatibility_errors() {
 
 #[test]
 fn candidate_order_prefers_path_and_deduplicates_known_locations() {
-    let mut host = FakeHost::new(
-        Some("/path/shepr"),
-        vec!["/cargo/shepr", "/path/shepr"],
-        "",
-    );
+    let mut host = FakeHost::new(Some("/path/shepr"), vec!["/cargo/shepr", "/path/shepr"], "");
     let mut progress = DiscoveryProgress::default();
     progress.enumerate(&mut host).expect("searches");
     assert_eq!(
@@ -887,7 +881,9 @@ fn operator_budget_covers_cached_probe_and_every_distinct_emission() {
         "/home/.local/bin/shepr",
     );
     assert!(!host.matches(&executable("/cached/shepr")).expect("cached"));
-    let found = DiscoveryProgress::default().advance(&mut host).expect("last");
+    let found = DiscoveryProgress::default()
+        .advance(&mut host)
+        .expect("last");
     assert_eq!(found, executable("/home/.local/bin/shepr"));
     assert_eq!(
         host.calls.len(),

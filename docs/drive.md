@@ -532,12 +532,14 @@ default. If the microphone stops, check the draft and start a new press.
 The window remembers the microphone and language. Escape cancels
 even while finishing. Losing focus during capture ends it without sending.
 
-- The voice line shows Try to send for a current Claude or Codex pane
-  that appears idle or working. Paste at release rules out automatic
+- The voice line shows Send for a current Claude or Codex pane
+  that appears idle or working. The server can still leave Enter to you.
+  Paste at release rules out automatic
   Enter. The owning server joins words across whitespace and controls
   with one space and refuses an empty result. It submits the line only
-  with a matching foreground agent and a visibly empty prompt. Both
-  the pane state and a fresh check must indicate idle or working.
+  with a matching foreground agent and a visibly empty prompt. The pane
+  state must be idle or working, and a fresh check of the screen must
+  show no dialog and no history viewer.
   If text follows the Codex prompt, the server needs the grey hint
   and a visible end to the message box to tell a footer from a draft.
   The foreground job leader's process name must identify the
@@ -596,7 +598,8 @@ to `~/.local/state`. Debug builds use `shepr-dev-client` instead.
   `queue_succeeded`, `spawn_missing`, `spawn_failed`, `wait_failed`,
   `queue_timeout` or `{"queue_exit":{"code":7}}` (example exit code,
   null for a signal). None of these establishes acceptance or triggers
-  a retry. Codex withholds offers while a receipt is outstanding. A new
+  a retry. After `spawn_missing` there is no queue program to bring a
+  receipt, so wait ends at once, still as unknown. Codex withholds offers while a receipt is outstanding. A new
   Claude Stop can offer again without confirming the previous submission.
 - Unknown means evidence is missing. Never repeat a send on that basis.
   An interrupted command, a lost response, an expired wait, a replaced

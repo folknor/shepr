@@ -3,13 +3,13 @@ use serde::Deserialize;
 
 use super::ClientConfig;
 mod window;
-pub use window::{IndexedAction, SpeechDestination, WindowBindings, WindowKey};
 use crate::limits::{
     FIRST_INDEXED_BINDING_KEY, LAST_INDEXED_BINDING_KEY, MAX_FUNCTION_KEY_NUMBER,
     MIN_FUNCTION_KEY_NUMBER,
 };
 use crate::{ConfigDiagnostic, ConfigKeyPath};
 use shepr_term::key::{CanonicalKey, KeyChord, TerminalKey, single_case_char};
+pub use window::{IndexedAction, SpeechDestination, WindowBindings, WindowKey};
 
 #[derive(Debug, Clone)]
 pub struct LiveKeybindConfig {
@@ -521,7 +521,9 @@ fn parse_action_bindings(
     diagnostics: &mut Vec<ConfigDiagnostic>,
     source: BindingSource,
 ) -> ActionKeybinds {
-    let bindings = config.values().into_iter()
+    let bindings = config
+        .values()
+        .into_iter()
         .filter_map(|raw| parse_action_binding(field, raw, registry, diagnostics, source))
         .collect();
     ActionKeybinds { bindings }
@@ -1071,7 +1073,9 @@ mod tests {
 
     fn parse_keybinds(config: &ClientConfig, configured: &[&str]) -> Option<Keybinds> {
         let validation = config.compute_keybind_validation(|field| configured.contains(&field));
-        validation.live.map(|live| std::sync::Arc::unwrap_or_clone(live.keybinds))
+        validation
+            .live
+            .map(|live| std::sync::Arc::unwrap_or_clone(live.keybinds))
     }
 
     fn diagnostics_and_keybinds(
@@ -1085,7 +1089,9 @@ mod tests {
                 .into_iter()
                 .map(|diagnostic| diagnostic.to_string())
                 .collect(),
-            validation.live.map(|live| std::sync::Arc::unwrap_or_clone(live.keybinds)),
+            validation
+                .live
+                .map(|live| std::sync::Arc::unwrap_or_clone(live.keybinds)),
         )
     }
 

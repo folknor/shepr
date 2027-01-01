@@ -111,7 +111,7 @@ impl Desktop {
             && !self.voice.choices.word.is_empty()
             && (!self.voice.choices.pane || !self.master.open)
         {
-            self.speech_destination(!self.voice.choices.pane)
+            self.speech_target(self.voice.choices.destination())
                 .and_then(|t| self.route(&t))
         } else {
             None

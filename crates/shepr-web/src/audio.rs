@@ -263,9 +263,13 @@ mod tests {
 
     #[test]
     fn final_words_carry_the_server_decision() {
+        let fixtures = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../scripts/web/decisions.json"),
+        )
+        .expect("decision fixtures");
         let cases: Vec<(String, Option<bool>)> =
-            serde_json::from_str(include_str!("../../../scripts/web/decisions.json"))
-                .expect("decision fixtures");
+            serde_json::from_str(&fixtures).expect("decision fixtures");
         for (text, expected) in cases {
             assert_eq!(
                 final_message(7, &text),

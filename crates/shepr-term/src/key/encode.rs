@@ -210,9 +210,11 @@ pub fn encode_terminal_key(mut key: TerminalKey, modes: KeyEncodeModes) -> KeyEn
     }
 
     match encode_press(&key, modes, protocol) {
-        Some(bytes) if !bytes.is_empty() => {
-            KeyEncoding::Bytes(apply_application_cursor(bytes, &key, modes.application_cursor))
-        }
+        Some(bytes) if !bytes.is_empty() => KeyEncoding::Bytes(apply_application_cursor(
+            bytes,
+            &key,
+            modes.application_cursor,
+        )),
         _ => KeyEncoding::Unsupported,
     }
 }
@@ -257,9 +259,7 @@ fn encode_press(
     // Legacy encoding has no Super modifier bit. Preserve the chord with CSI u.
     let kitty_first = protocol.reports_all_keys()
         || (!protocol.is_kitty() && key.modifiers.contains(KeyModifiers::SUPER));
-    if kitty_first
-        && let Some(bytes) = try_encode_csi_u(key, modes.kitty_flags)
-    {
+    if kitty_first && let Some(bytes) = try_encode_csi_u(key, modes.kitty_flags) {
         return Some(bytes);
     }
     if let Some(text) = &key.generated_text {
@@ -378,7 +378,9 @@ fn encode_legacy(key: &TerminalKey) -> Option<Vec<u8>> {
     // Alt prefixes a representable key. A decode-only key such as F13
     // must never turn into a standalone Escape.
     if mods.contains(KeyModifiers::ALT) {
-        let inner = key.clone().with_modifiers(mods.difference(KeyModifiers::ALT));
+        let inner = key
+            .clone()
+            .with_modifiers(mods.difference(KeyModifiers::ALT));
         let mut bytes = encode_legacy_inner(&inner)?;
         bytes.insert(0, 0x1b);
         return Some(bytes);
@@ -587,11 +589,7 @@ mod tests {
         let key = TerminalKey::new(KeyCode::Char('/'), KeyModifiers::SHIFT)
             .with_generated_text(Some("/".to_owned()));
         for protocol in [KeyboardProtocol::legacy(), kitty_protocol(1)] {
-            assert_eq!(
-                encode_key(key.clone(), protocol),
-                b"/",
-                "{protocol:?}"
-            );
+            assert_eq!(encode_key(key.clone(), protocol), b"/", "{protocol:?}");
         }
     }
 
@@ -601,29 +599,20 @@ mod tests {
             .with_text_commit()
             .with_kind(crossterm::event::KeyEventKind::Repeat);
         assert_eq!(key.generated_text.as_deref(), Some("j"));
-        assert_eq!(
-            encode_key(key, kitty_protocol(27)),
-            b"\x1b[106;1:2;106u"
-        );
+        assert_eq!(encode_key(key, kitty_protocol(27)), b"\x1b[106;1:2;106u");
     }
 
     #[test]
     fn associated_text_carries_every_committed_codepoint() {
         let key = TerminalKey::new(KeyCode::Char('e'), KeyModifiers::empty())
             .with_generated_text(Some("e\u{301}".to_owned()));
-        assert_eq!(
-            encode_key(key, kitty_protocol(24)),
-            b"\x1b[101;1;101:769u"
-        );
+        assert_eq!(encode_key(key, kitty_protocol(24)), b"\x1b[101;1;101:769u");
 
         // Control characters are forbidden in the field and are left out;
         // text made only of them leaves no field at all.
         let control_only = TerminalKey::new(KeyCode::Char('x'), KeyModifiers::empty())
             .with_generated_text(Some("\u{7}".to_owned()));
-        assert_eq!(
-            encode_key(control_only, kitty_protocol(24)),
-            b"\x1b[120;1u"
-        );
+        assert_eq!(encode_key(control_only, kitty_protocol(24)), b"\x1b[120;1u");
     }
 
     #[test]
@@ -1152,11 +1141,7 @@ mod tests {
             (KeyCode::PageUp, b"\x1b[5~".as_slice()),
         ] {
             let key = TerminalKey::new(code, KeyModifiers::empty());
-            assert_eq!(
-                encode_with_modes(key, modes),
-                expected,
-                "{code:?}"
-            );
+            assert_eq!(encode_with_modes(key, modes), expected, "{code:?}");
         }
         // Modified cursor keys keep the CSI 1;m form.
         let key = TerminalKey::new(KeyCode::Up, KeyModifiers::CONTROL);
@@ -1193,17 +1178,11 @@ mod tests {
             b"\x1b\r"
         );
         assert_eq!(
-            encode_with_modes(
-                enter(KeyModifiers::ALT),
-                level(ModifyOtherKeysLevel::All)
-            ),
+            encode_with_modes(enter(KeyModifiers::ALT), level(ModifyOtherKeysLevel::All)),
             b"\x1b[27;3;13~"
         );
         assert_eq!(
-            encode_with_modes(
-                enter(KeyModifiers::SHIFT),
-                level(ModifyOtherKeysLevel::Off)
-            ),
+            encode_with_modes(enter(KeyModifiers::SHIFT), level(ModifyOtherKeysLevel::Off)),
             b"\r"
         );
         assert_eq!(
@@ -1251,10 +1230,7 @@ mod tests {
             b"\x1b[9;2u"
         );
         assert_eq!(
-            encode_with_modes(
-                TerminalKey::new(KeyCode::Esc, KeyModifiers::empty()),
-                kitty
-            ),
+            encode_with_modes(TerminalKey::new(KeyCode::Esc, KeyModifiers::empty()), kitty),
             b"\x1b[27u"
         );
         assert_eq!(

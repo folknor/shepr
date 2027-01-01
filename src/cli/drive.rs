@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use shepr_api::MASTER_REPORT_BYTES;
 use shepr_api::client::{ApiClient, ApiClientDeadlineError, ApiClientError};
 use shepr_api::error::{ApiErrorCode, FailureStage};
-use shepr_api::schema::drive::valid_prompt;
+use shepr_api::schema::drive::{DriveTransport, valid_prompt};
 use shepr_api::schema::{
     Acceptance, DriveAgent, DriveLaunch, DriveList, DrivePrompt, DriveStart, DriveStatus,
     DriveWorkspace, ErrorBody, Method, PaneTarget, Request, ResponseResult,
@@ -665,7 +665,11 @@ fn wait(
     while now() < deadline {
         match poll(deadline) {
             Report::Status(status) => {
-                if Receipt::observe(&status, action) != Receipt::Pending {
+                // A queue program that is not there can never bring a receipt.
+                // The report stays unknown, and nothing is sent again.
+                if Receipt::observe(&status, action) != Receipt::Pending
+                    || status.transport.is_some_and(DriveTransport::never_started)
+                {
                     return Report::Status(status);
                 }
                 pending = Some(Report::Status(status));
@@ -827,9 +831,7 @@ mod tests {
             offer: "offer".into(),
             text: "task".into(),
         });
-        let list = ResponseResult::DriveList {
-            workspaces: vec![],
-        };
+        let list = ResponseResult::DriveList { workspaces: vec![] };
         let status = ResponseResult::Drive(observation());
         for (action, result) in [(&prompt, list), (&Action::List, status)] {
             let report = server_report(action, result, &paths, |_| panic!("unexpected read"));
@@ -954,6 +956,40 @@ mod tests {
         assert!(!failed);
         assert_eq!(row["outcome"], "unknown");
         assert!(row.get("error").is_none());
+    }
+
+    #[test]
+    fn wait_ends_early_only_when_the_transport_never_started() {
+        use std::cell::Cell;
+
+        let start = Instant::now();
+        for (transport, expected) in [
+            (DriveTransport::SpawnMissing, 1),
+            (DriveTransport::SpawnFailed, 2),
+            (DriveTransport::QueueExit { code: Some(7) }, 2),
+            (DriveTransport::HookClosed, 2),
+            (DriveTransport::Pending, 2),
+        ] {
+            let time = Cell::new(start);
+            let mut calls = 0;
+            let action = waiting("current");
+            let report = wait(
+                DRIVE_POLL * 2,
+                &action,
+                || time.get(),
+                |delay| time.set(time.get() + delay),
+                |_| {
+                    calls += 1;
+                    let mut status = observation();
+                    status.transport = Some(transport);
+                    Report::Status(status)
+                },
+            );
+            assert_eq!(calls, expected, "{transport:?}");
+            let (row, failed) = report.render(&action, "desk", true);
+            assert!(!failed);
+            assert_eq!(row["outcome"], "unknown");
+        }
     }
 
     #[test]

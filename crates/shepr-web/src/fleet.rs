@@ -69,7 +69,7 @@ fn list(session: &WindowSession) -> Value {
                 let a = agents.get(&p.pane_id);
                 let id = p.pane_id.workspace_id();
                 let workspace = labels.get(id).filter(|s| !s.is_empty())
-                    .map_or_else(|| id.to_string(), |s| s.to_string());
+                    .map_or_else(|| id.to_string(), |s| (*s).clone());
                 panes.push(json!({
                     "id": p.pane_id.to_string(), "label": p.display_label(),
                     "workspace": workspace,

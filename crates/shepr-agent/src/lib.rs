@@ -511,6 +511,15 @@ impl Agent {
         self.descriptor().executable
     }
 
+    /// Whether a dictation into this agent's empty composer may end in Enter.
+    /// Independent of the interrupt key and the display name. The window's
+    /// hint and the server's admission use this ceiling. Detection must still
+    /// locate the live composer on the particular screen, and a server test
+    /// holds its composers and this list together.
+    pub const fn supports_dictation_enter(self) -> bool {
+        matches!(self, Self::Claude | Self::Codex)
+    }
+
     pub const fn integration_target(self) -> Option<IntegrationTarget> {
         match self.descriptor().integration {
             Some(integration) => Some(integration.target),
@@ -746,7 +755,6 @@ mod tests {
                 assert_eq!(target.agent(), agent);
                 assert_eq!(target.label(), descriptor.label);
                 assert!(agent.integration_source().is_some());
-
             }
             // Official sources identify installable integration targets.
             if let Some(source) = agent.integration_source() {

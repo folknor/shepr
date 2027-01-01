@@ -177,15 +177,6 @@ High confidence in the structural issue. I did not find a stale warning releasin
 
 Move transitions into a plain save coordinator that issues a capture request tagged with purpose, host generation, exit generation and durable-state revision. Keep an immutable ticket for each receipt. Apply a host receipt only to its matching outstanding warning. Use a revision comparison for layout reuse, explicitly distinguishing checkpointed removal from an ordinary edit. App should orchestrate capture, worker submission and projection updates. Keep the file worker and Linux inhibitor outside the coordinator. Put transition tests beside the coordinator, with app/session.rs retaining integration tests for actual layout capture, replay and retirement. Preserve one in-flight job and the ability of one write to satisfy both checkpoint requests.
 
-## PAN-059 - Process exits and detection sequences lose their types
-
-**Design hunt, panes-persist.**
-
-Two nearby type losses merit fixing with this work.
-
-- pane/detect/probe.rs carries AgentExitPhase::ReportOwed { agent }. detect/state.rs::current_agent and process_exited split it into Option<Agent> and bool. pane/agent_detection.rs::detection_update_for_publish_with_osc synthesizes visible Idle on exit. detect/publish.rs::StateChangedUpdate, mux/events.rs::RuntimeEvent, server/app/events.rs::StateEvent and app/state/actions/events.rs pass the fields on to shepr-detect/ownership/source/detection.rs. A synthetic process exit can be constructed without an agent or paired with any screen verdict. Carry one observation enum with Exit(agent) and Screen/Withdrawal cases through arbitration. Preserve exit-before-clear ordering and its timestamp. Keep agent disappearance separate from the pane child's death.
-- pane/terminal/counters.rs defines DetectionSeq, but detection_task.rs::tick immediately uses map_or(0, DetectionSeq::get). detect/state.rs::TickContext, detect/publish.rs's cache and agent_detection.rs::DetectionScreenReadInput use u64. Carry DetectionSeq and explicit absence to the cache. Missing metadata should not establish equality with a real initial sequence. I did not observe a stale published result from a poisoned core.
-
 ## PAN-060 - Detector holds are evaluated separately for diagnostics
 
 **Design hunt, panes-persist.**

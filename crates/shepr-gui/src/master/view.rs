@@ -388,7 +388,7 @@ impl Desktop {
         if let Some(event) = t.event(i) {
             let body = match event {
                 Event::NewSession | Event::Recovered => {
-                    let time = t.time(i).map(|s| t.zone.short(s)).unwrap_or_default();
+                    let time = t.time(i).map_or_else(Default::default, |s| t.zone.short(s));
                     let label = if matches!(event, Event::Recovered) {
                         "Claude could not resume. Starting a new session with a short recap."
                     } else {
@@ -830,9 +830,8 @@ mod tests {
 
     #[test]
     fn repeated_hour_and_unrepresentable_epoch() {
-        let zone = DisplayZone(
-            jiff::tz::TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").expect("test zone"),
-        );
+        let zone =
+            DisplayZone(jiff::tz::TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").expect("test zone"));
         assert_eq!(zone.full(1_730_611_800), "2024-11-03 01:30:00 -04:00");
         assert_eq!(zone.full(1_730_615_400), "2024-11-03 01:30:00 -05:00");
         assert_eq!(zone.short(1_730_611_800), "01:30 -04:00");

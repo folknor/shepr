@@ -24,12 +24,6 @@ Detection now checks a known agent's own process when a foreground scan was
 partial. What remains: background scans return only a list, and reading the
 status or arguments of one process can still fail without saying so.
 
-## AGT-076 - Renamed hook scripts leave the old file behind
-
-Shell reporters now have distinct file names per agent, and earlier registrations
-are migrated. The old `shepr-agent-state.sh` stays in the directories of agents
-other than Claude, where nothing uses or removes it.
-
 ## AGT-021 - A crash during a hook install leaves mixed files
 
 Installs from different state roots now exclude each other. What remains: a crash
@@ -95,22 +89,6 @@ Telling these apart touches the probe evidence and its consumers.
 **Hygiene hunt, agents-host.**
 
 - **Manifest policy extends into Rust.** detect/manifest.rs current_codex_prompt_start, codex_block_marker_line, agent_prompt_row, claude_prompt_box_bounds and is_horizontal_rule own glyphs, whitespace, the three-character decorated rule threshold and composer shape outside manifests/claude.toml and codex.toml. A manifest refresh alone cannot update these recognizers. A changed composer can preserve ordinary state matching while losing prompt evidence for server/pane_input.rs. Keep the stricter prompt check, name structural thresholds, gate changes with paired state and composer evidence from the same relevant captures. No new manifest behavior proposed. I found no operator-controlled panic in bundled_manifest's panic branches. They take embedded inputs and the bundled tests validate them.
-
-## AGT-038 - Window bindings are strings with their own defaults
-
-**Hygiene hunt, agents-host.**
-
-- **Default copies have unequal checks.** config/lib.rs verifies commented templates, many key defaults and the server table in docs/config.md. keybinds/window.rs `DEFAULTS` is a separate string list from keybinding_table.rs, then validation indexes the string map by macro-generated action names. A future missing row is a build/test problem that can become an indexing panic. The window_defaults_and_overrides substring check searches the whole template, where some key names occur twice. Generate common actions and window defaults together and compare the client manual and template by section including empty bindings. Default-client.toml's opening colour explanation describes the terminal as the source for every colour, although the GUI has its own palette. Both template headers only give the HOME path, omitting the XDG override documented in docs/config.md. Check those headers against the configuration owner and distinguish TUI colours from window colours.
-
-**Design hunt, agents-host.**
-
-*Window bindings need typed actions and a single resolved value. High confidence*
-
-shepr-config/src/keybinding_table.rs keybinding_rows! already supplies the TUI vocabulary. keybinds/window.rs DEFAULTS independently lists shared and window-only names. validate_window_keys branches on strings and navigate_ prefixes, then indexes the window map by generated field names and clones bindings into Keybinds. A missing shared row can panic during validation. LiveKeybindConfig in keybinds.rs exposes both copies publicly. ValidatedClientConfig in validated.rs holds two instances of that same type. TUI and window values are interchangeable even though the window encodes no prefix and modifier-only speech with KeyCode::Null. modifier_speech returns an Option<bool> based on position in a string array.
-
-Follow the consumers in shepr-client/src/client_loop/window.rs, shell/window.rs WindowCommand, shepr-gui/src/input.rs window_binding, input/commands.rs `LOCAL` and `TRANSCRIPT`, menus/mod.rs Command::list and voice/hold.rs. String names link validation, labels and dispatch. Prefix display substitution also lives in LiveKeybindConfig::window_label, indexed_labels and client shortcut. I found no wrong default binding. The comparison in shepr-config/src/lib.rs checks default-client.toml against the effective bindings, but omission of a documented window key can inherit the very default the test compares against.
-
-Generate shared action identities and window defaults from the existing rows, plus a closed window-only action enum. Resolve once into separate TUI and window types, with an optional prefix, explicit speech gesture and destination, and typed indexed action. Generate command lookup and labels from those values. GUI availability and spoken permission stay in GUI. Check the set of documented keys independently of values. Preserve the user's two tables, user-first conflict handling and navigation context.
 
 ## AGT-039 - Environment names lack types and full coverage
 
@@ -196,18 +174,6 @@ missing NVML symbol from too many rows. `crates/shepr-gui/src/meters.rs` and
 
 - **Conservative cleanup can silently accumulate artifacts.** platform/owned_runtime.rs sweep skips unreadable parents, entries, markers and ambiguous owners, including when process_identity.rs cannot establish namespace continuity. Keeping an unproven entry is correct. Return counts by skip reason and rate-limit persistent IO failures so an unusable runtime root is distinguishable from live owners. Test repeated unreadable markers and recovery. Keep these artifacts in their shepr-owned runtime branches. I found no justification to sweep unrelated ignored directories or move scratch into another tool's tree.
 
-## AGT-067 - Detection verdicts lose their type on the way to arbitration
-
-**Design hunt, agents-host.**
-
-*Detection already has the right type and loses it at arbitration. High confidence*
-
-shepr-detect/src/lib.rs distinguishes Skip from State(Detection), and only Idle and Blocked have visibility. shepr-server/src/app/state/actions/events.rs handle_state_event breaks a StateChanged verdict into state and visible_blocker. ownership/detection.rs, HookEvent::Detection in source.rs and source/detection.rs then take Option<Agent>, AgentState and two consecutive bools. transition_detection repairs the inconsistent blocker case by checking Blocked again. Swapping those flags would turn a blocker into release evidence. shepr-mux/src/terminal/state/resume.rs abandon_agent_resume sends the same positional arguments for clearing failed launch evidence.
-
-Define detector events for presence, a screen update carrying Detection, a process exit with its subject and final evidence, and clearing detection. Preserve any genuinely unidentified observations. Keep Skip out of update calls. Store a dated fallback verdict instead of three independently writable fields, retaining the separate detector watermark because hooks can invalidate screens without invalidating exits. The visible idle hold in mux and a visible blocker overriding a partial hook answer different questions.
-
-Keep ownership/lifecycle.rs effective_row as the owner of effective identity, state and reason. effective.rs caches state while identity and reason are derived. Prefer computing the row before and after each admitted transition and deriving the mutation once. source/start.rs, source/report.rs and source/detection.rs currently each capture old state and session, recompute and compare, including a second pass for a promoted relaunch. Preserve the case of a changed agent in the same state and a changed reason with no state change. I found no proven stale cache.
-
 ## AGT-068 - Two scans decide which detection rule won
 
 **Design hunt, agents-host.**
@@ -217,18 +183,6 @@ Keep ownership/lifecycle.rs effective_row as the owner of effective identity, st
 shepr-detect/src/manifest.rs compile_manifest_with_catalog owns stable priority order. detect_with_manifest scans it until the first match. explain_loaded_manifest scans declaration order, stores booleans, then searches priority order for the first true bit. The same predicate and order make the answers agree today, covered by manifest/tests.rs priority_ordered_detection_agrees_with_full_explain. The remaining duplicated question is which matching rule supplies the verdict, including a skip. DetectionExplain also exposes independent optional fields for a match, skip and fallback.
 
 Have a single priority walk return a winning rule index or typed fallback. With an evidence sink, continue to collect all matches into declaration-order slots. With no sink, return immediately and allocate no evidence. Derive explanation fields from the winner including the fallback reason. Keep the manifest compiler, region extraction and runtime evaluation as separate modules. Keep the bundled TOML as the rule vocabulary. There is no reason to introduce another manifest source.
-
-## AGT-070 - Integration assets are listed in several inventories
-
-**Design hunt, agents-host.**
-
-*One asset inventory should serve generation, installation and contract tests. High confidence*
-
-shepr-integration/src/bundle.rs SPECS maps target to source asset, decoder and kind. lib.rs includes asset literals. registry.rs spec_for pairs bytes with target, destination, executable flag and role. shepr-server/src/agent_integration_contract_tests.rs lists the paths and targets again and maps some paths to runner names. actions.rs guesses interpreter requirements by looking for the substring "command -v python3" in the bytes. A harmless shell rewrite can silence a warning. python3_available_on_path tests mode bits, while shepr-platform/src/executable.rs classify_executable checks actual execute access. These can disagree on noexec mounts. This check is advisory and the pane PATH may differ.
-
-Use one literal asset declaration generating include_str! calls, target inventories and test metadata. Give shell assets a declared interpreter and reuse platform access classification with a regular-file requirement. Keep per-agent contract inputs and expected observations independent. Existing bundled_assets_are_current and coverage tests still have value for generated bytes and actual transport. Keep the JS plugin, extension and TUI retry policies separate.
-
-The same pattern applies one layer lower. shepr-agent/src/lib.rs declares Agent, ordered `AGENTS`, IntegrationTarget, its inverse agent(), source() and exhaustive last-variant checks. The inverse is guarded at compile time and I found no disagreement. Generate the enum and inverse from descriptor rows, retaining explicit source strings such as shepr:agy. Keep exact source parsing separate from executable normalization and config aliases. Move installer-only event names, matchers and action rows into integration where registration and generation consume them, after checking other consumers. Keep authority, replacement and resume policy in agent.
 
 ## AGT-072 - Child output streams are told apart by position
 

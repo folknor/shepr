@@ -87,7 +87,10 @@ fn rejected_mutations_name_the_failed_check_and_leave_history_alone() {
         (say(&current.id, 0, " "), Refusal::Text),
         (current.decide(true), Refusal::NoProposal),
     ] {
-        let error = app.request(command).expect("dispatch").expect_err("refused");
+        let error = app
+            .request(command)
+            .expect("dispatch")
+            .expect_err("refused");
         assert_eq!(error.stage, FailureStage::Refused);
         assert_eq!(error.into_message(), reason.message());
         assert_eq!(app.history.summary(), current);

@@ -541,8 +541,12 @@ impl HeadlessServer {
                             SurfaceRenderDeferred::Unrepresentable(area) => {
                                 if first {
                                     shepr_platform::structured_log!(
-                                        WARN, event = surface.render, outcome = Refused,
-                                        ?client_id, width = area.width, height = area.height,
+                                        WARN,
+                                        event = surface.render,
+                                        outcome = Refused,
+                                        ?client_id,
+                                        width = area.width,
+                                        height = area.height,
                                         "cannot represent client surface grid"
                                     );
                                 }
@@ -964,7 +968,8 @@ mod tests {
             _app: &app::App,
             _workspace: Option<crate::ui::SurfaceTarget>,
             _area: shepr_core::geometry::Rect,
-        ) -> Result<crate::server::pane_surface::RenderedPaneSurface, SurfaceRenderDeferred> {
+        ) -> Result<crate::server::pane_surface::RenderedPaneSurface, SurfaceRenderDeferred>
+        {
             Err(self.0)
         }
     }
@@ -988,7 +993,10 @@ mod tests {
         assert_eq!(report.owed, ids);
         for id in ids {
             let client = server.clients.get_mut(&id).expect("client");
-            assert!(!client.render_state.defer(failure), "already reported for this pane");
+            assert!(
+                !client.render_state.defer(failure),
+                "already reported for this pane"
+            );
         }
 
         let area = shepr_core::geometry::Rect::new(0, 0, 80, 24);
@@ -1000,7 +1008,10 @@ mod tests {
         assert!(!server.render_plan(true).has_full());
         server.mark_view_changed();
         let plan = server.render_plan(false);
-        assert_eq!(server.render_pass(&plan, &HashSet::new()).surface_renders, 0);
+        assert_eq!(
+            server.render_pass(&plan, &HashSet::new()).surface_renders,
+            0
+        );
         let client = server.clients.get_mut(&ids[0]).expect("client");
         assert!(!client.render_state.retry_refused());
         server.handle_server_event(ServerEvent::ShellResize {
@@ -1012,6 +1023,9 @@ mod tests {
         });
         let plan = server.render_plan(false);
         assert_eq!(plan.full, [ids[0]]);
-        assert_eq!(server.render_pass(&plan, &HashSet::new()).surface_renders, 1);
+        assert_eq!(
+            server.render_pass(&plan, &HashSet::new()).surface_renders,
+            1
+        );
     }
 }

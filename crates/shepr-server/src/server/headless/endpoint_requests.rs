@@ -28,7 +28,9 @@ impl<'a> CheckedInput<'a> {
     fn observer(event: &'a Input) -> Result<Self, &'static str> {
         match event {
             Input::Dictation(_) => Self::speech(event),
-            Input::Paste(text) if !text.is_empty() && text.len() <= shepr_protocol::MAX_INPUT_PAYLOAD => {
+            Input::Paste(text)
+                if !text.is_empty() && text.len() <= shepr_protocol::MAX_INPUT_PAYLOAD =>
+            {
                 Ok(Self::Ordinary(event))
             }
             Input::Key {
@@ -485,11 +487,15 @@ mod tests {
         assert!(CheckedInput::speech(&event).is_err());
 
         let paste = Input::Paste("one\ntwo".into());
-        let Ok(CheckedInput::Speech(line, DictationIntent::PasteOnly)) = CheckedInput::speech(&paste)
+        let Ok(CheckedInput::Speech(line, DictationIntent::PasteOnly)) =
+            CheckedInput::speech(&paste)
         else {
             panic!("release veto lost");
         };
         assert_eq!(line.into_string(), "one two");
-        assert!(matches!(CheckedInput::observer(&paste), Ok(CheckedInput::Ordinary(_))));
+        assert!(matches!(
+            CheckedInput::observer(&paste),
+            Ok(CheckedInput::Ordinary(_))
+        ));
     }
 }

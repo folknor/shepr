@@ -65,12 +65,6 @@ Use ProjectName for the target lookup and a resolved project carrying key, absol
 
 - server/app/creation.rs create_workspace_with_agent launches before commit. A refused commit drops the runtime after the child could have started. drive_start erases all creation errors into "cannot create agent pane", including ID exhaustion before launch. The CLI maps ServerUnavailable to unknown for sends. Preserve the stage and safe cause, distinguish definitely unlaunched from possibly executed, and keep unknown for the latter. Test both failure points with a fake launcher. The typed workspaces.rs handler already retains the creation error. server/app/pane_launch.rs records a later start failure but DriveStatus only reports Failed, with no reason. Include a bounded failure category. The mux spawn log in crates/shepr-mux/src/pane/runtime/spawn.rs launch_inner names inherited_command.program() even after cmd.agent selects a different program. Log the selected executable role without argv and assert it in a fixture.
 
-## DRV-019 - Follow-up transport results are dropped
-
-**Hygiene hunt, drive-api.**
-
-- drive_prompt consumes the channel before transport. deliver drops connect, credential, read, write and timeout details. queue_codex drops spawn errors, nonzero status and timeouts, discards stderr and has no completion path to the session. A missing codex executable can thus look like an indefinitely pending submission. codex_turn with an outstanding unmatched submission withholds further offers, whereas Claude installs a new one even without a match. Make those distinct policies explicit in the session reducer. Return typed transport results keyed to the submission, log safe stage, pane and result, and test missing executable, early EOF, nonzero exit and late results after replacement. Never turn transport success into acceptance or replay an uncertain send.
-
 ## DRV-020 - The Codex queue command runs with a different path and directory from the launch
 
 **Hygiene hunt, drive-api.**
@@ -140,12 +134,6 @@ DriveObservation in api/schema/drive.rs also gives both producers the same sourc
 
 Test the state machine with sequences of observations, replacements, closure and delayed completion. The existing codex_binds_on_exact_launch_and_requires_the_same_thread_for_later_turns calls the inner method with tokens like "one", bypassing admission. The Claude single-use test installs a sender by hand. Keep focused tests but add a path from decoded valid reports through consumption and replacement.
 
-## DRV-032 - Any drive result is accepted as the answer to any action
-
-**Hygiene hunt, drive-api.**
-
-- local accepts a DriveList response for any action and a Drive status for List. remote parses any Report without checking that it answers the requested action. Report::render can turn such a mismatch into exit 0. A malformed accepted status with no submission also leaves acceptance and outcome disagreeing. Detect and ping already check result variants. Pair requests and legal answers, validate returned pane and submission where known, and test swapped responses through both hops. Preserve read's boot check and check's exact submission comparison.
-
 ## DRV-033 - The catalog resolves home, config root and hostname separately from its callers
 
 **Hygiene hunt, drive-api.**
@@ -198,12 +186,6 @@ Two budgets deserve explicit treatment. shepr-launch/src/limits.rs allows a 60-s
 
 - Request IDs in API/schema.rs are unrestricted strings, echoed into logs by logging.rs and the malformed request and stop paths in api_service.rs. One ID can approach the entire request cap and can carry personal text. server/app/api/panes/reports.rs logs raw unknown start source and debug session_ref, which can contain a session path or ID. src/cli.rs unexpected_result formats the full Debug response, including DetectionCapture.screen in API/schema/response.rs if the wrong variant arrives. Existing opaque drive Debug tests protect only some payloads. Use bounded safe correlation, source category, reference kind and result discriminant. Test marker absence for malformed requests, unknown start, wrong result and oversized IDs. No live logs inspected.
 
-## DRV-049 - The call type can express a broadcast send
-
-**Hygiene hunt, drive-api.**
-
-- src/cli/drive.rs Command::Call represents every action with Option<String> machine. run interprets None as execute locally and on every machine, regardless of action. src/cli/spec.rs currently requires a machine except for list. I found no current public parse that broadcasts a send. Make ListAll its own variant and require a target for all other calls. This avoids relying on clap and a second parser agreeing on the one omission that is safe.
-
 ## DRV-050 - Agent names, defaults and wait limits are listed several times
 
 **Hygiene hunt, drive-api.**
@@ -227,12 +209,6 @@ Two budgets deserve explicit treatment. shepr-launch/src/limits.rs allows a 60-s
 High confidence. shepr-api/src/client.rs Pong carries two flags. L/status.rs RuntimeStatus::from applies stopping precedence and stores RuntimeLifecycle. read_server_presence_at wraps that again as Starting, Running or Stopping with a full RuntimeStatus, allowing Running(Stopping). L/local_server.rs probe_server_at maps this to Probed and drops two identities. src/cli/status.rs answered_status and server_status_json reconstruct the shape already available as shepr-api/src/schema/server.rs ServerStatus and ServerIdentity. R/server_lifecycle.rs reduces it again. R/fleet.rs stop_plan deliberately includes Stopping for a named fleet stop. A restart and a fleet stop have different goals.
 
 Put conversion from Pong to an answering state and ServerIdentity in shepr-api. Reuse ServerStatus for presence, with identity access on the state itself. Keep SettledServer as a useful narrower result. Expose one current-build running check for src/cli/status.rs print_full_status, src/cli/drive.rs local and shepr-web/src/master.rs handle. These agree on initial eligibility. Drive's post-read boot comparison is a separate check. Preserve missing ping flags, both-true precedence and flat JSON.
-
-## DRV-054 - CLI output can panic after the work is done
-
-**Hygiene hunt, drive-api.**
-
-- src/cli.rs write_cli_output panics on IO error. src/main.rs version bypasses it with println!, src/cli/error.rs and preflight.rs use eprintln!/eprint!, while print_client_lines and stop::write_rows handle errors explicitly. Resetting SIGPIPE handles one failure class only. A full output file or bad descriptor can panic even after a send. Route CLI output through a fallible writer, retain special stop ordering and use best-effort error reporting at main. Extend the existing library print lint to permit only the CLI adapter and test failed writes and flushes. Avoid encoding a lost report as proof a send failed.
 
 ## DRV-055 - Exit codes are integers until the last moment
 

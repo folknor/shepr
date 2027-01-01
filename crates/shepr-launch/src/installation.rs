@@ -10,7 +10,9 @@ use shepr_api::schema::SiblingServerJson;
 
 use crate::guidance;
 use crate::invocation::{SERVER_BINARY_NAME, ServerInvocation, parse_server_version_line};
-use crate::limits::{LIFECYCLE_POLL_INTERVAL, SIBLING_VERSION_OUTPUT_BYTES, SIBLING_VERSION_TIMEOUT};
+use crate::limits::{
+    LIFECYCLE_POLL_INTERVAL, SIBLING_VERSION_OUTPUT_BYTES, SIBLING_VERSION_TIMEOUT,
+};
 
 /// The `shepr-server` installed beside the running client.
 ///
@@ -191,9 +193,9 @@ fn drain_version_pipe(pipe: &mut impl io::Read, output: &mut Vec<u8>) -> io::Res
 /// A child that outlives the deadline is killed and reaped.
 fn read_server_version_line(server: &Path, timeout: Duration) -> io::Result<String> {
     // clock-io-ok: the version child and both pipe reads share this deadline.
-    let deadline = Instant::now()
-        .checked_add(timeout)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "version timeout is too large"))?;
+    let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "version timeout is too large")
+    })?;
     // Reserve the waiter before creating a child. Thread exhaustion then
     // fails the probe without leaving an unowned zombie or blocking cleanup.
     let (send, receive) = std::sync::mpsc::channel::<Child>();
@@ -218,8 +220,14 @@ fn read_server_version_line(server: &Path, timeout: Duration) -> io::Result<Stri
             format!("failed to run {} --version: {error}", server.display()),
         )
     })?;
-    // clock-io-ok: production adapter for the bounded child poll.
-    let result = version_output(&mut child, deadline, server, Instant::now, std::thread::sleep);
+    let result = version_output(
+        &mut child,
+        deadline,
+        server,
+        // clock-io-ok: production adapter for the bounded child poll.
+        Instant::now,
+        std::thread::sleep,
+    );
     if result.is_err() {
         // Child::kill leaves a child already reaped by try_wait alone.
         if let Err(error) = child.kill() {
@@ -242,7 +250,8 @@ mod tests {
     fn the_server_is_the_sibling_of_the_client() {
         let dir = ScratchDir::new("sibling-ok");
         let installed = fixture::stand_in(dir.path(), SERVER_BINARY_NAME, &[]);
-        let found = sibling_server_executable(&dir.join("shepr")).expect("the sibling is installed");
+        let found =
+            sibling_server_executable(&dir.join("shepr")).expect("the sibling is installed");
         assert_eq!(found, installed);
     }
 
@@ -327,7 +336,8 @@ mod tests {
             SERVER_BINARY_NAME,
             &[Step::Print("x".repeat(4096)), Step::Exit(0)],
         );
-        let error = read_server_version_line(&server, Duration::from_secs(5)).expect_err("overflow");
+        let error =
+            read_server_version_line(&server, Duration::from_secs(5)).expect_err("overflow");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 

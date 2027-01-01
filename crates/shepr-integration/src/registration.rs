@@ -178,7 +178,9 @@ impl JsonShape {
             if hook.action.is_none() && !policy.decodes_events_without_action {
                 continue;
             }
-            let action = hook.action.map(crate::events::IntegrationHookAction::as_str);
+            let action = hook
+                .action
+                .map(crate::events::IntegrationHookAction::as_str);
             let directory = super::env::CommandDirectory::new(target)?;
             let command = directory_command(&directory, action);
             let matcher = match (policy.matcher_source, hook.event) {

@@ -93,6 +93,6 @@ impl AgentOwnership {
         };
         self.apply_source_effect(effect, Some(persisted_session));
         self.checkpoint_candidate = None;
-        HookOutcome::Applied(self.mutation_since(before, previous_session, false))
+        HookOutcome::Applied(self.mutation_since(&before, previous_session.as_ref(), false))
     }
 }

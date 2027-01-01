@@ -1549,12 +1549,10 @@ fn terminal_plain_text_chars_still_encode_as_text() {
     );
     let pane = PaneTerminal::new(terminal);
 
-    let encoded = pane.encode_terminal_key(
-        shepr_term::key::TerminalKey::new(
-            crossterm::event::KeyCode::Char('a'),
-            crossterm::event::KeyModifiers::empty(),
-        ),
-    );
+    let encoded = pane.encode_terminal_key(shepr_term::key::TerminalKey::new(
+        crossterm::event::KeyCode::Char('a'),
+        crossterm::event::KeyModifiers::empty(),
+    ));
 
     assert_eq!(encoded, b"a");
 }
@@ -1567,10 +1565,7 @@ fn terminal_backtab_preserves_shift_across_keyboard_protocols() {
         shepr_core::geometry::PaneGeometry::cells_only(80, 24),
         shepr_core::scrollback::ScrollbackBudget::new(0),
     ));
-    assert_eq!(
-        legacy_pane.encode_terminal_key(host_shift_tab),
-        b"\x1b[Z"
-    );
+    assert_eq!(legacy_pane.encode_terminal_key(host_shift_tab), b"\x1b[Z");
 
     for (kitty_flags, expected) in [
         (None, b"\x1b[Z".as_slice()),
@@ -1597,7 +1592,8 @@ fn terminal_backtab_preserves_shift_across_keyboard_protocols() {
             crossterm::event::KeyModifiers::empty(),
             crossterm::event::KeyModifiers::SHIFT,
         ] {
-            let key = shepr_term::key::TerminalKey::new(crossterm::event::KeyCode::BackTab, modifiers);
+            let key =
+                shepr_term::key::TerminalKey::new(crossterm::event::KeyCode::BackTab, modifiers);
             let encoded = pane.encode_terminal_key(key);
             assert_eq!(encoded, expected, "backtab with modifiers {modifiers:?}");
         }
@@ -1608,12 +1604,10 @@ fn terminal_backtab_preserves_shift_across_keyboard_protocols() {
         shepr_core::scrollback::ScrollbackBudget::new(0),
     );
     let pane = PaneTerminal::new(terminal);
-    let encoded = pane.encode_terminal_key(
-        shepr_term::key::TerminalKey::new(
-            crossterm::event::KeyCode::Tab,
-            crossterm::event::KeyModifiers::empty(),
-        ),
-    );
+    let encoded = pane.encode_terminal_key(shepr_term::key::TerminalKey::new(
+        crossterm::event::KeyCode::Tab,
+        crossterm::event::KeyModifiers::empty(),
+    ));
     assert_eq!(encoded, b"\t");
 }
 
@@ -1629,10 +1623,7 @@ fn terminal_ctrl_tab_matches_the_pane_keyboard_protocol() {
         crossterm::event::KeyModifiers::CONTROL,
     );
 
-    assert_eq!(
-        legacy.encode_terminal_key(key.clone()),
-        b"\t"
-    );
+    assert_eq!(legacy.encode_terminal_key(key.clone()), b"\t");
 
     let mut terminal = shepr_vt::Terminal::new(
         shepr_core::geometry::PaneGeometry::cells_only(80, 24),
@@ -1642,10 +1633,7 @@ fn terminal_ctrl_tab_matches_the_pane_keyboard_protocol() {
     let kitty = PaneTerminal::new(terminal);
     // Flags 3 include REPORT_EVENT_TYPES; shepr's encoder always spells out
     // the press event type (`:1`), which the protocol allows.
-    assert_eq!(
-        kitty.encode_terminal_key(key),
-        b"\x1b[9;5:1u"
-    );
+    assert_eq!(kitty.encode_terminal_key(key), b"\x1b[9;5:1u");
 }
 
 #[test]
@@ -1771,10 +1759,7 @@ fn terminal_modified_enter_respects_existing_terminal_mode() {
         crossterm::event::KeyModifiers::SHIFT,
     );
 
-    assert_eq!(
-        pane.encode_terminal_key(key),
-        b"\x1b[27;2;13~"
-    );
+    assert_eq!(pane.encode_terminal_key(key), b"\x1b[27;2;13~");
 }
 
 #[test]
@@ -1791,7 +1776,8 @@ fn terminal_enter_backspace_release_in_legacy_pane_emits_nothing() {
     ] {
         let key = shepr_term::key::TerminalKey::new(code, crossterm::event::KeyModifiers::empty());
         let press = pane.encode_terminal_key(key.clone());
-        let release = pane.encode_terminal_key(key.with_kind(crossterm::event::KeyEventKind::Release));
+        let release =
+            pane.encode_terminal_key(key.with_kind(crossterm::event::KeyEventKind::Release));
         assert!(!press.is_empty(), "{code:?} press should emit bytes");
         assert!(
             release.is_empty(),
@@ -1821,7 +1807,8 @@ fn terminal_report_event_pane_keeps_basic_compatibility_keys_legacy() {
             "{code:?} press should stay legacy-compatible without REPORT_ALL_KEYS"
         );
 
-        let release = pane.encode_terminal_key(key.with_kind(crossterm::event::KeyEventKind::Release));
+        let release =
+            pane.encode_terminal_key(key.with_kind(crossterm::event::KeyEventKind::Release));
         assert!(
             release.is_empty(),
             "{code:?} release should not fall back to legacy bytes, got {release:?}"
@@ -1838,12 +1825,10 @@ fn terminal_char_keys_follow_the_negotiated_protocol() {
     terminal.write(b"\x1b[>1u");
     let pane = PaneTerminal::new(terminal);
 
-    let encoded = pane.encode_terminal_key(
-        shepr_term::key::TerminalKey::new(
-            crossterm::event::KeyCode::Char('a'),
-            crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::SHIFT,
-        ),
-    );
+    let encoded = pane.encode_terminal_key(shepr_term::key::TerminalKey::new(
+        crossterm::event::KeyCode::Char('a'),
+        crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::SHIFT,
+    ));
 
     assert_eq!(encoded, b"\x1b[97;6u");
 }
@@ -1857,12 +1842,10 @@ fn terminal_key_encoding_honors_application_cursor_mode() {
     terminal.write(b"\x1b[?1h");
     let pane = PaneTerminal::new(terminal);
 
-    let encoded = pane.encode_terminal_key(
-        shepr_term::key::TerminalKey::new(
-            crossterm::event::KeyCode::Up,
-            crossterm::event::KeyModifiers::empty(),
-        ),
-    );
+    let encoded = pane.encode_terminal_key(shepr_term::key::TerminalKey::new(
+        crossterm::event::KeyCode::Up,
+        crossterm::event::KeyModifiers::empty(),
+    ));
 
     assert_eq!(encoded, b"\x1bOA");
 }
@@ -1889,7 +1872,8 @@ fn text_key_under_report_all_without_associated_text_encodes_as_csi_u() {
         !pressed.is_empty() && pressed != b"/",
         "flags 15 without REPORT_ASSOCIATED_TEXT should encode as CSI u, not plain text"
     );
-    let repeated = pane.encode_terminal_key(shifted.with_kind(crossterm::event::KeyEventKind::Repeat));
+    let repeated =
+        pane.encode_terminal_key(shifted.with_kind(crossterm::event::KeyEventKind::Repeat));
     assert!(
         !repeated.is_empty() && repeated != b"/" && repeated != pressed,
         "a repeat under event types is its own CSI u event"
@@ -1905,22 +1889,18 @@ fn terminal_key_encoder_updates_after_terminal_mode_changes() {
     let pane = PaneTerminal::new(terminal);
     let pane_id = shepr_test_fixtures::fixed_pane_id(1);
 
-    let before = pane.encode_terminal_key(
-        shepr_term::key::TerminalKey::new(
-            crossterm::event::KeyCode::Up,
-            crossterm::event::KeyModifiers::empty(),
-        ),
-    );
+    let before = pane.encode_terminal_key(shepr_term::key::TerminalKey::new(
+        crossterm::event::KeyCode::Up,
+        crossterm::event::KeyModifiers::empty(),
+    ));
     assert_eq!(before, b"\x1b[A");
 
     pane.process_pty_bytes(pane_id, b"\x1b[?1h");
 
-    let after = pane.encode_terminal_key(
-        shepr_term::key::TerminalKey::new(
-            crossterm::event::KeyCode::Up,
-            crossterm::event::KeyModifiers::empty(),
-        ),
-    );
+    let after = pane.encode_terminal_key(shepr_term::key::TerminalKey::new(
+        crossterm::event::KeyCode::Up,
+        crossterm::event::KeyModifiers::empty(),
+    ));
     assert_eq!(after, b"\x1bOA");
 }
 
@@ -2035,19 +2015,13 @@ fn terminal_pane_characterizes_ctrl_backspace_encoding() {
         crossterm::event::KeyCode::Backspace,
         crossterm::event::KeyModifiers::CONTROL,
     );
-    assert_eq!(
-        legacy.encode_terminal_key(ctrl_backspace.clone()),
-        b"\x08"
-    );
+    assert_eq!(legacy.encode_terminal_key(ctrl_backspace.clone()), b"\x08");
 
     let plain_backspace = shepr_term::key::TerminalKey::new(
         crossterm::event::KeyCode::Backspace,
         crossterm::event::KeyModifiers::empty(),
     );
-    assert_eq!(
-        legacy.encode_terminal_key(plain_backspace),
-        b"\x7f"
-    );
+    assert_eq!(legacy.encode_terminal_key(plain_backspace), b"\x7f");
 
     let kitty = PaneTerminal::new(shepr_vt::Terminal::new(
         shepr_core::geometry::PaneGeometry::cells_only(80, 24),
@@ -2056,10 +2030,7 @@ fn terminal_pane_characterizes_ctrl_backspace_encoding() {
     let pane_id = shepr_test_fixtures::fixed_pane_id(1);
     kitty.process_pty_bytes(pane_id, b"\x1b[>1u");
 
-    assert_eq!(
-        kitty.encode_terminal_key(ctrl_backspace),
-        b"\x1b[127;5u"
-    );
+    assert_eq!(kitty.encode_terminal_key(ctrl_backspace), b"\x1b[127;5u");
 }
 
 #[test]
@@ -2075,18 +2046,14 @@ fn terminal_key_encoders_are_isolated_per_pane() {
 
     first.process_pty_bytes(shepr_test_fixtures::fixed_pane_id(1), b"\x1b[?1h");
 
-    let first_encoded = first.encode_terminal_key(
-        shepr_term::key::TerminalKey::new(
-            crossterm::event::KeyCode::Up,
-            crossterm::event::KeyModifiers::empty(),
-        ),
-    );
-    let second_encoded = second.encode_terminal_key(
-        shepr_term::key::TerminalKey::new(
-            crossterm::event::KeyCode::Up,
-            crossterm::event::KeyModifiers::empty(),
-        ),
-    );
+    let first_encoded = first.encode_terminal_key(shepr_term::key::TerminalKey::new(
+        crossterm::event::KeyCode::Up,
+        crossterm::event::KeyModifiers::empty(),
+    ));
+    let second_encoded = second.encode_terminal_key(shepr_term::key::TerminalKey::new(
+        crossterm::event::KeyCode::Up,
+        crossterm::event::KeyModifiers::empty(),
+    ));
 
     assert_eq!(first_encoded, b"\x1bOA");
     assert_eq!(second_encoded, b"\x1b[A");

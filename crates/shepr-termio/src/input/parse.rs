@@ -528,10 +528,7 @@ mod tests {
             crossterm::event::KeyEventKind::Press,
             None,
         );
-        assert_eq!(
-            encode_key(key, KeyboardProtocol::legacy()),
-            b"\x1bA"
-        );
+        assert_eq!(encode_key(key, KeyboardProtocol::legacy()), b"\x1bA");
     }
 
     #[test]
@@ -545,10 +542,7 @@ mod tests {
             crossterm::event::KeyEventKind::Press,
             None,
         );
-        assert_eq!(
-            encode_key(key, KeyboardProtocol::legacy()),
-            b"\x1b\x06"
-        );
+        assert_eq!(encode_key(key, KeyboardProtocol::legacy()), b"\x1b\x06");
     }
 
     #[test]
@@ -819,9 +813,19 @@ mod tests {
     #[test]
     fn kitty_modifiers_match_across_finals() {
         for (alias, number, suffix) in [("57419", "1", "A"), ("57426", "3", "~")] {
-            for field in ["", "256", "258:2", "4294967295:3", "0", "4294967296", "1:4", "+1"] {
+            for field in [
+                "",
+                "256",
+                "258:2",
+                "4294967295:3",
+                "0",
+                "4294967296",
+                "1:4",
+                "+1",
+            ] {
                 let kitty = parse_terminal_key_sequence(&format!("\x1b[{alias};{field}u"));
-                let special = parse_terminal_key_sequence(&format!("\x1b[{number};{field}{suffix}"));
+                let special =
+                    parse_terminal_key_sequence(&format!("\x1b[{number};{field}{suffix}"));
                 assert_eq!(special, kitty, "{field:?} {suffix}");
                 assert_eq!(
                     kitty.is_some(),
@@ -834,10 +838,20 @@ mod tests {
     #[test]
     fn kitty_alternates_require_scalars_and_at_most_three_slots() {
         for fields in [
-            "97:", "97::", "97:55296", "97:1114112", "97:+65", "97::bad", "97::55296",
-            "97:65:1114112", "97:65:98:99",
+            "97:",
+            "97::",
+            "97:55296",
+            "97:1114112",
+            "97:+65",
+            "97::bad",
+            "97::55296",
+            "97:65:1114112",
+            "97:65:98:99",
         ] {
-            assert_eq!(parse_terminal_key_sequence(&format!("\x1b[{fields}u")), None);
+            assert_eq!(
+                parse_terminal_key_sequence(&format!("\x1b[{fields}u")),
+                None
+            );
         }
         let key = parse_terminal_key_sequence("\x1b[97:65:98u").expect("valid alternates");
         assert_eq!(key.shifted_codepoint, Some('A'));
@@ -1194,10 +1208,7 @@ mod tests {
     #[test]
     fn legacy_alt_shift_punctuation_uses_shifted_text() {
         let key = parse_terminal_key_sequence("\x1b[44:60;4u").expect("test precondition");
-        assert_eq!(
-            encode_key(key, KeyboardProtocol::legacy()),
-            b"\x1b<"
-        );
+        assert_eq!(encode_key(key, KeyboardProtocol::legacy()), b"\x1b<");
     }
 
     #[test]
@@ -1330,8 +1341,7 @@ mod tests {
                     KeyboardProtocol::legacy(),
                     KeyboardProtocol::from_flags(KittyKeyboardFlags::REPORT_ALL_KEYS),
                 ] {
-                    let encoded =
-                        encode_key(TerminalKey::new(key.code, modifiers), protocol);
+                    let encoded = encode_key(TerminalKey::new(key.code, modifiers), protocol);
                     let parsed = parse_terminal_key_sequence(
                         std::str::from_utf8(&encoded).expect("ASCII form"),
                     )

@@ -54,12 +54,6 @@ own path shorthand, listed at the end.
 
 - **Master draft normalization varies by client.** The TUI multiline TextEditor::insert maps tabs to one space and drops other controls while normalizing line endings. shepr-gui/src/master/editor.rs replace normalizes CRLF/CR but preserves tabs and other characters at that point. Pasting indented material can change the submitted text. Put the intended multiline normalization in a shared pure function with parity tests, keeping single-line prompts separate. High confidence at these entry points, downstream submission transformations unchecked.
 
-## TRM-026 - Keyboard fields are validated differently by spelling
-
-**Hygiene hunt, terminal.**
-
-- **Keyboard field validation also depends on spelling.** shepr-termio/src/input/parse.rs parse_kitty_key_sequence parses modifiers as u32 and masks high bits. parse_xterm_modified_special_sequence parses u8 before subtracting one even when parsing Kitty event types. Thus modifier 258 is accepted as Shift on CSI u and rejected on a CSI arrow. The key subfields discard an invalid shifted scalar with and_then and ignore every field after the second, while associated text and extra semicolon fields are checked. Define one Kitty modifier decoder for both finals, explicitly consume supported or ignored alternate fields and reject malformed ones. Test equivalent keys in both forms and invalid scalars. This concerns validation of supported keys.
-
 ## TRM-027 - Shifted characters assume a US keyboard
 
 **Hygiene hunt, terminal.**
@@ -175,16 +169,6 @@ The set of hues sharing an accent chroma is another decision. shepr-client/src/s
 **Hygiene hunt, terminal.**
 
 - Two test helpers named parse_raw_input_bytes_sync live in shepr-termio/src/input/raw_input.rs and shepr-test-fixtures/src/termio.rs. Both use the default framer and one flush. The test-fixtures crate depends on termio, and termio's local helpers are cfg(test), so there is a real boundary. Neither simulates the host's for_host_input plus follow-up wait. Keep these helpers labelled as one-read/one-flush fixtures and run a shared byte corpus through both and the actual host schedule. Avoid a new production API solely for this duplication.
-
-## TRM-049 - Two key encoders answer differently
-
-**Design hunt, terminal.**
-
-*One pane key encoder and one host event model*
-
-High confidence. shepr-mux/src/pane/terminal/input.rs encode_terminal_key_with_input_modes dispatches Char to encode_terminal_key and reconstructs KeyEncodeModes for other keys from either InputModes or a second core lock. runtime/input.rs already tried to take that snapshot. shepr-term/src/key/encode.rs has two public encoders accepting every TerminalKey. They give different answers for the same non-text input. With disambiguation alone bare Escape is CSI 27 u through the modes entry and a literal ESC through the protocol entry. Legacy Ctrl+Backspace is BS through the modes path and DEL through the other. Current mux routing normally selects the intended path. Many unit tests use encode_key, which calls the narrower implementation even for non-text cases.
-
-Make InputModes expose one KeyEncodeModes projection and use a single public encoder, keeping character policy internal. Choose the unreadable-core fallback once in runtime. Return a typed disposition for bytes, suppressed release and unrepresentable key. Today all empty answers become success in shepr-server/src/server/pane_input.rs apply_key. Worse, encode_legacy prefixes Alt before checking encode_legacy_inner succeeded. Alt plus a decode-only key such as F13 produces a lone Escape if passed to this encoder. Suppress the unsupported chord as a unit. I did not verify that every host-only key reaches the server. This needs no expansion of the supported key set.
 
 # How each report spells its paths
 

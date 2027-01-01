@@ -241,7 +241,9 @@ fn print_explain_text(explain: &DetectionExplanation, verbose: bool) -> super::C
     if let Some(rule) = &explain.matched_rule {
         outputln!(
             "rule: {} (region={} priority={})",
-            rule.id, rule.region, rule.priority
+            rule.id,
+            rule.region,
+            rule.priority
         )?;
         if let Some(rule) = explain
             .evaluated_rules
@@ -279,7 +281,8 @@ fn print_explain_text(explain: &DetectionExplanation, verbose: bool) -> super::C
     }
     outputln!(
         "visible: idle={} blocker={}",
-        explain.visible_idle, explain.visible_blocker
+        explain.visible_idle,
+        explain.visible_blocker
     )?;
     if !explain.evaluated_rules.is_empty() {
         outputln!("evaluated_rules:")?;
@@ -304,7 +307,8 @@ fn print_explain_text(explain: &DetectionExplanation, verbose: bool) -> super::C
             )?;
             outputln!(
                 "    region: bytes={} preview={:?}",
-                evidence.region_bytes, evidence.region_preview
+                evidence.region_bytes,
+                evidence.region_preview
             )?;
         }
     }

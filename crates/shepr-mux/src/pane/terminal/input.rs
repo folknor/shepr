@@ -37,18 +37,6 @@ impl PaneTerminal {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn encode_terminal_key(&self, key: shepr_term::key::TerminalKey) -> Vec<u8> {
-        use shepr_term::key::{KeyEncoding, encode_terminal_key};
-
-        let modes = Self::key_encode_modes(self.input_modes().expect("readable test pane"));
-        match encode_terminal_key(key, modes) {
-            KeyEncoding::Bytes(bytes) => bytes,
-            KeyEncoding::SuppressedRelease => Vec::new(),
-            KeyEncoding::Unsupported => panic!("expected a supported key"),
-        }
-    }
-
     pub(crate) fn encode_mouse_button_with_modes(
         &self,
         modes: shepr_vt::InputModes,
@@ -113,5 +101,19 @@ impl PaneTerminal {
             modes.mouse_protocol()?,
             modes.pixel_mouse(),
         )
+    }
+}
+
+#[cfg(test)]
+impl PaneTerminal {
+    pub(crate) fn encode_terminal_key(&self, key: shepr_term::key::TerminalKey) -> Vec<u8> {
+        use shepr_term::key::{KeyEncoding, encode_terminal_key};
+
+        let modes = Self::key_encode_modes(self.input_modes().expect("readable test pane"));
+        match encode_terminal_key(key, modes) {
+            KeyEncoding::Bytes(bytes) => bytes,
+            KeyEncoding::SuppressedRelease => Vec::new(),
+            KeyEncoding::Unsupported => panic!("expected a supported key"),
+        }
     }
 }

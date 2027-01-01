@@ -303,14 +303,6 @@ pub enum DictationIntent {
     CheckForEnter,
 }
 
-/// Composer support is independent of the interrupt key and display name.
-/// Both the window hint and server admission use this ceiling. Detection
-/// must still locate the live composer for this particular screen.
-pub fn supports_dictation_enter(agent: shepr_agent::Agent) -> bool {
-    use shepr_agent::Agent;
-    matches!(agent, Agent::Claude | Agent::Codex)
-}
-
 /// Charge the original payload before collapsing separators, using the
 /// same word boundaries as the preview. Clipboard paste stays separate.
 pub struct DictationLine(String);

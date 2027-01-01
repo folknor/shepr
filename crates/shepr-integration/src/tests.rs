@@ -320,11 +320,14 @@ fn busy_reporter_preserves_settings_and_retry_repairs_partial_install() {
     let shared = hooks.join(CLAUDE_HOOK_INSTALL_NAME);
     fs::write(&shared, "user script").expect("unowned file");
     fs::write(&settings, previous).expect("earlier registration");
-    install_target_for_test(Target::Copilot).expect("add current registration");
+    install_target_for_test(Target::Copilot).expect("replace the earlier registration");
     let updated = fs::read_to_string(&settings).expect("upgraded settings");
     assert!(updated.contains("echo keep"));
-    assert!(updated.contains(CLAUDE_HOOK_INSTALL_NAME));
-    assert_eq!(fs::read_to_string(shared).expect("unowned file"), "user script");
+    assert!(!updated.contains(CLAUDE_HOOK_INSTALL_NAME));
+    assert_eq!(
+        fs::read_to_string(shared).expect("unowned file"),
+        "user script"
+    );
     assert!(updated.contains(COPILOT_HOOK_INSTALL_NAME));
 }
 
@@ -433,8 +436,11 @@ fn the_exact_bundled_asset_reads_current() {
     let home = base.join("home");
     let ext_dir = home.join(".pi/agent/extensions");
     fs::create_dir_all(&ext_dir).expect("test precondition");
-    fs::write(ext_dir.join(PI_EXTENSION_INSTALL_NAME), integration_asset(Target::Pi))
-        .expect("test precondition");
+    fs::write(
+        ext_dir.join(PI_EXTENSION_INSTALL_NAME),
+        integration_asset(Target::Pi),
+    )
+    .expect("test precondition");
     env.set("HOME", &home);
 
     assert_eq!(
@@ -943,11 +949,9 @@ fn install_kimi_writes_hook_and_updates_config() {
 #[test]
 fn kimi_question_hooks_report_blocked_until_the_question_finishes() {
     let has_event = |event, matcher, action| {
-        hook_events(Target::Kimi)
-            .iter()
-            .any(|hook| {
-                hook.event == event && hook.matcher == matcher && hook.action == Some(action)
-            })
+        hook_events(Target::Kimi).iter().any(|hook| {
+            hook.event == event && hook.matcher == matcher && hook.action == Some(action)
+        })
     };
     assert!(has_event(
         "PreToolUse",
@@ -2180,7 +2184,11 @@ fn session_hooks_ignore_non_object_payloads_quietly() {
             integration_asset(Target::Grok),
             br#"{"hook_event_name":"session_start","session_id":"abc"}"#,
         ),
-        ("droid", integration_asset(Target::Droid), br#"{"session_id":"abc"}"#),
+        (
+            "droid",
+            integration_asset(Target::Droid),
+            br#"{"session_id":"abc"}"#,
+        ),
         (
             "cursor",
             integration_asset(Target::Cursor),
@@ -2292,17 +2300,52 @@ fn no_shell_hook_reports_for_a_hrafnar_worker() {
     // Copilot registers its hook without an action. A state action takes a
     // payload that names no event.
     for (name, asset, action, event) in [
-        ("claude", integration_asset(Target::Claude), "session", "SessionStart"),
-        ("codex", integration_asset(Target::Codex), "session", "SessionStart"),
+        (
+            "claude",
+            integration_asset(Target::Claude),
+            "session",
+            "SessionStart",
+        ),
+        (
+            "codex",
+            integration_asset(Target::Codex),
+            "session",
+            "SessionStart",
+        ),
         ("codex", integration_asset(Target::Codex), "working", ""),
         ("codex", integration_asset(Target::Codex), "idle", ""),
-        ("kimi", integration_asset(Target::Kimi), "session", "SessionStart"),
+        (
+            "kimi",
+            integration_asset(Target::Kimi),
+            "session",
+            "SessionStart",
+        ),
         ("kimi", integration_asset(Target::Kimi), "working", ""),
         ("kimi", integration_asset(Target::Kimi), "idle", ""),
-        ("copilot", integration_asset(Target::Copilot), "", "sessionStart"),
-        ("devin", integration_asset(Target::Devin), "session", "SessionStart"),
-        ("droid", integration_asset(Target::Droid), "session", "SessionStart"),
-        ("cursor", integration_asset(Target::Cursor), "session", "sessionStart"),
+        (
+            "copilot",
+            integration_asset(Target::Copilot),
+            "",
+            "sessionStart",
+        ),
+        (
+            "devin",
+            integration_asset(Target::Devin),
+            "session",
+            "SessionStart",
+        ),
+        (
+            "droid",
+            integration_asset(Target::Droid),
+            "session",
+            "SessionStart",
+        ),
+        (
+            "cursor",
+            integration_asset(Target::Cursor),
+            "session",
+            "sessionStart",
+        ),
         (
             "antigravity_cli",
             integration_asset(Target::AntigravityCli),
@@ -2315,9 +2358,24 @@ fn no_shell_hook_reports_for_a_hrafnar_worker() {
             "session",
             "SessionStart",
         ),
-        ("mastracode", integration_asset(Target::Mastracode), "working", ""),
-        ("mastracode", integration_asset(Target::Mastracode), "idle", ""),
-        ("grok", integration_asset(Target::Grok), "session", "SessionStart"),
+        (
+            "mastracode",
+            integration_asset(Target::Mastracode),
+            "working",
+            "",
+        ),
+        (
+            "mastracode",
+            integration_asset(Target::Mastracode),
+            "idle",
+            "",
+        ),
+        (
+            "grok",
+            integration_asset(Target::Grok),
+            "session",
+            "SessionStart",
+        ),
     ] {
         let mut payload = serde_json::json!({
             "source": "resume", "transcript_path": "/t",
@@ -2819,6 +2877,7 @@ fn install_grok_uses_grok_home_env() {
 #[test]
 fn hook_editor_rejects_non_array_event_values() {
     let error = super::json_edit::install_json(
+        Target::Claude,
         r#"{"hooks":{"UnrelatedEvent":{}}}"#,
         Path::new("/settings.json"),
         super::registration::HooksRoot::HooksKey,

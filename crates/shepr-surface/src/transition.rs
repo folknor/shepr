@@ -114,10 +114,7 @@ impl<'a> Baseline<'a> {
 /// pane changes only its cells and per-pane metadata (scroll, scrollbar track, mouse modes,
 /// screen); anything here changing needs a full surface. The client checks every patch
 /// with this rule, so every path that turns a change into a patch checks it first.
-fn pane_geometry_matches(
-    existing: &PaneSurfacePane,
-    updated: &PaneSurfacePane,
-) -> bool {
+fn pane_geometry_matches(existing: &PaneSurfacePane, updated: &PaneSurfacePane) -> bool {
     existing.pane_id == updated.pane_id
         && existing.rect == updated.rect
         && existing.content_rect == updated.content_rect
@@ -127,10 +124,7 @@ fn pane_geometry_matches(
 /// Whether `next` lists the panes of `last`, in order, each with its geometry kept
 /// (`pane_geometry_matches`): with an unchanged topology, the condition for describing the
 /// change as a patch rather than a full surface.
-fn panes_keep_geometry(
-    next: &[PaneSurfacePane],
-    last: &[PaneSurfacePane],
-) -> bool {
+fn panes_keep_geometry(next: &[PaneSurfacePane], last: &[PaneSurfacePane]) -> bool {
     next.len() == last.len()
         && next
             .iter()
@@ -142,9 +136,10 @@ fn panes_keep_geometry(
 /// retained patch. Neither implies sorted IDs.
 fn unique_panes(panes: &[PaneSurfacePane]) -> bool {
     if panes.len() <= crate::limits::LINEAR_PANE_ID_LIMIT {
-        return panes.iter().enumerate().all(|(i, pane)| {
-            panes[..i].iter().all(|old| old.pane_id != pane.pane_id)
-        });
+        return panes
+            .iter()
+            .enumerate()
+            .all(|(i, pane)| panes[..i].iter().all(|old| old.pane_id != pane.pane_id));
     }
     let mut seen = std::collections::HashSet::with_capacity(panes.len());
     panes.iter().all(|pane| seen.insert(pane.pane_id))
@@ -153,8 +148,10 @@ fn unique_panes(panes: &[PaneSurfacePane]) -> bool {
 fn contains(outer: SurfaceRect, inner: SurfaceRect) -> bool {
     inner.x >= outer.x
         && inner.y >= outer.y
-        && u32::from(inner.x) + u32::from(inner.width) <= u32::from(outer.x) + u32::from(outer.width)
-        && u32::from(inner.y) + u32::from(inner.height) <= u32::from(outer.y) + u32::from(outer.height)
+        && u32::from(inner.x) + u32::from(inner.width)
+            <= u32::from(outer.x) + u32::from(outer.width)
+        && u32::from(inner.y) + u32::from(inner.height)
+            <= u32::from(outer.y) + u32::from(outer.height)
 }
 
 /// These hits can change on a patch. A tiny restore card can leave an
@@ -170,9 +167,9 @@ fn valid_hits(pane: &PaneSurfacePane) -> bool {
             && track.height == content.height
             && content.x.checked_add(content.width) == Some(track.x)
     }) && pane.restore_buttons.is_none_or(|buttons| {
-        buttons.into_iter().all(|button| {
-            button.width == 0 || button.height == 0 || contains(local, button)
-        })
+        buttons
+            .into_iter()
+            .all(|button| button.width == 0 || button.height == 0 || contains(local, button))
     })
 }
 
@@ -217,9 +214,7 @@ pub(crate) fn valid_topology(
     unique_panes(panes)
         && panes.iter().filter(|pane| pane.focused).count() == usize::from(!panes.is_empty())
         && panes.iter().all(|pane| {
-            contains(frame, pane.rect)
-                && contains(pane.rect, pane.content_rect)
-                && valid_hits(pane)
+            contains(frame, pane.rect) && contains(pane.rect, pane.content_rect) && valid_hits(pane)
         })
         && splits.iter().all(|split| valid_split(frame, split))
 }
@@ -231,6 +226,8 @@ pub(crate) fn valid_patch_panes(baseline: &[PaneSurfacePane], panes: &[PaneSurfa
         && unique_panes(panes)
         && panes.iter().all(|updated| {
             valid_hits(updated)
-                && baseline.iter().any(|old| pane_geometry_matches(old, updated))
+                && baseline
+                    .iter()
+                    .any(|old| pane_geometry_matches(old, updated))
         })
 }

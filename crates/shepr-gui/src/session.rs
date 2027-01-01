@@ -58,7 +58,7 @@ pub(super) enum Action {
     Speech(
         WindowDestination,
         String,
-        bool,
+        shepr_protocol::DictationIntent,
         oneshot::Sender<SpeechReply>,
     ),
     Master(WindowTarget, String, oneshot::Sender<MasterReply>),
@@ -538,15 +538,14 @@ async fn drive(
                         visit = Some((observe_id, tx));
                     }
                 }
-                Some(Action::Speech(destination, text, can_submit, tx)) => {
-                    use shepr_protocol::ClientPaneInputEvent;
+                Some(Action::Speech(destination, text, intent, tx)) => {
+                    use shepr_protocol::{ClientPaneInputEvent, DictationIntent};
                     speech.retain(|id, tx| keep_waiter(session, CommandKind::Observe, *id, tx));
                     // The waiter has already given the words back for review.
                     if tx.is_closed() { continue; }
-                    let event = if can_submit {
-                        ClientPaneInputEvent::Dictation(text)
-                    } else {
-                        ClientPaneInputEvent::Paste(text)
+                    let event = match intent {
+                        DictationIntent::CheckForEnter => ClientPaneInputEvent::Dictation(text),
+                        DictationIntent::PasteOnly => ClientPaneInputEvent::Paste(text),
                     };
                     observe_id += 1;
                     if session.speech(&destination, observe_id, event) {

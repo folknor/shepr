@@ -2,22 +2,23 @@
 //! before Alt), and require a clean release after interruption.
 use crate::limits::{SPEECH_CHORD_SETTLE, SPEECH_HOLD, SPEECH_TAP};
 use gpui::Modifiers;
+use shepr_config::SpeechDestination;
 use std::time::Instant;
 
 #[derive(Default)]
 pub(crate) struct Gesture {
     alt: bool,
     chord: Option<Instant>,
-    down: Option<(Instant, bool)>,
-    tap: Option<(Instant, bool)>,
+    down: Option<(Instant, SpeechDestination)>,
+    tap: Option<(Instant, SpeechDestination)>,
     stopping: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Edge {
     None,
-    Start(bool),
-    Retarget(bool),
+    Start(SpeechDestination),
+    Retarget(SpeechDestination),
     Cancel,
     Finish,
     Latch,
@@ -40,7 +41,7 @@ impl Gesture {
     pub(crate) fn changed(
         &mut self,
         m: Modifiers,
-        master: Option<bool>,
+        binding: Option<SpeechDestination>,
         hands_free: bool,
         now: Instant,
     ) -> Edge {
@@ -75,20 +76,20 @@ impl Gesture {
             // Releasing Shift first must not redirect a Master recording.
             if m.shift
                 && let Some((start, target)) = &mut self.down
-                && master != Some(*target)
+                && binding != Some(*target)
             {
-                if let Some(master) = master
+                if let Some(destination) = binding
                     && now.duration_since(*start) < SPEECH_HOLD
                 {
-                    *target = master;
-                    return Edge::Retarget(master);
+                    *target = destination;
+                    return Edge::Retarget(destination);
                 }
                 self.interrupt();
                 return Edge::Cancel;
             }
             return Edge::None;
         }
-        let Some(master) = master else {
+        let Some(destination) = binding else {
             return Edge::None;
         };
         if self
@@ -101,30 +102,32 @@ impl Gesture {
             self.stopping = true;
             return Edge::None;
         }
-        self.down = Some((now, master));
-        Edge::Start(master)
+        self.down = Some((now, destination));
+        Edge::Start(destination)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use SpeechDestination::{Here, Master};
+
     #[test]
     fn synthetic_mod1_transitions_after_a_chord_never_latch() {
         let mut g = Gesture::default();
         let t = Instant::now();
         let alt = Modifiers::alt();
         let up = Modifiers::default();
-        assert_eq!(g.changed(alt, Some(false), false, t), Edge::Start(false));
+        assert_eq!(g.changed(alt, Some(Here), false, t), Edge::Start(Here));
         assert!(g.chord(t));
         for _ in 0..2 {
             assert_eq!(g.changed(up, None, false, t), Edge::None);
-            assert_eq!(g.changed(alt, Some(false), false, t), Edge::None);
+            assert_eq!(g.changed(alt, Some(Here), false, t), Edge::None);
         }
         assert_eq!(g.changed(up, None, false, t), Edge::None);
         assert_eq!(
-            g.changed(alt, Some(false), false, t + SPEECH_CHORD_SETTLE),
-            Edge::Start(false)
+            g.changed(alt, Some(Here), false, t + SPEECH_CHORD_SETTLE),
+            Edge::Start(Here)
         );
     }
 
@@ -135,16 +138,19 @@ mod tests {
         let alt = Modifiers::alt();
         let up = Modifiers::default();
         let shift = Modifiers { shift: true, ..alt };
-        assert_eq!(g.changed(alt, Some(false), false, t), Edge::Start(false));
-        assert_eq!(g.changed(shift, Some(true), false, t), Edge::Retarget(true));
-        assert_eq!(g.changed(alt, Some(false), false, t), Edge::None);
+        assert_eq!(g.changed(alt, Some(Here), false, t), Edge::Start(Here));
+        assert_eq!(
+            g.changed(shift, Some(Master), false, t),
+            Edge::Retarget(Master)
+        );
+        assert_eq!(g.changed(alt, Some(Here), false, t), Edge::None);
         assert_eq!(g.changed(up, None, false, t + SPEECH_HOLD), Edge::Finish);
         let t = t + SPEECH_HOLD;
         for edge in [Edge::Cancel, Edge::Latch] {
-            assert_eq!(g.changed(alt, Some(false), false, t), Edge::Start(false));
+            assert_eq!(g.changed(alt, Some(Here), false, t), Edge::Start(Here));
             assert_eq!(g.changed(up, None, false, t), edge);
         }
-        assert_eq!(g.changed(alt, Some(false), true, t), Edge::None);
+        assert_eq!(g.changed(alt, Some(Here), true, t), Edge::None);
         assert_eq!(g.changed(up, None, true, t), Edge::Finish);
         assert_eq!(
             g.changed(
@@ -158,9 +164,9 @@ mod tests {
             ),
             Edge::None
         );
-        assert_eq!(g.changed(alt, Some(false), false, t), Edge::None);
+        assert_eq!(g.changed(alt, Some(Here), false, t), Edge::None);
         assert_eq!(g.changed(up, None, false, t), Edge::None);
-        g.changed(alt, Some(false), false, t);
+        g.changed(alt, Some(Here), false, t);
         assert!(g.interrupt());
         assert_eq!(g.changed(up, None, false, t + SPEECH_HOLD), Edge::None);
     }

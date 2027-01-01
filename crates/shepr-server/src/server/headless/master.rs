@@ -25,11 +25,9 @@ impl HeadlessServer {
             Ok(command) => self.app.master_request(command, move |result| {
                 drop(reply.send(result));
             }),
-            Err(_) => drop(reply.send(Err(ApiError::new(
-                ApiErrorCode::InvalidRequest,
-                "Invalid Master request",
-            )
-            .refused()))),
+            Err(_) => drop(reply.send(Err(
+                ApiError::new(ApiErrorCode::InvalidRequest, "Invalid Master request").refused(),
+            ))),
         }
         let tx = self.completions.0.clone();
         tokio::spawn(async move {

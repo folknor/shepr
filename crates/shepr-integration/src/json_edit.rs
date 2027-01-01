@@ -16,16 +16,20 @@ use jsonc_parser::cst::{CstInputValue, CstNode, CstObject, CstRootNode};
 use jsonc_parser::{CollectOptions, ParseOptions, parse_to_ast};
 use serde_json::{Map, Value};
 
+use super::command::is_own_command;
 use super::registration::{HooksRoot, RequiredJsonField};
+use shepr_agent::IntegrationTarget as Target;
 
 /// Replace shepr's hook entries in a JSON agent config. An entry that contains
 /// the expected fields is kept where it is, including harmless additional
-/// fields. Deduplicate only complete current commands. A familiar script
-/// basename, absolute path or leading comment can belong to a user command.
+/// fields. Every other command a shepr build wrote is removed, whatever build
+/// it was (`is_own_command` decides), and a command it does not recognise is the
+/// user's and stays.
 /// Required top-level fields are added from the target's registration row when
 /// absent. Parsing and duplicate validation precede even a no-op, so an
 /// ambiguous user document is never accepted.
 pub(super) fn install_json(
+    target: Target,
     content: &str,
     path: &Path,
     location: HooksRoot,
@@ -79,7 +83,7 @@ pub(super) fn install_json(
             }
         },
     };
-    remove_managed_hook_commands(&hooks, &mut expected)?;
+    remove_managed_hook_commands(&hooks, target, &mut expected)?;
     // The removal has one implementation. Its decoded result is the baseline
     // for verifying subsequent insertions, rather than a second removal model.
     desired = parse_value(&root.to_string(), path)?;
@@ -216,6 +220,7 @@ fn append_property(
 
 /// Replace a dedicated owned property while retaining every other property's bytes.
 pub(super) fn install_block(
+    target: Target,
     content: &str,
     path: &Path,
     name: &str,
@@ -236,7 +241,7 @@ pub(super) fn install_block(
         return Ok(content.to_string());
     }
     if let Some(actual) = desired.get(name) {
-        check_block_commands(actual, block)?;
+        check_block_commands(target, actual)?;
     }
     desired[name] = block.clone();
     let updated = if let Some(property) = object.get(name) {
@@ -250,17 +255,9 @@ pub(super) fn install_block(
 
 fn remove_managed_hook_commands(
     hooks: &CstObject,
+    target: Target,
     expected: &mut Map<String, Value>,
 ) -> InstallResult<()> {
-    let expected_commands = expected
-        .values()
-        .flat_map(hook_commands)
-        .collect::<Vec<_>>();
-    // An edited inline drive command could still deliver feedback. Adding a
-    // second copy risks two deliveries, and its marker alone cannot prove
-    // the existing command is ours to delete.
-    let drive = crate::CLAUDE_DRIVE_MARKER;
-    let installs_drive = expected_commands.iter().any(|cmd| cmd.starts_with(drive));
     for event_property in hooks.properties() {
         let property_event = event_property.decoded_name().ok_or_else(|| {
             InstallError::config_shape("agent config hooks contain an undecodable event name")
@@ -272,16 +269,6 @@ fn remove_managed_hook_commands(
         };
         let mut removed_in_event = false;
         for entry in entries.elements() {
-            if installs_drive
-                && let Some(value) = entry.to_serde_value()
-                && hook_commands(&value).iter().any(|cmd| {
-                    cmd.starts_with(drive) && !expected_commands.contains(cmd)
-                })
-            {
-                return Err(InstallError::managed_block_conflict(
-                    "unrecognised Claude drive command, refusing to add a second one",
-                ));
-            }
             let mut retained = Vec::new();
             if let Some(canonicals) = expected
                 .get_mut(&property_event)
@@ -303,7 +290,7 @@ fn remove_managed_hook_commands(
                 .and_then(|object| object.get("hooks"))
                 .and_then(|property| property.array_value())
             else {
-                if cst_value_uses_managed_hook_command(&entry, &expected_commands) {
+                if cst_value_uses_managed_hook_command(&entry, target) {
                     removed_in_event = true;
                     entry.remove();
                 }
@@ -319,17 +306,25 @@ fn remove_managed_hook_commands(
                     retained.remove(index);
                     continue;
                 }
-                if cst_value_uses_managed_hook_command(&command_entry, &expected_commands) {
+                if cst_value_uses_managed_hook_command(&command_entry, target) {
                     removed_in_group = true;
                     removed_in_event = true;
                     command_entry.remove();
                 }
             }
 
-            // A group can also carry a direct user command.
-            if removed_in_group && command_entries.elements().is_empty()
-                && entry.to_serde_value().is_some_and(|v| hook_commands(&v).is_empty())
+            // A group can also carry a direct command. The user's keeps the
+            // group. A leftover of ours goes with it.
+            if command_entries.elements().is_empty()
+                && entry.to_serde_value().is_some_and(|value| {
+                    let commands = hook_commands(&value);
+                    (removed_in_group || !commands.is_empty())
+                        && commands
+                            .iter()
+                            .all(|command| is_own_command(target, command))
+                })
             {
+                removed_in_event = true;
                 entry.remove();
             }
         }
@@ -375,25 +370,25 @@ fn canonical_registration_entry_matches(actual: &Value, expected: &Value) -> boo
         && canonical_entry_matches(actual, expected)
 }
 
-fn cst_value_uses_managed_hook_command(
-    value: &CstNode,
-    expected_commands: &[String],
-) -> bool {
+/// Whether the entry's own command is shepr's. An entry that holds any other
+/// command as well carries something of the user's and stays.
+fn cst_value_uses_managed_hook_command(value: &CstNode, target: Target) -> bool {
     value.to_serde_value().is_some_and(|value| {
-        super::config_edit::HOOK_COMMAND_FIELDS.iter().any(|field| {
-            value.get(*field).and_then(Value::as_str).is_some_and(|command| {
-                expected_commands.iter().any(|known| known == command)
-                    && hook_commands(&value).len() == 1
-            })
-        })
+        super::config_edit::HOOK_COMMAND_FIELDS
+            .iter()
+            .filter_map(|field| value.get(*field)?.as_str())
+            .any(|command| is_own_command(target, command) && hook_commands(&value).len() == 1)
     })
 }
 
 // A named block or dedicated config can contain a hand-written hook too.
-// Refuse a wholesale replacement if it would discard such a command.
-fn check_block_commands(actual: &Value, expected: &Value) -> InstallResult<()> {
-    let known = hook_commands(expected);
-    if hook_commands(actual).iter().any(|command| !known.contains(command)) {
+// Refuse a wholesale replacement if it would discard such a command. What an
+// earlier build wrote there is shepr's own and never stops the installation.
+fn check_block_commands(target: Target, actual: &Value) -> InstallResult<()> {
+    if hook_commands(actual)
+        .iter()
+        .any(|command| !is_own_command(target, command))
+    {
         return Err(InstallError::managed_block_conflict(
             "unrecognised command in shepr hook configuration",
         ));
@@ -413,7 +408,7 @@ pub(super) fn grok_hook_config_matches(
     }
     parse_root(content, path)?;
     let actual = parse_value(content, path)?;
-    check_block_commands(&actual, expected)?;
+    check_block_commands(Target::Grok, &actual)?;
     Ok(actual == *expected)
 }
 
@@ -627,6 +622,7 @@ pub(crate) fn install_claude_settings(
     timeout: std::time::Duration,
 ) -> InstallResult<String> {
     install_json(
+        Target::Claude,
         content,
         settings_path,
         HooksRoot::HooksKey,
@@ -664,13 +660,10 @@ mod tests {
     use super::super::registration::JsonShape;
     use super::super::registration::{claude_session_start_matcher, claude_session_start_sources};
     use super::*;
-    use shepr_agent::{Agent, IntegrationTarget as Target};
+    use shepr_agent::Agent;
     use shepr_agent::resume::{AgentSessionStartSource, ReportedSessionStart};
 
-    fn install_for_test(
-        content: &str,
-        settings_path: &Path,
-    ) -> InstallResult<String> {
+    fn install_for_test(content: &str, settings_path: &Path) -> InstallResult<String> {
         let target = shepr_agent::IntegrationTarget::Claude;
         super::install_claude_settings(
             content,
@@ -691,18 +684,49 @@ mod tests {
             {"command": "echo keep", "bash": hook_command(Target::Claude, Some("session"))},
             {"command": hook_command(Target::Claude, Some("session")), "hooks": [{"command":"keep"}]}
         ]);
-        let input = serde_json::json!({"hooks":{"Custom": entries}}).to_string();
+        let own = serde_json::json!({"command": hook_command(Target::Claude, Some("session"))});
+        let leftovers = serde_json::json!([
+            {"command": own["command"], "hooks": []},
+            {"command": own["command"], "hooks": [own]}
+        ]);
+        let input =
+            serde_json::json!({"hooks":{"Custom": entries, "Leftover": leftovers}}).to_string();
         let result = install_for_test(&input, settings()).expect("install");
         let parsed: Value = serde_json::from_str(&result).expect("parse");
         assert_eq!(parsed["hooks"]["Custom"], entries);
+        assert!(parsed["hooks"].get("Leftover").is_none());
     }
 
     #[test]
-    fn drive_marker_alone_cannot_authorise_replacement() {
-        let input = serde_json::json!({"hooks":{"Stop":[{"hooks":[{
-            "command": "# shepr:claude-drive\necho keep"
-        }]}]}});
-        install_for_test(&input.to_string(), settings()).expect_err("ambiguous command");
+    fn a_new_build_replaces_the_hooks_of_an_older_one() {
+        let user_stop = "# shepr:claude-drive\necho keep";
+        let input = serde_json::json!({"hooks":{
+            "SessionStart":[{"matcher":"*","hooks":[
+                {"type":"command","command":"sh '/home/me/.claude/hooks/shepr-agent-state.sh' session"},
+                {"type":"command","command":"echo keep"}
+            ]}],
+            "Stop":[
+                {"hooks":[{"type":"command","command":"# shepr:claude-drive\nexec /usr/bin/python3 -I -c 'older drive code' release"}]},
+                {"hooks":[{"type":"command","command": user_stop}]}
+            ]
+        }});
+        let updated = install_for_test(&input.to_string(), settings()).expect("install");
+        let parsed: Value = serde_json::from_str(&updated).expect("parse");
+        let starts = hook_commands(&parsed["hooks"]["SessionStart"]);
+        assert_eq!(
+            starts,
+            [
+                "echo keep".to_owned(),
+                hook_command(Target::Claude, Some("session"))
+            ]
+        );
+        let stops = hook_commands(&parsed["hooks"]["Stop"]);
+        let drive = hook_commands(&crate::claude_drive_hook("release"));
+        assert_eq!(stops, [user_stop.to_owned(), drive[0].clone()]);
+        assert_eq!(
+            install_for_test(&updated, settings()).expect("repeat"),
+            updated
+        );
     }
 
     #[test]
@@ -794,6 +818,7 @@ mod tests {
             ] {
                 let edit = |text: &str| match &events {
                     Some(events) => install_json(
+                        target,
                         text,
                         path,
                         location,
@@ -802,6 +827,7 @@ mod tests {
                         document_description,
                     ),
                     None => install_block(
+                        target,
                         text,
                         path,
                         super::super::ANTIGRAVITY_CLI_HOOK_BLOCK_NAME,
@@ -938,8 +964,7 @@ mod tests {
     #[test]
     fn install_scopes_claude_session_start_sources() {
         let settings_path = settings();
-        let installed =
-            install_for_test("{}", settings_path).expect("test precondition");
+        let installed = install_for_test("{}", settings_path).expect("test precondition");
         let settings: Value = serde_json::from_str(&installed).expect("test precondition");
         let matcher = settings["hooks"]["SessionStart"][0]["matcher"]
             .as_str()
@@ -985,8 +1010,7 @@ mod tests {
             "{{\"statusLine\":false,\"hooks\":{{\"Stop\":{stop},\"SessionStart\":[{{\"hooks\":[{{\"timeout\":{timeout},\"command\":{command},\"type\":\"command\"}}],\"matcher\":\"{matcher}\"}}]}},\"escaped\":\"\\u0061\"}}  \r\n\r\n"
         );
 
-        let updated =
-            install_for_test(&input, settings_path).expect("test precondition");
+        let updated = install_for_test(&input, settings_path).expect("test precondition");
 
         assert_eq!(updated, input);
     }
@@ -1003,8 +1027,7 @@ mod tests {
             "{{\"statusLine\":false,\"hooks\":{{\"Stop\":{stop},\"SessionStart\":[{{\"matcher\":\"{matcher}\",\"hooks\":[{{\"type\":\"command\",\"command\":{command},\"timeout\":{timeout},\"disabled\":true}}]}}]}}}}"
         );
 
-        let updated =
-            install_for_test(&input, settings_path).expect("test precondition");
+        let updated = install_for_test(&input, settings_path).expect("test precondition");
 
         assert_eq!(updated, input);
     }
@@ -1020,8 +1043,7 @@ mod tests {
         let input = format!(
             "{{\n  \"hooks\": {{\n    \"SessionStart\": [{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":{command},\"timeout\":{timeout}}},{user_hook}]}}]\n  }}\n}}\n\n"
         );
-        let installed =
-            install_for_test(&input, settings_path).expect("test precondition");
+        let installed = install_for_test(&input, settings_path).expect("test precondition");
         assert!(installed.contains(user_hook));
         assert!(installed.ends_with("}\n\n"));
         let settings: Value = serde_json::from_str(&installed).expect("test precondition");
@@ -1055,12 +1077,9 @@ mod tests {
     #[test]
     fn install_rejects_duplicate_keys() {
         let settings_path = settings();
-        let error = install_for_test(
-            r#"{"alpha": 1, "alpha": 2, "hooks": {}}"#,
-            settings_path,
-        )
-        .expect_err("test precondition")
-        .to_string();
+        let error = install_for_test(r#"{"alpha": 1, "alpha": 2, "hooks": {}}"#, settings_path)
+            .expect_err("test precondition")
+            .to_string();
 
         assert!(error.contains("duplicate key \"alpha\""), "{error}");
     }

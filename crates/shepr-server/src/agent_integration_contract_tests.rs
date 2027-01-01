@@ -53,54 +53,49 @@ fn contracts() -> impl Iterator<Item = AssetContract> {
         let agent = target.agent();
         let trace = reporter.bun_trace();
         let (session, state) = match (agent, trace) {
-            (Agent::Antigravity, None) => {
-                (ContractSessionRef::Id("agy-contract-session"), None)
-            }
-            (Agent::Claude, None) => {
-                (ContractSessionRef::Id("claude-contract-session"), None)
-            }
-            (Agent::Codex, None) => {
-                (ContractSessionRef::Id("codex-contract-session"), Some(AgentState::Working))
-            }
+            (Agent::Antigravity, None) => (ContractSessionRef::Id("agy-contract-session"), None),
+            (Agent::Claude, None) => (ContractSessionRef::Id("claude-contract-session"), None),
+            (Agent::Codex, None) => (
+                ContractSessionRef::Id("codex-contract-session"),
+                Some(AgentState::Working),
+            ),
             (Agent::GithubCopilot, None) => {
                 (ContractSessionRef::Id("copilot-contract-session"), None)
             }
-            (Agent::Cursor, None) => {
-                (ContractSessionRef::Id("cursor-contract-session"), None)
-            }
-            (Agent::Devin, None) => {
-                (ContractSessionRef::Id("devin-contract-session"), None)
-            }
-            (Agent::Droid, None) => {
-                (ContractSessionRef::Id("droid-contract-session"), None)
-            }
-            (Agent::Grok, None) => {
-                (ContractSessionRef::Id("grok-contract-session"), None)
-            }
-            (Agent::Kimi, None) => {
-                (ContractSessionRef::Id("kimi-contract-session"), Some(AgentState::Working))
-            }
-            (Agent::Mastracode, None) => {
-                (ContractSessionRef::Id("mastracode-contract-session"), Some(AgentState::Working))
-            }
-            (Agent::Pi, Some("pi")) => {
-                (ContractSessionRef::Path("/nonexistent/pi-new.jsonl"), Some(AgentState::Working))
-            }
-            (Agent::Omp, Some("omp")) => {
-                (ContractSessionRef::Id("omp-contract-session"), Some(AgentState::Working))
-            }
-            (Agent::OpenCode, Some("opencode")) => {
-                (ContractSessionRef::Id("local-session"), Some(AgentState::Working))
-            }
+            (Agent::Cursor, None) => (ContractSessionRef::Id("cursor-contract-session"), None),
+            (Agent::Devin, None) => (ContractSessionRef::Id("devin-contract-session"), None),
+            (Agent::Droid, None) => (ContractSessionRef::Id("droid-contract-session"), None),
+            (Agent::Grok, None) => (ContractSessionRef::Id("grok-contract-session"), None),
+            (Agent::Kimi, None) => (
+                ContractSessionRef::Id("kimi-contract-session"),
+                Some(AgentState::Working),
+            ),
+            (Agent::Mastracode, None) => (
+                ContractSessionRef::Id("mastracode-contract-session"),
+                Some(AgentState::Working),
+            ),
+            (Agent::Pi, Some("pi")) => (
+                ContractSessionRef::Path("/nonexistent/pi-new.jsonl"),
+                Some(AgentState::Working),
+            ),
+            (Agent::Omp, Some("omp")) => (
+                ContractSessionRef::Id("omp-contract-session"),
+                Some(AgentState::Working),
+            ),
+            (Agent::OpenCode, Some("opencode")) => (
+                ContractSessionRef::Id("local-session"),
+                Some(AgentState::Working),
+            ),
             (Agent::OpenCode, Some("opencode_tui_v1")) => {
                 (ContractSessionRef::Id("session-a"), None)
             }
             (Agent::OpenCode, Some("opencode_tui_v2")) => {
                 (ContractSessionRef::Id("v2-session"), None)
             }
-            (Agent::Kilo, Some("kilo")) => {
-                (ContractSessionRef::Id("kilo-contract-session"), Some(AgentState::Blocked))
-            }
+            (Agent::Kilo, Some("kilo")) => (
+                ContractSessionRef::Id("kilo-contract-session"),
+                Some(AgentState::Blocked),
+            ),
             _ => panic!("missing observations for {}", reporter.asset),
         };
         AssetContract {

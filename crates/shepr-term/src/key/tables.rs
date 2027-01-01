@@ -247,7 +247,10 @@ mod tests {
     fn unsupported_encoder_keys_stay_unsupported() {
         for code in [KeyCode::F(13), KeyCode::CapsLock] {
             assert!(functional_key(code).is_none());
-            for kitty_flags in [KittyKeyboardFlags::NONE, KittyKeyboardFlags::REPORT_ALL_KEYS] {
+            for kitty_flags in [
+                KittyKeyboardFlags::NONE,
+                KittyKeyboardFlags::REPORT_ALL_KEYS,
+            ] {
                 let modes = KeyEncodeModes {
                     kitty_flags,
                     ..KeyEncodeModes::default()

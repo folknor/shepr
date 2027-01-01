@@ -428,7 +428,8 @@ impl Master {
                 t.submitted = None;
             } else if out.uncertain {
                 t.warning =
-                    "Delivery unknown. Do not resend. Check history before restoring a copy.".into();
+                    "Delivery unknown. Do not resend. Check history before restoring a copy."
+                        .into();
             } else {
                 t.recover();
                 t.warning = out.error.clone();
@@ -758,7 +759,7 @@ impl Master {
         }
         if chat.state() == State::Blocked {
             let approve = shepr_api::schema::master::decision(&chat.draft)
-                .ok_or("Answer yes, ja, no or nei.")?;
+                .ok_or(shepr_api::schema::master::DECISION_WARNING)?;
             if chat.decision_revision != Some(chat.end) {
                 return Err("The proposal changed. Clear the draft and answer again.".into());
             }
@@ -1020,8 +1021,14 @@ mod tests {
         let stopped = ApiError::new(ApiErrorCode::ServerUnavailable, "stopped");
         assert!(uncertain(stopped.clone()));
         assert!(!uncertain(stopped.refused()));
-        assert!(uncertain(ApiError::new(ApiErrorCode::InvalidRequest, "no stage")));
-        assert!(!uncertain(ApiError::new(ApiErrorCode::EndpointBusy, "full")));
+        assert!(uncertain(ApiError::new(
+            ApiErrorCode::InvalidRequest,
+            "no stage"
+        )));
+        assert!(!uncertain(ApiError::new(
+            ApiErrorCode::EndpointBusy,
+            "full"
+        )));
         // A lost reply closes the channel, and the server may have acted.
         assert!(SendError::from(ApiClientError::EmptyResponse).uncertain());
         let timeout = std::io::Error::from(std::io::ErrorKind::TimedOut);

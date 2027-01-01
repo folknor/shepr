@@ -40,13 +40,11 @@ mod tests {
             .test_set_workspaces(vec![Workspace::test_new("one")]);
         let pane_id = app.state.ws(0).tree().root();
         let terminal = app.state.terminal_mut(pane_id);
-        terminal
-            .ownership_mut()
-            .observe_screen_at(
-                Some(Agent::Claude),
-                shepr_detect::Detection::Working,
-                std::time::Instant::now(),
-            );
+        terminal.ownership_mut().observe_screen_at(
+            Some(Agent::Claude),
+            shepr_detect::Detection::Working,
+            std::time::Instant::now(),
+        );
         let runtime = shepr_mux::pane::PaneRuntime::test_with_screen_bytes(80, 24, b"");
         runtime.test_process_pty_bytes("\x1b]0;⠋ 修复\u{1F642}标题\x07".as_bytes());
         app.terminal_runtimes.insert(pane_id, runtime);

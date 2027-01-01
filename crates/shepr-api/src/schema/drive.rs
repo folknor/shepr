@@ -141,6 +141,15 @@ pub enum DriveTransport {
     QueueSucceeded,
 }
 
+impl DriveTransport {
+    /// Nothing was handed over, so waiting for a receipt is pointless. Only a
+    /// missing program proves it: `SpawnFailed` can also be reported after
+    /// the child exists, and every other failure follows a possible handoff.
+    pub const fn never_started(self) -> bool {
+        matches!(self, Self::SpawnMissing)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DriveLaunch {

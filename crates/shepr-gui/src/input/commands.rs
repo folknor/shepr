@@ -1,5 +1,6 @@
 use super::*;
 use shepr_client::LocationTarget;
+use shepr_config::SpeechDestination;
 
 // Action, label and whether a spoken phrase may invoke the command.
 pub(crate) const TRANSCRIPT: &[(W, &str, bool)] = &[
@@ -95,7 +96,9 @@ impl Desktop {
             W::Commands if self.display.destination().is_none_or(|d| d.terminal) => {
                 self.open_commands(cx);
             }
-            W::Interrupt | W::InterruptMaster | W::InterruptAgent => self.interrupt_work(name.name(), cx),
+            W::Interrupt | W::InterruptMaster | W::InterruptAgent => {
+                self.interrupt_work(name.name(), cx);
+            }
             W::Master => self.show_master(!self.master.open, cx),
             W::Picture => self.save_picture(window, cx),
             W::Builds => self.toggle_builds(cx),
@@ -137,8 +140,10 @@ impl Desktop {
             }
             W::Language => self.switch_language(cx),
             W::Microphone => self.microphones(cx),
-            W::Speech | W::ToggleSpeech => self.toggle_speech(false, cx),
-            W::SpeechMaster | W::ToggleSpeechMaster => self.toggle_speech(true, cx),
+            W::Speech | W::ToggleSpeech => self.toggle_speech(SpeechDestination::Here, cx),
+            W::SpeechMaster | W::ToggleSpeechMaster => {
+                self.toggle_speech(SpeechDestination::Master, cx);
+            }
             W::NextMachine | W::Attention => {
                 let nav = &self.display.nav;
                 let action = if name == W::Attention {
@@ -188,6 +193,9 @@ mod tests {
                 }
             }
         }
-        assert!(listed.is_empty(), "duplicate or unexpected commands {listed:?}");
+        assert!(
+            listed.is_empty(),
+            "duplicate or unexpected commands {listed:?}"
+        );
     }
 }

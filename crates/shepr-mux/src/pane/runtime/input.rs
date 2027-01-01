@@ -24,7 +24,7 @@ impl PaneRuntime {
         key: TerminalKey,
         modes: Option<shepr_vt::InputModes>,
     ) -> KeyEncoding {
-        let modes = modes.map(PaneTerminal::key_encode_modes).unwrap_or_default();
+        let modes = modes.map_or_else(Default::default, PaneTerminal::key_encode_modes);
         shepr_term::key::encode_terminal_key(key, modes)
     }
 
@@ -82,7 +82,8 @@ impl PaneRuntime {
             crossterm::event::KeyCode::Esc,
             crossterm::event::KeyModifiers::NONE,
         );
-        let KeyEncoding::Bytes(bytes) = Self::encode_terminal_key(escape, self.read().input_modes())
+        let KeyEncoding::Bytes(bytes) =
+            Self::encode_terminal_key(escape, self.read().input_modes())
         else {
             return Ok(false);
         };
@@ -109,7 +110,8 @@ impl PaneRuntime {
             crossterm::event::KeyCode::Enter,
             crossterm::event::KeyModifiers::NONE,
         );
-        let KeyEncoding::Bytes(suffix) = Self::encode_terminal_key(enter, self.read().input_modes())
+        let KeyEncoding::Bytes(suffix) =
+            Self::encode_terminal_key(enter, self.read().input_modes())
         else {
             return self.try_send_bytes(payload);
         };

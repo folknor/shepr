@@ -5,7 +5,11 @@ use std::time::Instant;
 // Modifier events bypass keyboard routing. Filter the binding before both
 // the initial press and a Shift retarget. A background wake has its own
 // rules for a covered Master.
-fn hold_binding(owner: Owner, picking: bool, binding: Option<bool>) -> Option<bool> {
+fn hold_binding(
+    owner: Owner,
+    picking: bool,
+    binding: Option<SpeechDestination>,
+) -> Option<SpeechDestination> {
     binding.filter(|_| !owner.covers() && !picking)
 }
 
@@ -21,9 +25,13 @@ impl Desktop {
         }
     }
 
-    pub(crate) fn toggle_speech(&mut self, master: bool, cx: &mut Context<'_, Self>) {
+    pub(crate) fn toggle_speech(
+        &mut self,
+        destination: SpeechDestination,
+        cx: &mut Context<'_, Self>,
+    ) {
         if self.voice.can_start() {
-            self.start_voice(master, false, cx);
+            self.start_voice(destination, false, cx);
         } else if self
             .voice
             .recording
@@ -35,8 +43,8 @@ impl Desktop {
     }
 
     // Stay out of sight until the press has lasted long enough to be a hold.
-    fn start_hold(&mut self, master: bool, cx: &mut Context<'_, Self>) {
-        self.start_voice(master, true, cx);
+    fn start_hold(&mut self, destination: SpeechDestination, cx: &mut Context<'_, Self>) {
+        self.start_voice(destination, true, cx);
         let Some(r) = self.voice.recording.as_mut() else {
             return;
         };
@@ -99,9 +107,8 @@ impl Desktop {
             .nav
             .bindings
             .as_ref()
-            .and_then(|keys| keys.modifier_speech(m.shift))
-            .map(|target| target == shepr_config::SpeechDestination::Master);
-        let master = hold_binding(self.input_owner(), self.voice.picking(), binding);
+            .and_then(|keys| keys.modifier_speech(m.shift));
+        let binding = hold_binding(self.input_owner(), self.voice.picking(), binding);
         let hands_free = self
             .voice
             .recording
@@ -110,18 +117,18 @@ impl Desktop {
         match self
             .voice
             .gesture
-            .changed(m, master, hands_free, Instant::now())
+            .changed(m, binding, hands_free, Instant::now())
         {
             Edge::None => return,
-            Edge::Start(master) => {
-                if !self.voice.can_start() || self.checked_destination(master).is_none() {
+            Edge::Start(destination) => {
+                if !self.voice.can_start() || self.checked_destination(destination).is_none() {
                     self.voice.gesture.interrupt();
                     return;
                 }
-                self.start_hold(master, cx);
+                self.start_hold(destination, cx);
             }
-            Edge::Retarget(master) => {
-                let target = self.checked_destination(master);
+            Edge::Retarget(destination) => {
+                let target = self.checked_destination(destination);
                 let route = target.as_ref().and_then(|t| self.route(t));
                 let recording = self.voice.recording.as_mut();
                 let restart =
@@ -130,7 +137,7 @@ impl Desktop {
                     && let Some(r) = recording
                     && !restart
                 {
-                    r.master_key = master;
+                    r.destination = destination;
                     r.target = target;
                 } else {
                     self.abandon_hold();
@@ -139,7 +146,7 @@ impl Desktop {
                     // the sound between Alt and Shift is lost, and a plain Alt
                     // press keeps its names from the first word.
                     if restart {
-                        self.start_hold(master, cx);
+                        self.start_hold(destination, cx);
                     }
                 }
             }
@@ -162,7 +169,7 @@ mod tests {
 
     #[test]
     fn a_cover_withholds_both_modifier_bindings() {
-        for binding in [Some(true), Some(false)] {
+        for binding in [SpeechDestination::Master, SpeechDestination::Here].map(Some) {
             for owner in [
                 Owner::Settings,
                 Owner::Prompt,

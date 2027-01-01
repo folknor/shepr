@@ -1632,7 +1632,11 @@ mod tests {
             let mut full_diff = Vec::new();
             blit_frame_to(&mut full_diff, &expected, Some(&previous));
             let mut patch = Vec::new();
-            assert!(encoder.present_patch(&mut patch, &rows, None).expect("patch"));
+            assert!(
+                encoder
+                    .present_patch(&mut patch, &rows, None)
+                    .expect("patch")
+            );
             assert_eq!(patch, full_diff);
             assert!(encoder.is_current(&expected));
         }

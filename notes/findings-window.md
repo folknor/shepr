@@ -191,12 +191,6 @@ Move draft, caret, anchor, decision binding and history into a real draft editor
 
 - **Recovery copy and history each have limits with different lifetimes.** master/editor.rs History::push bounds snapshots, but replace accepts a clipboard or IME string of any size, and snapshots clone the whole active draft before trimming. oversized_paste_can_be_shortened_and_sent explicitly requires editing over the send limit. Keep that behavior with a distinct working-memory bound and refusal before replacing the selection. Chat::recover in master/mod.rs also prepends to existing typing. Test a large paste, a recovery merge and undo memory. master/view.rs expanded report indices survive page eviction, since navigation/mod.rs evicts cached answers only. They can grow with visited history until clear_page or a changed live start. Tie purely page-local display state to eviction or document its lifetime.
 
-## WIN-051 - Transcript times are ambiguous local times
-
-**Hygiene hunt, window.**
-
-- **Displayed time comes from ambient local settings.** master/view.rs local_time calls TimeZone::system for each conversion and suppresses unrepresentable timestamps. navigation/rail.rs separately formats previews without offset, while the full time tooltip includes it. A remote server's events can display as a different local day and repeated daylight-saving hours can be ambiguous. This may be the desired local display. Inject a display zone and shared formatter, test a repeated hour and an out-of-range epoch, and specify the convention in the guide.
-
 ## WIN-052 - Window commands are matched as strings in several tables
 
 **Hygiene hunt, window.**
@@ -301,13 +295,6 @@ Move pane arrival to the visit controller described above. Move shared native pr
 **Design hunt, window.**
 
 session.rs drive also multiplexes three request maps with bare u64 keys. Master allocates a local counter and retains WindowTarget, names and interrupts use caller ids and keep only senders. Only Master prunes on target loss. The hub already checks connection and request identity. Keep those checks. Give the bridge typed pending requests with target and cancellation, distinguish failure before dispatch from a lost answer, and let the bridge own completion on disconnect. I did not find a demonstrated cross-map collision.
-
-## WIN-100 - A command menu row can look available and do nothing
-
-`Desktop::disabled` in crates/shepr-gui/src/menus/mod.rs judges a row by the
-displayed destination, while opening the menu and running a row also require that
-destination to have the focus. Rows that run a shell command look available even
-with no destination at all. Found by reading, not observed.
 
 # How each report spells its paths
 

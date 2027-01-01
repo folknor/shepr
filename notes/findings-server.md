@@ -111,23 +111,6 @@ both loop comparisons. I did not establish a stale mouse mode on screen.
   that existing workspaces survive an automatic creation request.
   Reachability here is source reasoning, not a compiler dead-code result.
 
-## SRV-030 - Decoded surfaces are not checked for duplicate panes
-
-**Hygiene hunt, server-core.**
-
-* The protocol bounds sequences and validates FrameData shape and
-  hyperlink indices, but a full PaneSurfaceFrame can still contain
-  duplicate pane ids, invalid hit rectangles or multiple focus flags.
-  Decoder::decode validates the frame, not these relations. In
-  SurfaceBaseline::check each listed patch pane only needs some match
-  and apply_admitted_patch writes the first matching pane for each
-  update. Duplicate patches can overwrite one another. Validate unique
-  identities, focus and coordinate spaces on topology admission and
-  unique patch membership before mutation. Account for pane-local restore
-  buttons and intentionally clipped panes. Use malformed fixtures and
-  assert that rejected updates preserve the last baseline. No claim
-  that the current renderer emits these malformed values.
-
 ## SRV-031 - Render state pairs messages, panes and baselines by hand
 
 **Hygiene hunt, server-core.**
@@ -207,53 +190,6 @@ server baseline after each successful delivery.
   or patch snapshot and check the same certificate at both boundaries.
   Inject redraw and a complete sync interval between collection and
   publication. Avoid extending core locks through serialization.
-
-## SRV-033 - Changed rows are cut differently by two paths
-
-**Hygiene hunt, server-core.**
-
-* shepr-surface/delta.rs changed_rows cuts exactly the differing run
-  and gives up past half the grid. retained_surface.rs append_changed_rows
-  includes one extra following cell and uses only the span cap. The
-  same dirty row can produce different boundaries, and retained dense
-  updates do not use the size choice in delta::message. The half-grid
-  threshold escapes the numeric-const rules in brokkr.toml. Another
-  estimate, shepr-surface/limits.rs MIN_ENCODED_CELL_BYTES = 5, rests
-  on the positional cell format in protocol/frame.rs and intentionally
-  undercounts style. Share a row planner, name any path-specific density
-  policy in limits and have the codec own or test the encoded lower
-  bound. Differential tests should include wide glyph repairs, alternating
-  changes around the cap and metadata-only updates. Different byte
-  counts alone do not establish a display defect.
-
-**Design hunt, server-core.**
-
-A separate discrepancy concerns span ends. server/headless/retained_surface.rs::
-append_changed_rows always sends one following cell after a changed run
-for width transitions. shepr-surface/delta.rs::changed_rows ends at the last
-difference. shepr-termio/blit.rs::paint_row_cells already uses previous and
-next widths and can restore an omitted neighbor from the frame. The retained
-path can therefore send more cells and mark more damage for the same grid.
-I found no proof of a visible glyph error. Make the wire rule logical cell
-differences in a shared row iterator, with any extra repaint owned by the
-painter that knows host widths. Before removing padding, compare TUI and
-native output for both width directions, clipped pairs, neighboring links
-and column boundaries. Preserve pane_row normalization on a whole recut row.
-
-## SRV-034 - Render fallbacks lose their reason and client
-
-**Hygiene hunt, server-core.**
-
-* headless/retained_surface.rs records only the first fallback reason
-  with get_or_insert, then report_retained_surface_fallback logs that
-  reason and a repeated flag without client or source. The set of
-  reasons is bounded. Full render's result.ok() in headless/render.rs
-  loses even the difference between normal synchronization, poisoned
-  core and Unrepresentable. The latter would be owed again indefinitely
-  if the grid guard regressed. Preserve typed deferral, park ordinary
-  synchronization until a wake, attribute unexpected failure once with
-  client and pane and refuse an impossible target. Use the existing
-  SurfaceBoundary test seam to check retry and diagnostics.
 
 ## SRV-035 - Related surface limits are independent literals
 

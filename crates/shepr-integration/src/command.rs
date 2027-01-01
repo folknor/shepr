@@ -1,6 +1,9 @@
+use std::path::{Path, PathBuf};
+
 use super::env::CommandDirectory;
 use shepr_agent::IntegrationTarget as Target;
 use shepr_core::env::ConfigRoot;
+use shepr_core::shell_quote;
 
 /// Both the status line and the event hooks select on the executing host.
 /// Check HOME only for a default or tilde. Never reinterpret a relative HOME
@@ -29,6 +32,15 @@ esac"#
 }
 
 impl CommandDirectory {
+    fn default_under_home(&self) -> PathBuf {
+        let root = PathBuf::from(self.fallback);
+        if self.target == Target::Devin {
+            root.join("devin")
+        } else {
+            root
+        }
+    }
+
     fn directory_setup(&self) -> String {
         let fallback = format!("$HOME/{}", self.fallback);
         let root = match self.variable {
@@ -78,14 +90,145 @@ pub(crate) fn hook_command(target: Target, action: Option<&str>) -> String {
     directory_command(&directory, action)
 }
 
+/// Runs the reporter, after a setup that left its directory in `hook_dir`.
+const RUN_REPORTER: &str = "; exec sh \"$hook_dir/";
+
 fn execute_hook(directory: &CommandDirectory, action: Option<&str>, setup: &str) -> String {
     let relative_path = super::registry::primary_asset_path(directory.target).join("/");
-    let mut command = format!(r#"{setup}; exec sh "$hook_dir/{relative_path}""#);
+    let mut command = format!(r#"{setup}{RUN_REPORTER}{relative_path}""#);
     if let Some(action) = action {
         command.push(' ');
-        command.push_str(&shepr_core::shell_quote::quote(action));
+        command.push_str(&shell_quote::quote(action));
     }
     command
+}
+
+/// Whether a shepr build wrote `command` to register `target`'s reporter.
+///
+/// The text of a registration changes between builds: the directory setup, the
+/// reporter's file name and all of the embedded drive code have. An installer
+/// that knows only its own text adds a second live hook beside the older one,
+/// and there is no uninstall command to clear it. So the proof is what the
+/// command does, never its exact text. It is one of:
+///
+/// - a shell text that only selects `hook_dir` and then runs this target's
+///   reporter there, with at most an action word
+/// - `sh` with the quoted absolute path of this target's reporter under the
+///   agent's default directory, which installers wrote before commands
+///   resolved the directory themselves
+/// - the drive marker on a single `exec` whose arguments are quoted words
+///
+/// Anything more in the command is the user's, and then the whole command is
+/// left alone. A change to the generated text has to stay within these forms
+/// or add one; older installs must keep matching.
+pub(super) fn is_own_command(target: Target, command: &str) -> bool {
+    if let Some(drive) = command.strip_prefix(super::CLAUDE_DRIVE_MARKER) {
+        return target == Target::Claude
+            && drive
+                .strip_prefix("exec ")
+                .is_some_and(|arguments| quoted_words(arguments).is_some());
+    }
+    let Ok(directory) = CommandDirectory::new(target) else {
+        return false;
+    };
+    let current: PathBuf = super::registry::primary_asset_path(target).iter().collect();
+    // Every shell reporter once had the basename that only Claude's keeps.
+    let scripts = [
+        current.with_file_name(super::CLAUDE_HOOK_INSTALL_NAME),
+        current,
+    ];
+    if let Some((setup, run)) = command.rsplit_once(RUN_REPORTER) {
+        return run.split_once('"').is_some_and(|(script, action)| {
+            scripts.iter().any(|own| own == Path::new(script))
+                && (action.is_empty()
+                    || action
+                        .strip_prefix(' ')
+                        .is_some_and(shell_quote::is_plain_word))
+                && only_selects_directory(setup)
+        });
+    }
+    if !command.starts_with("sh '") {
+        return false;
+    }
+    let Some(words) = quoted_words(command) else {
+        return false;
+    };
+    let ([_, path] | [_, path, _]) = words.as_slice() else {
+        return false;
+    };
+    let path = Path::new(path);
+    path.is_absolute()
+        && scripts
+            .iter()
+            .any(|own| path.ends_with(directory.default_under_home().join(own)))
+}
+
+/// Whether a shell text does nothing but test values and assign `hook_dir`.
+fn only_selects_directory(setup: &str) -> bool {
+    let mut code = String::new();
+    let mut quoted = false;
+    for part in setup.split('"') {
+        if !quoted {
+            code.push_str(part);
+        } else if part.contains("$(") || part.contains('`') {
+            return false;
+        }
+        quoted = !quoted;
+    }
+    // Each part toggles, so an unclosed quote leaves this false.
+    quoted
+        && code.contains("hook_dir=")
+        && code
+            .split(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '|' | ')'))
+            .filter(|word| !word.is_empty())
+            .all(|word| {
+                matches!(
+                    word,
+                    "hook_dir="
+                        | "if"
+                        | "then"
+                        | "else"
+                        | "fi"
+                        | "case"
+                        | "in"
+                        | "esac"
+                        | "exit"
+                        | "1"
+                        | "["
+                        | "-z"
+                        | "]"
+                        | "/*"
+                        | "*"
+                        | "*[[:space:]]"
+                )
+            })
+}
+
+/// The words of a command spelled only as `shell_quote` spells them. Any
+/// operator, expansion or comment outside single quotes is `None`.
+fn quoted_words(command: &str) -> Option<Vec<String>> {
+    let mut words = vec![String::new()];
+    let mut chars = command.chars();
+    while let Some(ch) = chars.next() {
+        if ch == ' ' {
+            words.push(String::new());
+            continue;
+        }
+        let word = words.last_mut()?;
+        match ch {
+            '\'' => loop {
+                match chars.next()? {
+                    '\'' => break,
+                    literal => word.push(literal),
+                }
+            },
+            '\\' => word.push(chars.next().filter(|escaped| *escaped == '\'')?),
+            '=' => word.push(ch),
+            _ if shell_quote::is_plain_word(ch.encode_utf8(&mut [0; 4])) => word.push(ch),
+            _ => return None,
+        }
+    }
+    Some(words)
 }
 
 #[cfg(test)]
@@ -242,6 +385,79 @@ mod tests {
                 .status()
                 .expect("run sh");
             assert_eq!(status.code(), Some(1));
+        }
+    }
+
+    /// What this build writes must be recognised by the next one, so a new
+    /// shape of command fails here until `is_own_command` knows it.
+    #[test]
+    fn every_command_this_build_writes_is_recognised() {
+        use crate::events::{IntegrationHookAction, hook_events};
+        for target in command_targets() {
+            for event in hook_events(target) {
+                let command = hook_command(target, event.action.map(IntegrationHookAction::as_str));
+                assert!(super::is_own_command(target, &command), "{command}");
+            }
+        }
+        for profile in ["release", "dev"] {
+            let drive = crate::claude_drive_hook(profile);
+            let command = drive[0]["hooks"][0]["command"].as_str().expect("command");
+            assert!(super::is_own_command(IntegrationTarget::Claude, command));
+            assert!(!super::is_own_command(IntegrationTarget::Codex, command));
+        }
+    }
+
+    /// Texts that earlier builds wrote. They are on the owner's machines.
+    #[test]
+    fn registrations_of_earlier_builds_are_recognised() {
+        for (target, command) in [
+            (
+                IntegrationTarget::Claude,
+                r#"hook_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"; case "$hook_dir" in "~") hook_dir="$HOME" ;; "~/"*) hook_dir="$HOME/${hook_dir#\~/}" ;; esac; exec sh "$hook_dir/hooks/shepr-agent-state.sh" session"#,
+            ),
+            (
+                IntegrationTarget::Codex,
+                r#"hook_dir="${CODEX_HOME:-${HOME:?}/.codex}"; case "$hook_dir" in "~") hook_dir="${HOME:?}" ;; "~/"*) hook_dir="${HOME:?}/${hook_dir#\~/}" ;; esac; case "$hook_dir" in /*) ;; *) exit 1 ;; esac; exec sh "$hook_dir/shepr-agent-state.sh" working"#,
+            ),
+            (
+                IntegrationTarget::Devin,
+                r#"hook_dir="${XDG_CONFIG_HOME:-${HOME:?}/.config}/devin"; case "$hook_dir" in /*) ;; *) exit 1 ;; esac; exec sh "$hook_dir/shepr-devin-state.sh" session"#,
+            ),
+            (
+                IntegrationTarget::Copilot,
+                "sh '/home/it'\\''s/.copilot/hooks/shepr-agent-state.sh'",
+            ),
+            (
+                IntegrationTarget::Devin,
+                "sh '/home/other/.config/devin/shepr-agent-state.sh' session",
+            ),
+            (
+                IntegrationTarget::Claude,
+                "# shepr:claude-drive\nexec /usr/bin/python3 -I -c 'an older '\\''drive'\\'' script; with | operators\n' release",
+            ),
+        ] {
+            assert!(super::is_own_command(target, command), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_command_that_does_anything_else_is_the_users() {
+        let target = IntegrationTarget::Claude;
+        let current = hook_command(target, Some("session"));
+        for command in [
+            format!("{current}; echo keep"),
+            format!("echo keep; {current}"),
+            format!("preflight && {current}"),
+            current.replace("hook_dir=\"$HOME", "hook_dir=\"$(mine)$HOME"),
+            current.replace("shepr-agent-state.sh", "mine.sh"),
+            "sh '/home/me/.claude/hooks/shepr-agent-state.sh' session && echo keep".to_owned(),
+            "sh '/owner/shepr-agent-state.sh' session".to_owned(),
+            "sh 'relative/.claude/hooks/shepr-agent-state.sh' session".to_owned(),
+            "# shepr:claude-drive\necho keep".to_owned(),
+            "# shepr:claude-drive\nexec /usr/bin/python3 -c 'x' release; echo keep".to_owned(),
+        ] {
+            assert_ne!(command, current, "test precondition");
+            assert!(!super::is_own_command(target, &command), "{command}");
         }
     }
 }

@@ -1005,7 +1005,10 @@ mod tests {
             let patch = shepr_mux::pane::TerminalDirtyPatch {
                 rows: (0..area.height)
                     .zip(next.frame.cells().chunks(usize::from(area.width)))
-                    .map(|(y, cells)| PatchRow { y, cells: cells.to_vec() })
+                    .map(|(y, cells)| PatchRow {
+                        y,
+                        cells: cells.to_vec(),
+                    })
                     .collect(),
             };
             let retained = changed_rows(&last.frame, area, &patch);

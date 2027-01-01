@@ -187,11 +187,7 @@ fn session_only_report_does_not_create_hook_authority() {
         assert!(!terminal.full_lifecycle_hook_authority_active());
         assert_eq!(terminal.state(), AgentState::Idle);
 
-        terminal.observe_screen_at(
-            Some(agent),
-            Detection::Working,
-            Instant::now(),
-        );
+        terminal.observe_screen_at(Some(agent), Detection::Working, Instant::now());
 
         assert_eq!(terminal.state(), AgentState::Working);
     }
@@ -213,11 +209,7 @@ fn session_only_state_reports_keep_identity_without_owning_state() {
         let mut terminal = test_terminal();
         // clock-io-ok: injected report and detector observation times.
         let now = Instant::now();
-        terminal.observe_screen_at(
-            Some(agent),
-            Detection::Idle { visible: false },
-            now,
-        );
+        terminal.observe_screen_at(Some(agent), Detection::Idle { visible: false }, now);
         let origin = ReportOrigin::official(agent).expect("session-only integration");
         let session_ref = AgentSessionRef::id("current-session").expect("session id");
         let mutation = terminal
@@ -882,7 +874,10 @@ fn omp_reacquires_full_lifecycle_hook_after_process_exit_with_fresh_process_and_
         Some(1000),
         now,
     );
-    terminal.observe_at(Observation::Exit(Agent::Omp), now + Duration::from_millis(1));
+    terminal.observe_at(
+        Observation::Exit(Agent::Omp),
+        now + Duration::from_millis(1),
+    );
 
     let stale = terminal.set_hook_authority_with_session_ref(
         "shepr:omp",
@@ -1150,11 +1145,7 @@ fn detected_working_fallback_is_ignored_under_full_lifecycle_hook_authority() {
 fn detected_working_does_not_hold_against_newer_hook_idle() {
     let now = Instant::now();
     let mut terminal = test_terminal();
-    terminal.observe_screen_at(
-        Some(Agent::Codex),
-        Detection::Working,
-        now,
-    );
+    terminal.observe_screen_at(Some(Agent::Codex), Detection::Working, now);
 
     let change = terminal.set_hook_authority_at(
         "shepr:codex",
@@ -1179,11 +1170,7 @@ fn detected_working_does_not_hold_against_newer_hook_idle() {
 fn repeated_detected_working_does_not_override_newer_hook_blocked() {
     let now = Instant::now();
     let mut terminal = test_terminal();
-    terminal.observe_screen_at(
-        Some(Agent::Codex),
-        Detection::Working,
-        now,
-    );
+    terminal.observe_screen_at(Some(Agent::Codex), Detection::Working, now);
     terminal.set_hook_authority_at(
         "shepr:codex",
         AgentState::Blocked,
@@ -1345,11 +1332,7 @@ fn process_exit_clears_matching_hook_authority_before_reporting_idle() {
 fn stale_visible_screen_signal_does_not_override_newer_hook_authority() {
     let mut terminal = test_terminal();
     let observed = Instant::now();
-    terminal.observe_screen_at(
-        Some(Agent::Codex),
-        Detection::Working,
-        observed,
-    );
+    terminal.observe_screen_at(Some(Agent::Codex), Detection::Working, observed);
     terminal.set_hook_authority_at(
         "shepr:codex",
         AgentState::Working,
@@ -1384,7 +1367,10 @@ fn partial_state_authority_reanchors_sequence_after_process_restart() {
         Some(100),
         observed,
     );
-    terminal.observe_at(Observation::Exit(Agent::Codex), observed + Duration::from_millis(1));
+    terminal.observe_at(
+        Observation::Exit(Agent::Codex),
+        observed + Duration::from_millis(1),
+    );
     terminal.withdraw_detection_at(observed + Duration::from_millis(2));
 
     assert!(
@@ -1420,11 +1406,7 @@ fn partial_state_authority_reanchors_sequence_after_process_restart() {
 fn process_exit_clears_newer_same_agent_hook_authority() {
     let mut terminal = test_terminal();
     let observed = Instant::now();
-    terminal.observe_screen_at(
-        Some(Agent::Codex),
-        Detection::Working,
-        observed,
-    );
+    terminal.observe_screen_at(Some(Agent::Codex), Detection::Working, observed);
     for (seq, reported_at) in [(1, observed), (2, observed + Duration::from_secs(1))] {
         terminal
             .set_hook_authority_at(
@@ -3221,11 +3203,7 @@ fn parked_disposition(terminal: &AgentOwnership) -> Option<UnappliedHookDisposit
 fn a_parked_report_an_exit_consumed_is_no_longer_recorded_as_parked() {
     let mut terminal = test_terminal();
     let t0 = Instant::now();
-    terminal.observe_screen_at(
-        Some(Agent::Kimi),
-        Detection::Idle { visible: false },
-        t0,
-    );
+    terminal.observe_screen_at(Some(Agent::Kimi), Detection::Idle { visible: false }, t0);
     let reported_at = t0 + Duration::from_millis(1);
     let outcome = terminal.report_hook_outcome_at(
         kimi_origin(),
@@ -3254,11 +3232,7 @@ fn a_parked_report_an_exit_consumed_is_no_longer_recorded_as_parked() {
 fn a_report_then_an_older_start_with_the_process_present_promotes_both_at_once() {
     let mut terminal = test_terminal();
     let t0 = Instant::now();
-    terminal.observe_screen_at(
-        Some(Agent::Kimi),
-        Detection::Idle { visible: false },
-        t0,
-    );
+    terminal.observe_screen_at(Some(Agent::Kimi), Detection::Idle { visible: false }, t0);
     assert_eq!(
         terminal.report_hook_outcome_at(
             kimi_origin(),
@@ -3364,7 +3338,11 @@ fn repeated_full_lifecycle_reports_preserve_activation_watermark() {
     );
     let activated_at = terminal.fallback.map(|f| f.observed_at);
     assert_eq!(terminal.fallback_state(), AgentState::Unknown);
-    assert!(!terminal.fallback.is_some_and(|f| f.verdict.visible_blocker()));
+    assert!(
+        !terminal
+            .fallback
+            .is_some_and(|f| f.verdict.visible_blocker())
+    );
     terminal.set_hook_authority_with_session_ref(
         "shepr:pi",
         AgentState::Idle,
@@ -3391,7 +3369,10 @@ fn partial_state_reports_resume_after_same_agent_replacement_presence() {
     let mut terminal = test_terminal();
     let now = Instant::now();
     terminal.set_detected_agent_process_at(Agent::Codex, now);
-    terminal.observe_at(Observation::Exit(Agent::Codex), now + Duration::from_millis(1));
+    terminal.observe_at(
+        Observation::Exit(Agent::Codex),
+        now + Duration::from_millis(1),
+    );
     let session =
         shepr_agent::resume::AgentSessionRef::id("replacement-codex").expect("test session");
     assert_eq!(

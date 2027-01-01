@@ -300,9 +300,7 @@ impl Chat {
             Ok(response) => response.result,
             Err(error) => {
                 let reason = match error {
-                    ApiClientError::ErrorResponse(r)
-                        if r.error.stage == FailureStage::Refused =>
-                    {
+                    ApiClientError::ErrorResponse(r) if r.error.stage == FailureStage::Refused => {
                         Some(r.error.message)
                     }
                     _ => None,

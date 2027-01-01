@@ -1281,9 +1281,20 @@ async fn observer_preserves_desktop_geometry_and_pins_the_runtime() {
             .is_err()
     );
     for text in ["", "\r\n\t\u{3}", "  "] {
-        assert!(request(&mut server, Some(runtime), ObserverAction::Input(words(text))).is_err());
+        assert!(
+            request(
+                &mut server,
+                Some(runtime),
+                ObserverAction::Input(words(text))
+            )
+            .is_err()
+        );
         assert!(server.speak(desktop, &pane_id, &words(text)).is_err());
-        assert!(server.speak(desktop, &pane_id, &Input::Paste(text.into())).is_err());
+        assert!(
+            server
+                .speak(desktop, &pane_id, &Input::Paste(text.into()))
+                .is_err()
+        );
     }
     assert!(input.try_recv().is_err());
     assert!(matches!(

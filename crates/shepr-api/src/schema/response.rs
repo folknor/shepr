@@ -123,3 +123,14 @@ pub enum ResponseResult {
     },
     Ok {},
 }
+
+impl ResponseResult {
+    /// The wire kind alone, for an error about an unexpected result. Never
+    /// print the payload there: it can hold a pane's screen or a conversation.
+    pub fn kind(&self) -> String {
+        serde_json::to_value(self)
+            .ok()
+            .and_then(|value| value["type"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| "unknown".into())
+    }
+}

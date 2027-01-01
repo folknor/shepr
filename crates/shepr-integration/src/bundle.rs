@@ -16,7 +16,7 @@
 //! loader entrypoint is another generated asset with its own small decoder
 //! template. The reporting decoders under `templates/decoders` differ because
 //! the agents' payloads and lifecycles differ, and they spell none of the
-//! envelope.
+//! envelope. [`templates_of`] names each asset's decoder and shell.
 //!
 //! The assets under `assets/` are the generated output, committed because the
 //! bun tests and the server crate's contract tests run them from disk. The
@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::events::IntegrationHookAction;
-use crate::registry::{Kind, ShellHook};
+use crate::registry::Kind;
 use shepr_agent::IntegrationTarget;
 use shepr_core::env::{ChildEnv, EnvVar, SHEPR_ENV_IN_PANE};
 
@@ -47,20 +47,72 @@ fn method_session() -> &'static str {
 
 const SOCKET_WAIT: Duration = crate::limits::HOOK_SOCKET_WAIT;
 
+/// The shell around a Python decoder: its gates and bookkeeping.
+#[derive(Clone, Copy)]
+struct ShellHook {
+    /// A file of agent-specific shell gates, run after the shared ones.
+    gate: Option<&'static str>,
+    /// Whether the shell stamps the report's seq when the hook starts.
+    early_seq: bool,
+    /// Whether exits print an empty JSON object, as the agent expects.
+    empty_object: bool,
+}
+
+const fn shell(
+    gate: Option<&'static str>,
+    early_seq: bool,
+    empty_object: bool,
+) -> Option<ShellHook> {
+    Some(ShellHook {
+        gate,
+        early_seq,
+        empty_object,
+    })
+}
+
+/// The decoder template of each bundled asset, and the shell of a shell hook.
+/// The registry says which assets there are and how each kind delivers.
+fn templates_of(asset: &str) -> (&'static str, Option<ShellHook>) {
+    match asset {
+        "pi/shepr-agent-state.ts" => ("pi.ts", None),
+        "omp/shepr-agent-state.ts" => ("omp.ts", None),
+        "claude/shepr-agent-state.sh" => ("claude.py", shell(Some("claude.gate.sh"), false, false)),
+        "codex/shepr-agent-state.sh" => ("codex.py", shell(None, true, false)),
+        "copilot/shepr-agent-state.sh" => ("copilot.py", shell(None, false, false)),
+        "devin/shepr-agent-state.sh" => ("devin.py", shell(None, false, false)),
+        "droid/shepr-agent-state.sh" => ("droid.py", shell(None, false, false)),
+        "kimi/shepr-agent-state.sh" => ("kimi.py", shell(None, true, false)),
+        "opencode/shepr-agent-state.js" => ("opencode.js", None),
+        "opencode/shepr-tui-session.js" => ("opencode_tui.js", None),
+        "opencode/tui.js" => ("opencode_tui_entry.js", None),
+        "kilo/shepr-agent-state.js" => ("kilo.js", None),
+        "cursor/shepr-agent-state.sh" => ("cursor.py", shell(None, false, false)),
+        "mastracode/shepr-agent-state.sh" => ("mastracode.py", shell(None, true, false)),
+        "antigravity_cli/shepr-agent-state.sh" => ("antigravity_cli.py", shell(None, false, true)),
+        "grok/shepr-agent-state.sh" => ("grok.py", shell(None, false, false)),
+        _ => panic!("{asset} names no decoder template"),
+    }
+}
+
 #[derive(Clone, Copy)]
 struct AssetSpec {
     target: IntegrationTarget,
     asset: &'static str,
     decoder: &'static str,
+    hook: Option<ShellHook>,
     kind: Kind,
 }
 
 fn specs() -> impl Iterator<Item = AssetSpec> {
-    crate::bundled_reporters().map(|(target, reporter)| AssetSpec {
-        target,
-        asset: reporter.asset,
-        decoder: reporter.decoder,
-        kind: reporter.kind,
+    crate::bundled_reporters().map(|(target, reporter)| {
+        let (decoder, hook) = templates_of(reporter.asset);
+        AssetSpec {
+            target,
+            asset: reporter.asset,
+            decoder,
+            hook,
+            kind: reporter.kind,
+        }
     })
 }
 
@@ -313,7 +365,7 @@ fn render_shell(spec: &AssetSpec, hook: ShellHook) -> String {
 
 fn render(spec: &AssetSpec) -> String {
     let text = match spec.kind {
-        Kind::Python3Shell { hook } => render_shell(spec, hook),
+        Kind::Python3Shell => render_shell(spec, spec.hook.expect("a shell hook names its shell")),
         Kind::Plugin(_) => format!(
             "{}\n{}{}{}",
             js_header(),
@@ -375,9 +427,8 @@ fn opencode_v2_tui_entrypoint_is_managed_generated_asset() {
 #[test]
 #[ignore = "emits asset JSON for scripts/regenerate_bundled_assets.py"]
 fn emit_bundled_assets() {
-    let assets: std::collections::BTreeMap<&str, String> = specs()
-        .map(|spec| (spec.asset, render(&spec)))
-        .collect();
+    let assets: std::collections::BTreeMap<&str, String> =
+        specs().map(|spec| (spec.asset, render(&spec))).collect();
     println!(
         "SHEPR_BUNDLED_ASSETS={}",
         serde_json::to_string(&assets).expect("generated assets serialize")
@@ -536,7 +587,9 @@ fn hook_assets_share_one_envelope() {
             "{name} does not report its descriptor source"
         );
         let wait = match spec.kind {
-            Kind::Python3Shell { .. } => format!("SOCKET_WAIT_SECONDS = {}\n", SOCKET_WAIT.as_secs_f64()),
+            Kind::Python3Shell => {
+                format!("SOCKET_WAIT_SECONDS = {}\n", SOCKET_WAIT.as_secs_f64())
+            }
             Kind::Plugin(_) | Kind::Tui(_) | Kind::Extension(_) => {
                 format!("SOCKET_WAIT_MS = {};\n", SOCKET_WAIT.as_millis())
             }

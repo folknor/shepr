@@ -234,6 +234,7 @@ pub(super) fn install(
                 "{}",
                 |content, path| {
                     super::json_edit::install_block(
+                        target,
                         content,
                         path,
                         ANTIGRAVITY_CLI_HOOK_BLOCK_NAME,
@@ -325,6 +326,7 @@ fn prepare_json(
 ) -> InstallResult<ConfigEdit> {
     ConfigEdit::prepare(path, paths, "{}", |content, path| {
         super::json_edit::install_json(
+            target,
             content,
             path,
             root,

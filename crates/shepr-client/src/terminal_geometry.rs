@@ -413,12 +413,11 @@ mod tests {
     fn missing_pixel_geometry_keeps_a_valid_terminal_grid() {
         let reported_cell_size = AtomicCellSize::new();
         // The ioctl answers with a grid but no pixel extent, as many terminals do.
-        let snapshot = current_host_geometry_with(
-            &reported_cell_size,
-            CellReport::new(9, 18),
-            || Ok(window(80, 24, 0, 0)),
-        )
-        .expect("grid geometry remains valid without pixel dimensions");
+        let snapshot =
+            current_host_geometry_with(&reported_cell_size, CellReport::new(9, 18), || {
+                Ok(window(80, 24, 0, 0))
+            })
+            .expect("grid geometry remains valid without pixel dimensions");
 
         assert_eq!(
             snapshot.geometry,
@@ -431,12 +430,11 @@ mod tests {
     fn an_exact_ioctl_geometry_wins_over_reported_and_previous_cell_sizes() {
         let reported_cell_size = AtomicCellSize::new();
         reported_cell_size.store(CellReport::new(11, 22));
-        let snapshot = current_host_geometry_with(
-            &reported_cell_size,
-            CellReport::new(12, 24),
-            || Ok(window(80, 24, 800, 480)),
-        )
-        .expect("exact geometry");
+        let snapshot =
+            current_host_geometry_with(&reported_cell_size, CellReport::new(12, 24), || {
+                Ok(window(80, 24, 800, 480))
+            })
+            .expect("exact geometry");
 
         assert_eq!(
             snapshot.geometry,

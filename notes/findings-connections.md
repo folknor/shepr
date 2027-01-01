@@ -91,19 +91,6 @@ cannot print it into the preamble, and there is no other channel to the client.
   a supplied acceptance predicate, leaving resumability to the caller. Test the same
   rejected-only and mixed lists in both modes.
 
-## NET-031 - Discovery's candidate count and command budget are hand-counted
-
-**Hygiene hunt, client-remote.**
-
-- **The number of candidates and the command budget are hand-counted.** R/limits.rs sets
-  MAX_REMOTE_EXECUTABLE_CANDIDATES to 3 and SSH_OPERATOR_MAX_RESOLUTION_COMMANDS to 1 + 2 + that
-  count. R/discovery.rs emits two paths in shell and truncates the combined list. Adding another
-  path can silently discard it. Existing tests pin 3, 6 and truncation. Derive script generation
-  and bounds from one ordered description of searches and test all distinct successful
-  emissions. Bound parsing before accumulating all lines and quadratic deduplication. The 1 MiB
-  stdout tail bounds bytes, but many tiny distinct absolute paths can make the work enormous
-  before truncate.
-
 ## NET-033 - Two labels for one target act independently
 
 **Hygiene hunt, client-remote.**
@@ -338,25 +325,11 @@ cannot print it into the preamble, and there is no other channel to the client.
   a_stderr_pipe_held_by_a_background_process_does_not_block_the_result has to wait the real
   drain grace. Supply a private timing policy to runner and bridge tests.
 
-## NET-063 - Machine-readable SSH output is captured as a diagnostic tail
-
-**Design hunt, client-remote.**
-
-Two other boundaries matter here.
-
-- PipeCapture::spawn_tail is appropriate for diagnostics. R/process.rs also uses it for machine-readable stdout. R/limits.rs caps that at 1 MiB. Overflow silently drops the front including the output marker. normalize_remote_stdout can then report a missing marker for a successful command. Separate bounded complete output with an explicit overflow outcome from diagnostic tails. I did not establish which current drive responses reach that limit.
-
 ## NET-066 - Opening a connection takes independent stream, policy and guidance
 
 **Design hunt, client-remote.**
 
 - High confidence. C/attach.rs and E/supervisor.rs turn ServerAddress into a PathBuf and separately rendered mismatch guidance. E/connection_io.rs attach_endpoint_stream accepts a stream, policy, optional guidance and optional SSH owner independently. supervisor.rs establish even dismantles EndpointLink to do it. Move a local ServerAddress or owned SSH connection into one opening type that derives the stream, policy, guidance and end classification. Keep the foreground local active hello distinct from an inactive background hello. This removes combinations such as a machine using local mismatch guidance.
-
-## NET-067 - Sibling versions are split and reassembled
-
-**Design hunt, client-remote.**
-
-- High confidence. L/invocation.rs parse_server_version_line parses a BuildVersion, splits it into a tuple and L/local_server.rs sibling_server_status reassembles it. Return BuildVersion directly. Move sibling discovery and the bounded version child out of local_server.rs into an installation module. Keep the launch lock, transition policy and daemon ownership together. Installation inspection is also used when no launch is requested.
 
 # How each report spells its paths
 

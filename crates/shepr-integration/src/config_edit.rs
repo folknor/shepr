@@ -8,7 +8,7 @@ use toml_edit::{DocumentMut, Item, Table, Value as TomlValue};
 use crate::limits::TOML_BASIC_STRING_DELIMITER_BYTES;
 use shepr_agent::IntegrationTarget as Target;
 
-use super::command::hook_command;
+use super::command::{hook_command, is_own_command};
 use super::{KIMI_CONFIG_BLOCK_BEGIN, KIMI_CONFIG_BLOCK_END};
 
 pub(crate) fn ensure_command_hook(
@@ -206,8 +206,10 @@ pub(super) fn build_kimi_config_with_timeout(
     let separator = kimi_line_ending(content);
     let block = kimi_integration_block(timeout).replace('\n', separator);
     let expected = parse_kimi(&block)?;
-    let commands = kimi_commands(&expected).collect::<Vec<_>>();
-    if kimi_commands(&parse_kimi(&unmarked_content)?).any(|command| commands.contains(&command)) {
+    let own = |command: &str| is_own_command(Target::Kimi, command);
+    // No build registers outside its block, so somebody moved this one. Only
+    // the marked block is safe to rewrite without reformatting user TOML.
+    if kimi_commands(&parse_kimi(&unmarked_content)?).any(own) {
         return Err(InstallError::managed_block_conflict(
             "kimi config.toml registers the shepr hook outside its managed block; remove that hook and retry",
         ));
@@ -217,7 +219,7 @@ pub(super) fn build_kimi_config_with_timeout(
         // A marker in the middle of a user hook can leave its command
         // at the root when the marked text is parsed on its own.
         if previous.get("command").is_some()
-            || kimi_commands(&previous).any(|command| !commands.contains(&command))
+            || kimi_commands(&previous).any(|command| !own(command))
         {
             return Err(InstallError::managed_block_conflict(
                 "unrecognised command inside the shepr Kimi block",
@@ -469,11 +471,8 @@ mod tests {
 
     #[test]
     fn kimi_status_accepts_crlf_managed_block() {
-        let config = build_kimi_config_with_timeout(
-            "user = true\n\n",
-            super::super::HOOK_TIMEOUT,
-        )
-        .expect("build config");
+        let config = build_kimi_config_with_timeout("user = true\n\n", super::super::HOOK_TIMEOUT)
+            .expect("build config");
         // The whole file as a CRLF editor would save it.
         let crlf = config.replace('\n', "\r\n");
 
@@ -490,9 +489,8 @@ mod tests {
              {KIMI_CONFIG_BLOCK_END}\r\n\r\n\r\n"
         );
 
-        let updated =
-            build_kimi_config_with_timeout(&original, super::super::HOOK_TIMEOUT)
-                .expect("update Kimi config");
+        let updated = build_kimi_config_with_timeout(&original, super::super::HOOK_TIMEOUT)
+            .expect("update Kimi config");
 
         assert!(updated.starts_with(&format!("user = true\r\n\r\n{KIMI_CONFIG_BLOCK_BEGIN}\r\n")));
         assert!(updated.ends_with(&format!("{KIMI_CONFIG_BLOCK_END}\r\n\r\n\r\n")));
@@ -505,22 +503,34 @@ mod tests {
     }
 
     #[test]
+    fn kimi_block_of_an_older_build_is_replaced() {
+        let older = format!(
+            "user = true\n\n{KIMI_CONFIG_BLOCK_BEGIN}\n[[hooks]]\nevent = \"Stop\"\ncommand = \"sh '/home/me/.kimi-code/hooks/shepr-agent-state.sh' idle\"\n{KIMI_CONFIG_BLOCK_END}\n"
+        );
+        let updated = build_kimi_config_with_hooks(&older).expect("replace the block");
+        assert_eq!(
+            updated,
+            build_kimi_config_with_hooks("user = true\n").expect("fresh install")
+        );
+    }
+
+    #[test]
     fn kimi_markers_do_not_authorise_removing_user_commands() {
         let config = format!(
             "{KIMI_CONFIG_BLOCK_BEGIN}\n[[hooks]]\ncommand = 'keep'\n{KIMI_CONFIG_BLOCK_END}\n"
         );
         let error = build_kimi_config_with_hooks(&config).expect_err("unknown command");
-        assert_eq!(error.kind(), crate::types::InstallErrorKind::ManagedBlockConflict);
+        assert_eq!(
+            error.kind(),
+            crate::types::InstallErrorKind::ManagedBlockConflict
+        );
     }
 
     #[test]
     fn kimi_status_explains_an_unterminated_block() {
         let input = format!("{KIMI_CONFIG_BLOCK_BEGIN}\nuser = true\n");
-        let error = kimi_config_block_with_timeout_is_current(
-            &input,
-            super::super::HOOK_TIMEOUT,
-        )
-        .expect_err("valid TOML with a damaged marker");
+        let error = kimi_config_block_with_timeout_is_current(&input, super::super::HOOK_TIMEOUT)
+            .expect_err("valid TOML with a damaged marker");
         assert_eq!(
             error.kind(),
             crate::types::InstallErrorKind::ManagedBlockConflict

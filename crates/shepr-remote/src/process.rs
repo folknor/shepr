@@ -405,11 +405,18 @@ mod tests {
         let (reader, mut writer) = io::pipe().expect("pipe");
         let marker = Arc::new(AtomicBool::new(false));
         let capture = PipeCapture::spawn(reader, 3, Some(Arc::clone(&marker))).expect("reader");
-        writeln!(writer, "{}", crate::shell_command::REMOTE_OUTPUT_READY_MARKER).expect("marker");
+        writeln!(
+            writer,
+            "{}",
+            crate::shell_command::REMOTE_OUTPUT_READY_MARKER
+        )
+        .expect("marker");
         writer.write_all(&vec![b'x'; 128 * 1024]).expect("drained");
         writer.write_all(b"\n{}").expect("valid JSON tail");
         drop(writer);
-        let error = capture.finish(Duration::from_secs(3)).expect_err("overflow");
+        let error = capture
+            .finish(Duration::from_secs(3))
+            .expect_err("overflow");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("exceeded 3 bytes"));
         assert!(marker.load(Ordering::Acquire));
@@ -421,7 +428,12 @@ mod tests {
         let (reader, mut writer) = io::pipe().expect("pipe");
         let marker = Arc::new(AtomicBool::new(false));
         let capture = PipeCapture::spawn(reader, 3, Some(marker)).expect("reader");
-        writeln!(writer, "{}", crate::shell_command::REMOTE_OUTPUT_READY_MARKER).expect("marker");
+        writeln!(
+            writer,
+            "{}",
+            crate::shell_command::REMOTE_OUTPUT_READY_MARKER
+        )
+        .expect("marker");
         writer.write_all(b"{}").expect("partial reply");
         let error = capture.finish(Duration::ZERO).expect_err("still open");
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);

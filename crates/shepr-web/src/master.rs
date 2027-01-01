@@ -193,24 +193,44 @@ impl<'a> Report<'a> {
 }
 
 fn render(events: &[Event]) -> Vec<Value> {
-    events.iter().map(|event| {
-        let mut card = match event {
-            Event::Answer { text } => json!({"kind":"answer","document":shepr_chat::render(text)}),
-            Event::Running { action } | Event::Approval { action } => {
-                let (description, task) = action.description();
-                let approval = matches!(event, Event::Approval { .. });
-                json!({
-                    "kind":if approval { "approval" } else { "running" },
-                    "voice":approval && voice_allowed(action),
-                    "description":description, "task":task
-                })
-            }
-            Event::Report { output, .. } => json!({"kind":"report","report":Report::new(output)}),
-            _ => json!(event),
-        };
-        card["title"] = json!(event.title());
-        card
-    }).collect()
+    events
+        .iter()
+        .map(|event| {
+            let mut card = match event {
+                Event::Answer { text } => {
+                    json!({"kind":"answer","document":shepr_chat::render(text)})
+                }
+                Event::Running { action } | Event::Approval { action } => {
+                    let (description, task) = action.description();
+                    let approval = matches!(event, Event::Approval { .. });
+                    json!({
+                        "kind":if approval { "approval" } else { "running" },
+                        "voice":approval && voice_allowed(action),
+                        "description":description, "task":task
+                    })
+                }
+                Event::Report { output, .. } => {
+                    json!({"kind":"report","report":Report::new(output)})
+                }
+                _ => json!(event),
+            };
+            card["title"] = json!(event.title());
+            card
+        })
+        .collect()
+}
+
+/// Only the refused stage proves that nothing happened. The code cannot, and
+/// the browser unlocks the draft on this reply.
+fn refusal(error: ApiClientDeadlineError) -> Option<Value> {
+    match error {
+        ApiClientDeadlineError::Request(ApiClientError::ErrorResponse(r))
+            if r.error.stage == shepr_api::error::FailureStage::Refused =>
+        {
+            Some(json!({"type":"error","error":r.error.message}))
+        }
+        _ => None,
+    }
 }
 
 fn poll(
@@ -225,13 +245,9 @@ fn poll(
             conversation,
             runtime,
         }) => (conversation, runtime),
-        // Status is refused only when the conversation cannot be opened, and
-        // the owner has to read why.
-        Err(ApiClientDeadlineError::Request(ApiClientError::ErrorResponse(r)))
-            if r.error.code == shepr_api::error::ApiErrorCode::InvalidRequest =>
-        {
-            return Some(json!({"type":"error","error":r.error.message}));
-        }
+        // A refused Status says why the conversation cannot be read, and the
+        // owner has to see it.
+        Err(error) => return refusal(error),
         _ => return None,
     };
     let end = conversation.revision;
@@ -360,12 +376,8 @@ fn dispatch(follow: &mut Follow, api: &ApiClient, msg: Value, accounts: Vec<Acco
             json!({"type":"accepted","follow":index})
         }
         Err(ApiClientDeadlineError::Connect(_)) => offline(),
-        Err(ApiClientDeadlineError::Request(ApiClientError::ErrorResponse(r)))
-            if r.error.code == shepr_api::error::ApiErrorCode::InvalidRequest =>
-        {
-            json!({"type":"error","error":r.error.message})
-        }
-        _ => json!({"type":"unknown"}),
+        Err(error) => refusal(error).unwrap_or_else(|| json!({"type":"unknown"})),
+        Ok(_) => json!({"type":"unknown"}),
     }
 }
 
@@ -374,14 +386,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_the_refused_stage_releases_an_order() {
+        use shepr_api::error::{ApiError, ApiErrorCode};
+        use shepr_api::schema::ErrorResponse;
+        let reply = |error: ApiError| {
+            refusal(ApiClientDeadlineError::Request(
+                ApiClientError::ErrorResponse(ErrorResponse {
+                    id: None,
+                    error: error.into_body(),
+                }),
+            ))
+        };
+        for code in [
+            ApiErrorCode::InvalidRequest,
+            ApiErrorCode::ServerUnavailable,
+        ] {
+            let error = ApiError::new(code, "reason");
+            assert_eq!(reply(error.clone()), None);
+            assert_eq!(
+                reply(error.refused()),
+                Some(json!({"type":"error","error":"reason"}))
+            );
+        }
+    }
+
+    #[test]
     fn transcript_headings_and_report_evidence() {
-        let action = Action::List { show: false, machine: None };
+        let action = Action::List {
+            show: false,
+            machine: None,
+        };
         let text = String::new();
         let events = [
             (Event::Owner { text: text.clone() }, "You"),
-            (Event::Held { text: text.clone() }, "Waiting for a session choice"),
+            (
+                Event::Held { text: text.clone() },
+                "Waiting for a session choice",
+            ),
             (Event::Answer { text: text.clone() }, "Master"),
-            (Event::Approval { action: action.clone() }, "Approval requested"),
+            (
+                Event::Approval {
+                    action: action.clone(),
+                },
+                "Approval requested",
+            ),
             (Event::Running { action }, "Running"),
             (Event::Advisory { text: text.clone() }, "Notice"),
             (Event::Notice { text: text.clone() }, "Notice"),
@@ -392,7 +440,13 @@ mod tests {
             (Event::Compacted, "Context compacted"),
             (Event::Recovered, "Session recovered"),
             (Event::Denied, "Denied"),
-            (Event::Report { output: Value::Null, started: None }, "Result"),
+            (
+                Event::Report {
+                    output: Value::Null,
+                    started: None,
+                },
+                "Result",
+            ),
         ];
         for (event, title) in events {
             assert_eq!(render(&[event])[0]["title"], title);
@@ -416,31 +470,71 @@ mod tests {
         use shepr_api::schema::master::{BzTool, DeployOperation, LayoutTool};
         let pane_id = "w2:p1".parse().expect("pane");
         for action in [
-            Action::Bz { tool: BzTool::Projects {} },
-            Action::Deployment {
-                operation: DeployOperation::Preview, project: "p".into(), target: "t".into(),
+            Action::Bz {
+                tool: BzTool::Projects {},
             },
-            Action::Layout { tool: LayoutTool::Status },
-            Action::List { show: false, machine: None },
-            Action::Show { machine: "desk".into(), pane_id },
-            Action::Project { machine: "desk".into(), project: "p".into() },
-            Action::Read { machine: "desk".into(), pane_id },
-            Action::Wait { machine: "desk".into(), pane_id, submission: "s".into() },
+            Action::Deployment {
+                operation: DeployOperation::Preview,
+                project: "p".into(),
+                target: "t".into(),
+            },
+            Action::Layout {
+                tool: LayoutTool::Status,
+            },
+            Action::List {
+                show: false,
+                machine: None,
+            },
+            Action::Show {
+                machine: "desk".into(),
+                pane_id,
+            },
+            Action::Project {
+                machine: "desk".into(),
+                project: "p".into(),
+            },
+            Action::Read {
+                machine: "desk".into(),
+                pane_id,
+            },
+            Action::Wait {
+                machine: "desk".into(),
+                pane_id,
+                submission: "s".into(),
+            },
             Action::Start {
-                profile: None, resolved: None, show: false, agent: Default::default(),
-                machine: "desk".into(), project: "p".into(), text: "task".into(),
+                profile: None,
+                resolved: None,
+                show: false,
+                agent: Default::default(),
+                machine: "desk".into(),
+                project: "p".into(),
+                text: "task".into(),
             },
             Action::Prompt {
-                agent: None, directory: "dir".into(), machine: "desk".into(),
-                pane_id, offer: String::new(), text: "task".into(),
+                agent: None,
+                directory: "dir".into(),
+                machine: "desk".into(),
+                pane_id,
+                offer: String::new(),
+                text: "task".into(),
             },
             Action::Publish {
-                project: "p".into(), target: "t".into(), sha: "sha".into(),
-                tree: "tree".into(), steps: "steps".into(), binding: 1,
+                project: "p".into(),
+                target: "t".into(),
+                sha: "sha".into(),
+                tree: "tree".into(),
+                steps: "steps".into(),
+                binding: 1,
             },
         ] {
             let allowed = !matches!(action, Action::Publish { .. });
-            let cards = render(&[Event::Approval { action: action.clone() }, Event::Running { action }]);
+            let cards = render(&[
+                Event::Approval {
+                    action: action.clone(),
+                },
+                Event::Running { action },
+            ]);
             assert_eq!(cards[0]["voice"], allowed);
             assert_eq!(cards[1]["voice"], false);
         }

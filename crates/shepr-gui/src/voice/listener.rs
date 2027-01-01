@@ -45,6 +45,15 @@ fn filename(name: &str, ext: &str) -> bool {
     Path::new(name).file_name().is_some_and(|n| n == name) && name.ends_with(ext)
 }
 impl Choices {
+    /// Where the words after a wake word go.
+    pub(super) fn destination(&self) -> shepr_config::SpeechDestination {
+        if self.pane {
+            shepr_config::SpeechDestination::Here
+        } else {
+            shepr_config::SpeechDestination::Master
+        }
+    }
+
     pub(super) fn load(store: &mut Store) -> Self {
         let (device, english) = preferences::load(store);
         Self::speech(device, english, store, None)
@@ -870,13 +879,13 @@ impl Desktop {
                 return;
             }
             Event::Wake(control, revision) => {
-                let master = !self.voice.choices.pane;
+                let destination = self.voice.choices.destination();
                 let Some(target) = self.wake_destination() else {
                     control.cancel();
                     self.voice.notify_briefly(
                         if self.settings.open {
                             "Wake paused in Settings"
-                        } else if self.master.open && !master {
+                        } else if self.master.open && self.voice.choices.pane {
                             "Wake needs a visible pane"
                         } else {
                             "Wake unavailable. Finish the open dialog or choose a pane."
@@ -907,7 +916,7 @@ impl Desktop {
                     cx.notify();
                     return;
                 }
-                self.begin_voice(master, false, Some((Arc::clone(&control), target)), cx);
+                self.begin_voice(destination, false, Some((Arc::clone(&control), target)), cx);
                 if !self
                     .voice
                     .recording
@@ -986,7 +995,9 @@ impl Desktop {
                 }
                 match action.as_str() {
                     "send" => self.finish_voice(),
-                    name if TRANSCRIPT.iter().any(|c| c.0.name() == name && c.2) && self.master.open => {
+                    name if TRANSCRIPT.iter().any(|c| c.0.name() == name && c.2)
+                        && self.master.open =>
+                    {
                         self.master.navigate_transcript(name, cx);
                     }
                     name => {
