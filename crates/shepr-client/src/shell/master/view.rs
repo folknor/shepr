@@ -126,7 +126,7 @@ impl Chat {
         let mut offset = start;
         let mut col = 0;
         for cluster in line.graphemes(true) {
-            col += display_width(cluster);
+            col += draft_width(cluster);
             if col > draft.col {
                 break;
             }
@@ -239,7 +239,9 @@ impl Chat {
             "Delivery unknown. Do not resend. Check the transcript."
         } else if matches!(route, MasterStatus::Unconfigured | MasterStatus::Offline) {
             advice = match route {
-                MasterStatus::Unconfigured => format!("Configure {HOST} in client.toml for Master."),
+                MasterStatus::Unconfigured => {
+                    format!("Configure {HOST} in client.toml for Master.")
+                }
                 _ => format!("Master offline. Check {HOST} in the machine list."),
             };
             advice.as_str()
@@ -300,7 +302,7 @@ impl Chat {
         b.set_style(Rect::new(0, input_top, cols, input_height), editor);
         let first = draft.row.saturating_sub(usize::from(input_height) - 1);
         for (y, (_, line)) in (input_top..rows - 1).zip(draft.lines.iter().skip(first)) {
-            put_text(b, 2, y, width, line, editor);
+            put_text(b, 2, y, width, &line.replace('\t', TAB), editor);
         }
         if self.draft.is_empty() {
             put_text(
@@ -340,6 +342,14 @@ impl Chat {
     }
 }
 
+/// How the chat draws one tab. A cell cannot hold a tab itself.
+pub(super) const TAB: &str = "    ";
+
+/// The columns one cluster of the draft takes as drawn.
+fn draft_width(cluster: &str) -> u16 {
+    display_width(if cluster == "\t" { TAB } else { cluster })
+}
+
 struct Draft<'a> {
     lines: Vec<(usize, &'a str)>,
     row: usize,
@@ -353,7 +363,7 @@ impl<'a> Draft<'a> {
         let mut start = 0;
         let mut caret = None;
         for (i, cluster) in editor.grapheme_indices(true) {
-            let size = display_width(cluster);
+            let size = draft_width(cluster);
             if column + size > width {
                 lines.push((start, &editor[start..i]));
                 start = i;

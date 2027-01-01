@@ -97,7 +97,11 @@ pub struct Account {
 
 pub(crate) fn fleet_usage<'a>(
     hosts: impl Iterator<
-        Item = (&'a str, &'a shepr_protocol::ClientShellSnapshot, crate::WindowTarget),
+        Item = (
+            &'a str,
+            &'a shepr_protocol::ClientShellSnapshot,
+            crate::WindowTarget,
+        ),
     >,
 ) -> (Vec<Account>, Option<CodexReset>) {
     let mut reset = None;

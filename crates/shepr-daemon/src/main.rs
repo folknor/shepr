@@ -30,7 +30,7 @@ macro_rules! eprintln {
 }
 
 fn main() -> ExitCode {
-    shepr_server::log_panics();
+    shepr_server::log_panics(usize::MAX);
     let mut args = std::env::args_os().skip(1);
     let mode = args.next();
     let master = mode.as_deref() == Some(std::ffi::OsStr::new(shepr_server::claude::MASTER));
@@ -87,7 +87,7 @@ fn usage_error(message: &str) -> ExitCode {
 /// including the detached readiness reporter, which can itself fail to start.
 fn serve(client_spawned: bool) -> ExitCode {
     if client_spawned {
-        cap_panic_reports();
+        shepr_server::log_panics(BOOT_LOG_PANIC_REPORTS);
     }
     let paths = match shepr_paths::AppPaths::resolve_for_server() {
         Ok(paths) => paths,
@@ -98,9 +98,17 @@ fn serve(client_spawned: bool) -> ExitCode {
         Err(diagnostics) => return config_error(&diagnostics),
     };
     let on_ready = move |ready: &ServerReady| {
-        report_ready(client_spawned, ready, shepr_platform::redirect_stderr_to_null);
+        report_ready(
+            client_spawned,
+            ready,
+            shepr_platform::redirect_stderr_to_null,
+        );
     };
-    match run_server(&config, on_ready) {
+    let result = run_server(&config, on_ready);
+    // Without a log file the last severe events, a failed final save among
+    // them, are still on their way to stderr.
+    shepr_platform::logging::drain_server_fallback();
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => report_server_error(&error),
     }
@@ -122,32 +130,6 @@ fn report_ready(
             "could not detach stderr from the boot log"
         );
     }
-}
-
-/// The startup hook already excludes payloads and thread names and limits
-/// the path to 160 characters (at most 640 UTF-8 bytes). Its entire stderr
-/// line fits in 1 KiB. After eight reports, keep logging to the rotating
-/// file without reaching stderr, even if detachment failed.
-fn cap_panic_reports() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let previous = std::panic::take_hook();
-    let remaining = AtomicUsize::new(BOOT_LOG_PANIC_REPORTS);
-    std::panic::set_hook(Box::new(move |info| {
-        if remaining
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-            .is_ok()
-        {
-            previous(info);
-        } else {
-            shepr_platform::structured_log!(
-                ERROR, event = server.panic, outcome = Panicked,
-                thread = ?std::thread::current().id(),
-                location = ?info.location(),
-                "server panic"
-            );
-        }
-    }));
 }
 
 fn exit_with(class: DaemonExit) -> ExitCode {
@@ -235,7 +217,10 @@ mod tests {
         fn exit(&self, _: &Id) {}
 
         fn event(&self, event: &tracing::Event<'_>) {
-            self.0.lock().expect("events").push(*event.metadata().level());
+            self.0
+                .lock()
+                .expect("events")
+                .push(*event.metadata().level());
         }
     }
 
@@ -254,7 +239,10 @@ mod tests {
             let text = String::from_utf8(output.stderr).expect("diagnostics");
             assert!(text.contains(notice));
             assert!(!text.contains("private"));
-            assert_eq!(text.matches("server panic on").count(), BOOT_LOG_PANIC_REPORTS);
+            assert_eq!(
+                text.matches("server panic on").count(),
+                BOOT_LOG_PANIC_REPORTS
+            );
             assert!(text.len() <= (BOOT_LOG_PANIC_REPORTS + 1) * 1024);
         }
     }
@@ -272,8 +260,7 @@ mod tests {
     }
 
     fn exercise_hook(unavailable: bool) {
-        shepr_server::log_panics();
-        cap_panic_reports();
+        shepr_server::log_panics(BOOT_LOG_PANIC_REPORTS);
         let capture = Capture::default();
         let _subscriber = tracing::subscriber::set_default(capture.clone());
         let ready = ServerReady {
@@ -292,9 +279,17 @@ mod tests {
         });
         for _ in 0..32 {
             shepr_platform::structured_log!(
-                WARN, event = logging.install, outcome = Error, "private"
+                WARN,
+                event = logging.install,
+                outcome = Error,
+                "private"
             );
-            assert!(std::panic::catch_unwind(|| panic!("{}", "private".repeat(4096))).is_err());
+            let capture = capture.clone();
+            let worker = std::thread::spawn(move || {
+                let _subscriber = tracing::subscriber::set_default(capture);
+                panic!("{}", "private".repeat(4096));
+            });
+            assert!(worker.join().is_err());
         }
         let events = capture.0.lock().expect("events").clone();
         let count = |level| events.iter().filter(|&&seen| seen == level).count();

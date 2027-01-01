@@ -241,10 +241,8 @@ mod tests {
             ("e\u{301} ", 2),
             ("\u{754c} ", 3),
         ] {
-            let mut terminal = Terminal::new(
-                PaneGeometry::cells_only(32, 4),
-                ScrollbackBudget::new(0),
-            );
+            let mut terminal =
+                Terminal::new(PaneGeometry::cells_only(32, 4), ScrollbackBudget::new(0));
             terminal.write(format!("{prefix}agent").as_bytes());
             let point = |col| Point::new(ScreenRow(0), col);
             let row = terminal

@@ -722,10 +722,10 @@ the TUI takes the terminal; host keys are never accepted automatically. A
 machine that cannot be reached does not stop the client.
 
 For startup login and local restart prompts, run shepr in the foreground
-with stdin and stderr on the same controlling terminal. If shepr cannot
-verify this, it skips the prompts. To approve a local restart, type
-`y` or `yes` and press Enter. An incomplete answer, a line longer than
-64 bytes before Enter or a prompt error leaves the server running.
+with stdin and stderr both on its terminal. Otherwise it skips the prompts,
+leaves the server running and says how to be asked. To approve a local
+restart, type `y` or `yes` and press Enter. An incomplete answer, a line
+longer than 64 bytes before Enter or a prompt error leaves the server running.
 
 The window tries without prompting. Choose Log in to open
 a dialog. Check an unfamiliar host key independently before accepting.

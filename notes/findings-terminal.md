@@ -24,12 +24,6 @@ own path shorthand, listed at the end.
 
 - **Private implementation details are part of the adapter contract.** shepr-vt/src/limits.rs copies 4096 from alacritty_terminal src/term/mod.rs KEYBOARD_MODE_STACK_MAX_DEPTH. CoreHandler mirrors both depths because upstream push_keyboard_mode removes from title_stack on overflow. Existing deep-stack, alternate-screen and RIS tests in shepr-vt/src/tests.rs exercise the workaround. A higher upstream cap or a corrected implementation can leave unnecessarily different pop behaviour. src/rows.rs row_identity relies on retained row allocation addresses, ring recycling and per-call push bounds maintained in handler.rs. src/scan.rs separately follows vte's OSC cancellation, separator counting, DCS and CSI transitions because some actions never reach Handler. Existing chunk-equivalence tests compare the scanner to itself. Keep the pin and make a dependency bump run differential parser tests with split, cancelled and overflowing strings, and row identity tests against a simple labelled history model across purge, resize, sync replay and screen swap. Prefer exposing eviction counts, bounded OSC handling and the missing callbacks in the dependency over maintaining a parallel parser and address tracker. A lint cannot prove these behavioural assumptions.
 
-## TRM-017 - Changing history drops whatever events the call emits
-
-**Hygiene hunt, terminal.**
-
-- **Changing history assumes exactly which events a library call emits.** shepr-vt/src/history.rs HistoryCapacity::set snapshots Effects::queued_len, calls Term::set_options and truncates everything since that length via src/effects.rs. The pinned implementation emits a synthetic title/reset synchronously. Exclusive mutation currently makes this safe, but an additional event would vanish too. Suppress only the expected title notification at the listener while setting options or expose a history-only operation. Test pending real titles and replies on both sides of a resize and fail on unexpected suppressed event types.
-
 ## TRM-019 - Reply order has two definitions
 
 **Hygiene hunt, terminal.**
@@ -41,12 +35,6 @@ own path shorthand, listed at the end.
 **Hygiene hunt, terminal.**
 
 - **Render generations have no terminal identity.** shepr-vt/src/damage.rs starts each counter at one. src/render.rs RenderState::update accepts any Terminal and compares only dimensions and generations before reusing rows. Updating from a second same-size terminal at an equal generation can leave the first terminal's cells in the snapshot. shepr-mux/src/pane/terminal.rs PaneTerminalCore pairs the objects today and terminal/backend.rs constructs a fresh snapshot. I found no live cross-use. Bind the snapshot to a damage source or invalidate it on source change. Test two equal-sized terminals with different content at equal generations.
-
-## TRM-023 - Draft text is normalised differently per client
-
-**Hygiene hunt, terminal.**
-
-- **Master draft normalization varies by client.** The TUI multiline TextEditor::insert maps tabs to one space and drops other controls while normalizing line endings. shepr-gui/src/master/editor.rs replace normalizes CRLF/CR but preserves tabs and other characters at that point. Pasting indented material can change the submitted text. Put the intended multiline normalization in a shared pure function with parity tests, keeping single-line prompts separate. High confidence at these entry points, downstream submission transformations unchecked.
 
 ## TRM-027 - Shifted characters assume a US keyboard
 
@@ -82,16 +70,6 @@ Emit a parsed frame once with the evidence callers need. Use explicit legacy and
 
 - **The host grid assumes all padding trails the text.** shepr-client/src/terminal_geometry.rs ioctl_cell_size, shepr-termio/src/input/mouse.rs grid_extent and core cell_pitch repeat integer division with a floor of one. HostPixelExtent::cell clamps the remainder into the last cell, pane_position rejects it, pinned by integer_cell_pitch_ignores_trailing_pixel_remainder. A host with left/top or distributed padding shifts hit tests. A nonzero extent smaller than the grid can still be classed exact, leaving cells unreachable. Use one checked mapping with an explicit origin and mark impossible measurements inexact. Test asymmetric offsets and undersized extents. Actual padding is unknowable from winsize alone. HostPixelExtent::current separately reads window_size().ok() and has no named caller in the Rust tree. Remove it and keep the client snapshot as the sole IO boundary.
 
-## TRM-035 - Terminal sequences are still spelled outside their owner
-
-**Hygiene hunt, terminal.**
-
-- **Shared VT spellings still have local owners.** shepr-term/src/seq.rs defines bracketed paste markers used by termio, but shepr-mux/src/pane/runtime/input.rs paste_payload spells both twice for stripping and wrapping. ColorReply and ColorQuerySequence repeat the OSC target match, HOST_COLOR_QUERY_SEQUENCE hardcodes two more, and termio host_term/theme.rs parses them again. CSI 16 t is in seq.rs, shepr-vt/src/scan.rs dispatch_csi and the reply pair in vt lib.rs and termio raw_input.rs. host_term/modes.rs HOST_MOUSE_REPORTING_DISABLE_MODES copies seven DecMode numbers plus host-only 1015. key/tables.rs defines drag as both offset 32 and a separate bit, raw_input.rs parse_mouse_cb repeats release 3 in its motion branch. Use typed builders and shared constants in shepr-term, retaining host-only cleanup order. Test exact bytes against independent literal fixtures, then round-trip the supported forms. A production-only text rule can guard paste markers and DEC numbers.
-
-**Hygiene hunt, panes-persist.**
-
-48. **Bracketed paste framing is duplicated.** mux/pane/runtime/input.rs paste_payload hardcodes both delimiters in removal and formatting. shepr-term/src/seq.rs already owns BRACKETED_PASTE_START and END. They agree today. Move framing and delimiter removal into a shared term helper with the pane's control filtering explicit. Keep literal byte tests for nested markers and ordinary whitespace and lint production spellings outside the owner.
-
 ## TRM-037 - Help rows and editing rules live with the wrong owner
 
 **Hygiene hunt, terminal.**
@@ -105,12 +83,6 @@ Emit a parsed frame once with the evidence callers need. Use explicit legacy and
 High confidence on ownership. shepr-termio/src/text_editor.rs TextEditor::word_boundary and shepr-gui/src/master/editor.rs class and word independently classify graphemes by first scalar, skip spaces and consume one identifier or punctuation run. They agree today. The GUI already imports repair_caret, previous_caret and next_caret from termio. Move grapheme movement, word boundaries and caret repair together into a small shared text module. Bind validated byte offsets to the text being sliced. previous_caret and next_caret currently accept any usize and slice directly. Keep GUI undo, selection, approval revision and TUI field normalization with their respective owners. Pane output has its own legitimate separator rules in shepr-term/src/word.rs.
 
 TextEditor::handle_key currently reaches a printable character via input/keybind_help.rs keybind_help_text_char, then copy_mode.rs copy_mode_key_char. input/fixed_keys.rs FixedKey::Character also reaches into copy mode. Move that modifier and alternate rule to a named TerminalKey operation. Keep committed text precedence explicit. Copy commands, page overlap and help grouping are shell behavior. Put them beside shepr-client/src/shell/copy and the other overlay bindings. Preserve the shared config keybinding_rows table. Its indexed help_after and navigate merging in input/keybind_help.rs use display labels as identities. Give rows stable action or group keys so renaming prose cannot silently reorder or merge help. The current ordering test catches some drift.
-
-## TRM-038 - Clipboard fallback is decided in two crates
-
-**Hygiene hunt, terminal.**
-
-- **Clipboard route and fallback are split.** shepr-termio/src/host_term/title.rs write_clipboard_bytes tries helpers then OSC 52. shepr-client/src/clipboard_forwarding.rs write_server_clipboard tries helpers itself, checks shutdown, then calls back through forward_clipboard with forced Osc52. No helper runs twice today. Put the decision in one route operation accepting a guarded terminal fallback, with the shutdown check immediately before actual output. Test helper success, timeout and shutdown during the helper. shepr-client/src/terminal_host.rs intentionally waits synchronously for user copies, so a slow helper stalls that event loop up to its deadline. Keep the user/program distinction explicit if moving this work to a queue. docs/clipboard.md still describes successful pane dictation as never pressing Enter, inconsistent with the conditional send described in docs/drive.md and the current scope. Link to the single authoritative decision rule and test ordinary paste separately from dictation.
 
 ## TRM-042 - Palette replies are assumed to carry one colour
 

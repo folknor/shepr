@@ -1514,8 +1514,15 @@ impl ClientShellState {
                 if let Some(hit) = pane_hit {
                     // A restore click ends on press. Never lease its release to a new shell.
                     // It still focuses the pane, so Enter can answer a card clicked beside
-                    // its buttons.
+                    // its buttons. The focus goes first, since the close button removes
+                    // the pane that a later focus would name.
+                    let focus = shepr_protocol::command::EndpointCommand::PaneFocus(
+                        shepr_protocol::command::PaneTarget {
+                            pane_id: hit.pane_id,
+                        },
+                    );
                     if hit.restore_buttons.is_some() {
+                        self.push_endpoint_command(focus.clone(), outcome);
                         if crate::shell::input::hit_test::contains(hit.content_rect, point) {
                             self.push_pane_mouse_event(
                                 &hit,
@@ -1585,14 +1592,9 @@ impl ClientShellState {
                             self.mouse_selection.selection = None;
                         }
                     }
-                    self.push_endpoint_command(
-                        shepr_protocol::command::EndpointCommand::PaneFocus(
-                            shepr_protocol::command::PaneTarget {
-                                pane_id: hit.pane_id,
-                            },
-                        ),
-                        outcome,
-                    );
+                    if hit.restore_buttons.is_none() {
+                        self.push_endpoint_command(focus, outcome);
+                    }
                 }
             }
             MouseEventKind::Down(MouseButton::Middle) => {

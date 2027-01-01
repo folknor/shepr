@@ -59,13 +59,30 @@ async fn desktop_input_cannot_prefix_a_deferred_resume() {
         });
     }
     assert!(input_rx.try_recv().is_err());
-    let notices = control_rx
-        .try_iter()
-        .filter_map(|message| match read_server_message(message) {
-            ServerMessage::ClientShellError { kind } => Some(kind.to_string()),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
+    // A thread drains the control lane, so nothing may be there yet. A last
+    // message bounds what to read, since the lane keeps its order.
+    let end = shepr_protocol::NoticeKind::PaneInputDropped {
+        pane_id,
+        events: 99,
+    };
+    server.send_to_client(
+        ClientId::test_new(7),
+        &ServerMessage::ClientShellError { kind: end.clone() },
+    );
+    let notices = std::iter::from_fn(|| {
+        let message = control_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the end marker arrives");
+        match read_server_message(message) {
+            ServerMessage::ClientShellError { kind } if kind == end => None,
+            message => Some(message),
+        }
+    })
+    .filter_map(|message| match message {
+        ServerMessage::ClientShellError { kind } => Some(kind.to_string()),
+        _ => None,
+    })
+    .collect::<Vec<_>>();
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(notices[0].contains("1 event") && notices[0].contains("being resumed"));
     shutdown_test_runtimes(&mut server);

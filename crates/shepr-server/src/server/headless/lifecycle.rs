@@ -475,7 +475,7 @@ impl HeadlessServer {
     }
 
     fn queue_shutdown_flushes(&mut self) {
-        for (&client_id, client) in self.clients.iter() {
+        for (&client_id, client) in &self.clients {
             if let Some(closing) = client.outbox.shutdown() {
                 self.shutdown_flushes.push((client_id, closing));
             } else {
@@ -579,8 +579,8 @@ mod phase_tests {
             "{logs:?}"
         );
         assert!(
-            logs.iter().any(|log| log.contains("remaining=1")
-                && log.contains("clients=[ClientId(41)]")),
+            logs.iter()
+                .any(|log| log.contains("remaining=1") && log.contains("clients=[ClientId(41)]")),
             "{logs:?}"
         );
     }

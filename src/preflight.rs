@@ -15,12 +15,11 @@
 //! terminal and the local server, and `words` the operator text, the hints for
 //! a failed machine check included.
 
-use std::io::{self, IsTerminal};
+use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _};
-use std::os::unix::fs::MetadataExt as _;
 
 use shepr_config::MachineConfig;
-use shepr_launch::restart::{RestartDecision, RestartResult};
+use shepr_launch::restart::RestartDecision;
 use shepr_launch::status::RuntimeStatus;
 
 mod words;
@@ -43,33 +42,13 @@ fn admit_then_prompt(
     Ok(connectors)
 }
 
-/// SSH asks on the controlling terminal. Only offer prompts when we are
-/// in its foreground and the question and answer use the same device node.
-/// Reject aliases conservatively if we cannot establish that identity.
-fn prompt_terminal() -> Option<()> {
-    let input = io::stdin();
-    let output = io::stderr();
-    if !input.is_terminal() || !output.is_terminal() {
-        return None;
-    }
-    let pid = shepr_platform::Pid::new(std::process::id())?;
-    let stat = shepr_platform::ProcStat::read(pid).ok()?;
-    if stat.foreground_group != Some(stat.process_group) {
-        return None;
-    }
-    let identity = |fd: std::os::fd::BorrowedFd<'_>| {
-        let file = std::fs::File::from(fd.try_clone_to_owned().ok()?);
-        let metadata = file.metadata().ok()?;
-        Some((metadata.dev(), metadata.ino(), metadata.rdev()))
-    };
-    let stdin = identity(input.as_fd())?;
-    let stderr = identity(output.as_fd())?;
-    shared_terminal(stat.tty_nr, stdin, stderr).then_some(())
-}
-
-fn shared_terminal(tty: i32, input: (u64, u64, u64), output: (u64, u64, u64)) -> bool {
-    // Linux reports the controlling device number as a signed field.
-    tty != 0 && input == output && input.2 == u64::from(tty.cast_unsigned())
+/// Whether a question can be asked and its answer trusted. SSH asks on the
+/// controlling terminal, and a restart question goes to stderr with its answer
+/// read from stdin, so both must be that one terminal, with this process in
+/// its foreground. Consent typed or piped in anywhere else is not accepted.
+fn can_prompt_operator() -> bool {
+    shepr_platform::is_foreground_terminal(io::stdin().as_fd())
+        && shepr_platform::is_foreground_terminal(io::stderr().as_fd())
 }
 
 /// Authenticates the machines that need it, then offers to restart a running
@@ -81,7 +60,7 @@ fn shared_terminal(tty: i32, input: (u64, u64, u64), output: (u64, u64, u64)) ->
 /// unknown or changed is named so the operator can fix it. A local server left
 /// running is reported by the launch that follows.
 fn prompt(connectors: &mut [shepr_remote::MachineSshConnector], paths: &shepr_paths::AppPaths) {
-    let can_prompt = prompt_terminal().is_some();
+    let can_prompt = can_prompt_operator();
     let mut before_authentication = |machine: &MachineConfig| {
         crate::cli::print_notice(&prompt_notice(machine));
     };
@@ -119,11 +98,6 @@ fn prompt(connectors: &mut [shepr_remote::MachineSshConnector], paths: &shepr_pa
         |notice| crate::cli::print_notice(&notice),
         local_decision,
     );
-    if matches!(local, RestartResult::NoTerminal) {
-        crate::cli::print_notice(
-            &"shepr: no shared foreground terminal for restart. Keeping the local server.",
-        );
-    }
     for notice in local_notice(&local)
         .into_iter()
         .chain(result_notices(&outcomes, can_prompt))
@@ -477,15 +451,6 @@ mod tests {
     }
 
     #[test]
-    fn prompts_require_the_same_node_and_a_controlling_device() {
-        let terminal = (2, 3, 34817);
-        assert!(shared_terminal(34817, terminal, terminal));
-        assert!(!shared_terminal(0, terminal, terminal));
-        assert!(!shared_terminal(34818, terminal, terminal));
-        assert!(!shared_terminal(34817, terminal, (4, 3, 34817)));
-    }
-
-    #[test]
     fn consent_reads_only_through_the_answer_newline() {
         use std::io::Read as _;
 
@@ -527,8 +492,8 @@ mod tests {
         );
         let eof = read_answer_line(|buffer| input.read(buffer)).expect_err("partial answer");
         assert_eq!(eof.kind(), io::ErrorKind::UnexpectedEof);
-        let error = read_answer_line(|_| Err(io::ErrorKind::BrokenPipe.into()))
-            .expect_err("read error");
+        let error =
+            read_answer_line(|_| Err(io::ErrorKind::BrokenPipe.into())).expect_err("read error");
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
     }
 

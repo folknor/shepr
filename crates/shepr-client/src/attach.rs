@@ -47,7 +47,13 @@ impl Prepared {
     ) -> Result<(Self, T), ClientRunError> {
         let address = paths.server_address();
         crate::logging::startup();
-        shepr_platform::structured_log!(INFO, event = endpoint.connection, outcome = Started, endpoint = "local", "connecting to server");
+        shepr_platform::structured_log!(
+            INFO,
+            event = endpoint.connection,
+            outcome = Started,
+            endpoint = "local",
+            "connecting to server"
+        );
 
         let machines: Vec<_> = connectors
             .iter()

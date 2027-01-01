@@ -97,9 +97,12 @@ mod tests {
     #[test]
     fn helper_handoff_never_requests_terminal_output() {
         let mut output = Vec::new();
-        let carrier = route_copy(b"text", &mut output, || true, || -> Option<()> {
-            panic!("a handoff ends the copy")
-        })
+        let carrier = route_copy(
+            b"text",
+            &mut output,
+            || true,
+            || -> Option<()> { panic!("a handoff ends the copy") },
+        )
         .expect("helper handoff");
         assert_eq!(carrier, Some(ClipboardCarrier::Helper));
         assert!(output.is_empty());

@@ -433,12 +433,25 @@ pub fn local_question(status: &crate::status::RuntimeStatus) -> String {
     )
 }
 
-/// What the operator is told about the local server's restart. A server that
-/// was kept running, or that no one could be asked about, is reported by the
-/// launch that follows, with the stop command.
+/// How to run shepr so that it can ask a startup question.
+fn prompt_terminal_hint() -> String {
+    format!(
+        "run `{}` in the foreground of a terminal, with stdin and stderr both on it",
+        CLI.command
+    )
+}
+
+/// What the operator is told about the local server's restart. A server the
+/// operator chose to keep is reported by the launch that follows, with the
+/// stop command. One that no one could be asked about gets that report too,
+/// after this notice of why there was no question.
 pub fn local_notice(local: &crate::restart::RestartResult) -> Option<String> {
     match local {
-        crate::restart::RestartResult::NotNeeded | crate::restart::RestartResult::NoTerminal | crate::restart::RestartResult::Declined => None,
+        crate::restart::RestartResult::NotNeeded | crate::restart::RestartResult::Declined => None,
+        crate::restart::RestartResult::NoTerminal => Some(CLI.explain(format!(
+            "shepr: the local server is a different build, but there is no terminal to ask about a restart on, so it was left running. To be asked, {}.",
+            prompt_terminal_hint()
+        ))),
         crate::restart::RestartResult::ObservationFailed(error) => Some(format!(
             "shepr: could not check the local server for a restart: {error}"
         )),
@@ -507,8 +520,8 @@ pub fn machine_preflight_notice(
             "shepr: authentication for machine {label} failed: {error}. The client will not retry it automatically; after fixing SSH access, select its login entry to try again or restart shepr to authenticate again."
         ),
         MachinePreflightNotice::NoTerminal => CLI.explain(format!(
-            "shepr: machine {label} needs authentication, but there is no terminal to prompt on; run `{}` from an interactive terminal.",
-            CLI.command
+            "shepr: machine {label} needs authentication, but there is no terminal to prompt on; {}.",
+            prompt_terminal_hint()
         )),
         MachinePreflightNotice::AuthenticationRefused(failure) => format!(
             "shepr: machine {label} still refuses the client's connection after ssh authenticated: {failure}. After fixing SSH access, select its login entry to retry; the client will not retry it automatically."
@@ -605,7 +618,8 @@ pub fn server_boot_notice(notice: ServerBootNotice) -> String {
 
 /// What the operator is told when a server this launch started was ready but
 /// had written to its boot log, usually because it could not open its own log
-/// file and keeps the boot log instead.
+/// file and keeps the boot log instead, for bounded summaries of severe
+/// events and a few panic reports.
 pub fn ready_boot_log_notice(boot_log: &Path, tail: &str) -> String {
     format!(
         "shepr: the local server started, but reported this before it was ready \

@@ -43,69 +43,6 @@ TUI. Startup can stall on it as well. Moving saves off that path needs ordered
 submission and completion in shell/state.rs and the client loop. Stalled saves,
 short writes and failed cleanup have no regression coverage.
 
-## TUI-011 - A sidebar line with no tokens still takes a row
-
-**Defect hunt, tui-shell.**
-
-- High confidence. docs/config.md says a line with no remaining tokens
-  takes no space. Configure an agent row containing only machine on a
-  single-server client. token_definitions.rs removes the line, but
-  shell/sidebar/layout.rs reserves at least one row and agent_sidebar.rs
-  substitutes a state icon. The same occurs when rules hide every token.
-  This may be an intentional minimum to keep agents reachable. Document
-  the exception if so.
-
-## TUI-012 - Restore buttons are matched by position in three places
-
-**Hygiene hunt, tui-shell.**
-
-* The restore contract also has two necessary representations. RestoreCard::new
-  in crates/shepr-server/src/ui/restore_card.rs puts resume or shell first, close
-  second and spells Enter and Ctrl+Del in labels. crates/shepr-protocol/src/surface.rs
-  carries an anonymous pair. shell/restore_choice.rs knows the indices and
-  separately matches keys. The coordinates agree today. Use named button fields,
-  shared choice identifiers and a test driving both buttons and advertised keys
-  against real card geometry, including the compact labels.
-
-**Hygiene hunt, server-core.**
-
-* ui/restore_card.rs hardcodes Enter and Ctrl+Del and positional button
-  order. shepr-client/shell/restore_choice.rs route_restore_choices
-  independently maps those keys, modifiers and indices 0 and 1. The
-  spellings agree today. Compact labels use byte length as cell width,
-  safe only for current ASCII labels. Share an ordered restore action
-  description with shortcut and label, serialize named hit targets and
-  test a drawn card through the actual input router. The tiny-pane
-  geometry test alone cannot detect swapped meanings.
-
-**Design hunt, server-core.**
-
-Two related representation problems:
-
-- ui/restore_card.rs associates labels and rectangles by index.
-  server/pane_surface.rs re-creates the card to publish
-  Option<[SurfaceRect; 2]> and sets mouse_reporting even with no child.
-  shepr-client/shell/restore_choice.rs independently maps 0 to restore and
-  1 to discard. They agree. These two rects are content-relative whereas
-  neighboring fields in shepr-protocol/surface.rs are surface-relative.
-  Use named primary and close targets with a content-relative hit method.
-  Settle them once on the pane description used to draw and emit metadata.
-  Represent the card separately from child mouse demand. Cover a nonzero
-  pane origin and clipped buttons where confusing the two actions matters.
-
-## TUI-017 - Word selection assumes grapheme width equals grid width
-
-**Hygiene hunt, tui-shell.**
-
-* shell/input/word_bounds.rs text_cells maps a plain row back to columns using
-  graphemes. crates/shepr-term/src/width.rs explicitly distinguishes per-codepoint
-  terminal grid units. The heart plus VS16 test assumes two columns and col_of
-  repeats the production measurement. A joined emoji occupying multiple cells
-  in the underlying grid can shift the following word. Medium confidence, no
-  real VT round trip checked. Have the terminal owner return the cell ranges
-  or test word selection against actual VT row extraction for VS16, ZWJ,
-  combining marks and wide characters, using grid coordinates as the oracle.
-
 ## TUI-018 - The clipboard route is a process global beside launch settings
 
 **Hygiene hunt, tui-shell.**
@@ -174,18 +111,6 @@ High confidence.
 shell/master/mod.rs Chat combines a request scheduler, paging, submitted editor, draft, runtime, glance, warnings and navigation. writing infers mutation ownership from both pending.request and next. pump_master maps four read commands explicitly and uses a wildcard for changes. writing independently enumerates the mutations. failed treats an absent reason as uncertainty for changes and as unreachability, but a string can mean either a known rejection or a local send failure. reroute infers uncertainty from pending.is_some(). shepr-gui/src/master/mod.rs poll separately classifies InvalidRequest versus uncertain and Chat::recover in both clients restores the old draft before subsequent typing.
 
 Use an exhaustive command classification and typed delivery outcomes for unsent, rejected, unknown and acknowledged. Separate the submitted text and subsequent edits from the page reader. Model a coherent latest page, history page and refreshing page explicitly. Keep the actual editor and painted review evidence in each interface. A closed glance should still have no authority to replace a decision page. Some useful small types are a conversation revision, an owner event index, and a page end, which are currently freely interchangeable with row counts.
-
-## TUI-025 - Master's offline advice hardcodes the host and ignores configuration
-
-**Hygiene hunt, tui-shell.**
-
-* shell/master/view.rs uses schema HOST for the heading and hardcodes speilegg
-  in the offline warning. That warning also suggests connecting from the list
-  when the endpoint is unconfigured. shell/master/mod.rs master_status already
-  distinguishes those cases and separately repeats pump_master's host search.
-  Resolve one route with a reason, render advice using HOST, and test absent,
-  offline and connected fixtures. Keep the host name in docs/drive.md as a
-  necessary user-facing copy and check it against the schema.
 
 ## TUI-026 - The client never checks that input and output are one terminal
 
@@ -286,18 +211,6 @@ Use an exhaustive command classification and typed delivery outcomes for unsent,
   and fold older outstanding warnings into a bounded summary preserving loss
   evidence. Test many boots without a draw and repeated snapshots of one boot.
   Notice timeout suppression is separate and already clears on success/reset.
-
-## TUI-041 - Machine actions are documented by hand and incomplete
-
-**Hygiene hunt, tui-shell.**
-
-* MachineState::label and action in shell/endpoints.rs include Verify host key
-  with Retry. docs/config.md's TUI table omits that entry, Connecting... and
-  Restarting..., and navigate mode lists only three actionable states. Derive
-  a checked table of labels and actions, retaining separate prose for what
-  the operator should verify. shell/notices/machine_diagnostics.rs separately
-  recommends restarting shepr for authentication. Include the explicit retry
-  option after external repair from the same guidance owner.
 
 ## TUI-042 - Layout thresholds sit in drawing code
 

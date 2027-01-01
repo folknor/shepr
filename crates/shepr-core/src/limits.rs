@@ -4,10 +4,15 @@
 /// defined unit, not a tunable.
 pub const KIBIBYTE_BYTES: usize = 1024;
 
-/// One pane input payload or initial API line, including hook observations.
+/// The one size cap on a single client request, whichever door it comes in
+/// by: a pane input payload or the initial line of a JSON API request, hook
+/// observations included. A client-shell endpoint command is bounded by the
+/// protocol's message size instead.
 pub const MAX_CLIENT_REQUEST_BYTES: usize = 1024 * KIBIBYTE_BYTES;
 
-/// Leave room for Claude's notification framing around the UTF-8 prompt.
+/// Largest drive prompt, in UTF-8 bytes. Leaves space for Claude's
+/// notification framing and hook output limits. Here rather than in the API
+/// crate, because the installed hook commands carry it too.
 pub const MAX_DRIVE_PROMPT_BYTES: usize = 4 * KIBIBYTE_BYTES;
 
 /// Claude offers have the same byte width as Codex turn UUIDs.

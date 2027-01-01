@@ -1,4 +1,4 @@
-# Embedded before each agent's hook. DRIVE comes from drive_code.
+# Embedded before each agent's hook, after the contract table drive_code writes.
 # Only the server can confirm an exact pending submission.
 import json
 import os

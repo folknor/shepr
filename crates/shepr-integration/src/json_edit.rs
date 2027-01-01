@@ -721,7 +721,9 @@ mod tests {
             ]
         );
         let stops = hook_commands(&parsed["hooks"]["Stop"]);
-        let drive = hook_commands(&crate::claude_drive_hook(shepr_paths::BuildProfile::Release));
+        let drive = hook_commands(&crate::claude_drive_hook(
+            shepr_paths::BuildProfile::Release,
+        ));
         assert_eq!(stops, [user_stop.to_owned(), drive[0].clone()]);
         assert_eq!(
             install_for_test(&updated, settings()).expect("repeat"),

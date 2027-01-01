@@ -55,7 +55,7 @@ fn local_server_status(
         notice("shepr: the local server is starting; waiting for it to be ready.");
     };
     shepr_launch::local_server::running_server_status(paths, announce_wait).inspect_err(|error| {
-        shepr_platform::structured_log!(WARN, event = launch.restart_offer, outcome = Unavailable, socket = %paths.server_address().socket().display(), error_kind = ?error.kind(), %error, "no restart offer: cannot read the local server");
+        shepr_platform::structured_log!(WARN, event = launch.restart_offer, outcome = Unavailable, error_kind = ?error.kind(), "no restart offer: cannot read the local server");
     })
 }
 
@@ -415,13 +415,12 @@ mod tests {
 
     #[test]
     fn the_local_notices_leave_kept_servers_to_the_launch() {
-        for kept in [
-            RestartResult::NotNeeded,
-            RestartResult::NoTerminal,
-            RestartResult::Declined,
-        ] {
+        for kept in [RestartResult::NotNeeded, RestartResult::Declined] {
             assert_eq!(local_notice(&kept), None);
         }
+        let unasked = local_notice(&RestartResult::NoTerminal).expect("why nothing was asked");
+        assert!(unasked.contains("left running"), "{unasked}");
+        assert!(unasked.contains("stdin and stderr"), "{unasked}");
         assert!(local_notice(&RestartResult::Stopped).is_some());
         assert!(local_notice(&RestartResult::OccupantChanged).is_some());
     }

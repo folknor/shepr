@@ -36,12 +36,14 @@ pub const STATUS_REQUEST_TIMEOUT: Duration = shepr_api::client::STATUS_REQUEST_T
 /// daemon's raw stderr, which panics and libraries write to directly, so no
 /// check inside the daemon could bound it, and a collector process would be one
 /// more thing to supervise for a server that floods stderr while it boots.
-/// Readiness retains the log until the next launch, including any
-/// later panic reports from a daemon without its own log.
+/// Readiness retains the log until the next launch, including what a daemon
+/// without its own log adds later: bounded summaries of severe events and at
+/// most [`BOOT_LOG_PANIC_REPORTS`] panic reports.
 pub(crate) const BOOT_LOG_MAX_BYTES: u64 = 1024 * 1024;
 
 /// A launched server writes at most this many sanitized panic lines
-/// (under 1 KiB each) to stderr even if the boot log stays attached.
+/// (under 1 KiB each) to stderr even if the boot log stays attached. Severe
+/// event summaries have a separate allowance, so neither displaces the other.
 pub const BOOT_LOG_PANIC_REPORTS: usize = 8;
 
 /// Time allowed for the sibling `shepr-server --version` that `status client`

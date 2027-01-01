@@ -1,3 +1,4 @@
+use shepr_core::shell::POSIX_SHELL_NAMES;
 use std::ffi::CString;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -57,12 +58,6 @@ pub fn classify_executable(path: &Path) -> ExecutableStatus {
     }
 }
 
-/// The shells a pane may run. Agent resume types a command into the pane's
-/// shell quoted as POSIX words (`shepr_core::shell_quote`), which only the
-/// POSIX family parses as written: nu has no `'\''` concatenation and csh
-/// expands `!` inside single quotes. So config validation admits these alone.
-pub const POSIX_SHELL_NAMES: &[&str] = &["sh", "bash", "dash", "zsh", "ksh", "mksh"];
-
 /// Additional process names for detection and command unwrapping. An
 /// agent may start through one of these shells inside an existing pane.
 const EXTRA_SHELL_NAMES: &[&str] = &["fish", "csh", "tcsh", "elvish", "xonsh", "nu"];
@@ -85,15 +80,10 @@ pub fn is_shell_process_name(name: &str) -> bool {
         .any(|shell| shell.eq_ignore_ascii_case(normalized))
 }
 
-/// Whether a program name names a shell a pane may run, from
-/// [`POSIX_SHELL_NAMES`].
-pub fn is_pane_shell_name(name: &str) -> bool {
-    POSIX_SHELL_NAMES.contains(&name)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shepr_core::shell::is_pane_shell_name;
 
     #[test]
     fn executable_socket_is_rejected() {

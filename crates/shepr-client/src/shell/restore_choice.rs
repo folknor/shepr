@@ -132,8 +132,8 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         let buttons = RestoreRow::new(area, unknown);
         buttons.draw(&mut buffer);
-        frame.frame = FrameData::from_ratatui_buffer_with_hyperlinks(&buffer, None, &[])
-            .expect("card frame");
+        frame.frame =
+            FrameData::from_ratatui_buffer_with_hyperlinks(&buffer, None, &[]).expect("card frame");
         frame.panes[0].rect = SurfaceRect::new(0, 0, width, 2);
         frame.panes[0].content_rect = frame.panes[0].rect;
         frame.panes[0].restore_buttons = Some(buttons.hits);
@@ -209,11 +209,22 @@ mod tests {
                     let mut input = state.handle_input_bytes(bytes);
                     state.route_restore_choices(&mut input);
                     assert!(input.requests.is_empty());
-                    let [ClientShellAction::Endpoint { request, .. }] = &input.actions[..] else {
-                        panic!("expected one choice for {label}")
+                    let commands = input
+                        .actions
+                        .iter()
+                        .map(|action| match action {
+                            ClientShellAction::Endpoint { request, .. } => &request.command,
+                            _ => panic!("expected only commands for {label}"),
+                        })
+                        .collect::<Vec<_>>();
+                    // A click also focuses its pane, before the choice.
+                    let choice = match commands[..] {
+                        [EndpointCommand::PaneFocus(_), choice] if click => choice,
+                        [choice] if !click => choice,
+                        _ => panic!("expected one choice for {label} at width {width}"),
                     };
                     assert!(matches!(
-                        (&request.command, discard),
+                        (choice, discard),
                         (EndpointCommand::PaneRestore(_), false)
                             | (EndpointCommand::PaneDiscard(_), true)
                     ));

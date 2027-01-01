@@ -320,12 +320,6 @@ impl ClientRegistry {
         self.connections.keys()
     }
 
-    pub(crate) fn values(
-        &self,
-    ) -> std::collections::btree_map::Values<'_, ClientId, ClientConnection> {
-        self.connections.values()
-    }
-
     pub(crate) fn values_mut(
         &mut self,
     ) -> std::collections::btree_map::ValuesMut<'_, ClientId, ClientConnection> {

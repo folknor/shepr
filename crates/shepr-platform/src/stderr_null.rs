@@ -9,7 +9,8 @@ use std::os::fd::AsRawFd as _;
 /// A client-spawned server starts with its stderr on a boot log that the
 /// launcher bounds only while it waits for readiness. Once the server's file
 /// log is running, calling this keeps a later stray write from growing that
-/// file without limit, so it only ever holds pre-logging failures.
+/// file without limit, so it only ever holds pre-logging failures. A server
+/// without a file log keeps the boot log and bounds what it writes there.
 pub fn redirect_stderr_to_null() -> io::Result<()> {
     let null = OpenOptions::new().write(true).open("/dev/null")?;
     loop {

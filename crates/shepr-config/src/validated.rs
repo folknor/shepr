@@ -299,21 +299,7 @@ fn resolve_recognized_shell(
         crate::shell::resolve_executable(candidate, path, cwd, shepr_platform::classify_executable)
             .map_err(|error| format!("{source} {error}"))?;
 
-    ResolvedShell::validate(resolved, |resolved| {
-        if !resolved
-            .file_name()
-            .and_then(OsStr::to_str)
-            .is_some_and(shepr_platform::is_pane_shell_name)
-        {
-            return Err(format!(
-                "{source} resolves to {}, which is not a POSIX shell shepr can run \
-                 panes in ({})",
-                resolved.display(),
-                shepr_platform::POSIX_SHELL_NAMES.join(", ")
-            ));
-        }
-        Ok(())
-    })
+    ResolvedShell::new(resolved).map_err(|error| format!("{source} {error}"))
 }
 
 /// Shell settings follow the same interpreted-value policy for config and

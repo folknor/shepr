@@ -114,13 +114,9 @@ impl ValidatedServerConfigFixture for ValidatedServerConfig {
             .is_none_or(|shell| shell.trim().is_empty())
         {
             config.terminal.default_shell = None;
-            Some(
-                shepr_core::shell::ResolvedShell::validate(
-                    Path::new(UNWRITABLE_ROOT).join("sh"),
-                    |_| Ok(()),
-                )
-                .expect("the fixture shell sentinel is absolute"),
-            )
+            Some(shepr_core::shell::ResolvedShell::for_fixture(
+                Path::new(UNWRITABLE_ROOT).join("sh"),
+            ))
         } else {
             None
         };

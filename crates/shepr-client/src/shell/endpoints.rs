@@ -1320,7 +1320,10 @@ mod tests {
     #[test]
     fn documented_machine_actions_match_the_entries() {
         use MachineState::*;
-        let docs = include_str!("../../../../docs/config.md");
+        let docs = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/config.md"),
+        )
+        .expect("read docs/config.md");
         for state in [
             Connecting,
             NotRunning,

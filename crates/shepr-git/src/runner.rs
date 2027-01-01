@@ -219,7 +219,9 @@ mod tests {
         std::os::unix::fs::symlink(&target, root.join("git")).expect("link");
         env.set(
             shepr_core::env::EnvVar::Path,
-            root.path().strip_prefix("/").expect("absolute scratch path"),
+            root.path()
+                .strip_prefix("/")
+                .expect("absolute scratch path"),
         );
         let probe = || {
             let output = run_git(root.path(), &[]).expect("run linked git");

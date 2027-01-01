@@ -48,14 +48,14 @@ pub use daemon::{
 pub use data_directory_lease::{DataDirectoryLease, DataDirectoryLeaseHeld, LeaseAcquireError};
 pub use dir_watch::{DirectoryWake, DirectoryWatch};
 pub use executable::{
-    ExecutableStatus, POSIX_SHELL_NAMES, check_execute_access, classify_executable,
-    has_execute_access, is_pane_shell_name, is_shell_process_name,
+    ExecutableStatus, check_execute_access, classify_executable, has_execute_access,
+    is_shell_process_name,
 };
 pub use file_stamp::FileStamp;
 pub use host::{
     HostNames, begin_cli_output, child_command, detach_server_daemon_command, effective_uid,
-    host_names, ignore_server_hangup, launch_executable, take_terminal_resize_signal,
-    terminal_grid_size, watch_terminal_resize_signal,
+    host_names, ignore_server_hangup, is_foreground_terminal, launch_executable,
+    take_terminal_resize_signal, terminal_grid_size, watch_terminal_resize_signal,
 };
 pub use owned_runtime::{
     DirectoryKind, RuntimeCreateError, create_owned_directory, release_owned_directory,

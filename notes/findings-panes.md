@@ -24,12 +24,6 @@ The death of a pane now waits up to 250 ms for its reader. What remains: output
 that takes longer is lost, and a clipboard effect is lost when the event queue is
 full. `crates/shepr-mux/src/pane/launch_status.rs`.
 
-## PAN-065 - A test leaves sleep children behind
-
-After a green `brokkr check`, the next run reports killing orphaned sleep
-processes that outlived it. Some test starts a sleep that nothing reaps. Which
-one is not known.
-
 ## PAN-015 - Restore launches every saved pane without a budget
 
 **Hygiene hunt, panes-persist.**
@@ -65,12 +59,6 @@ one is not known.
 **Hygiene hunt, panes-persist.**
 
 21. **Wait and retirement errors lose information.** app/session.rs wait_off_the_runtime collapses every blocking task JoinError into Abandoned, while the final wait preserves it. mux/persist/actor.rs retire logs a worker join panic and returns unit, so retire_session_writer_async cannot report it. Synchronous and asynchronous retirement separately order Master drop, outstanding work, deadline clear and writer retirement. Share the result conversion and retirement sequence, with a logging Drop backstop. Inject a cancelled waiter and worker termination outside a job. Keep the lease-before-socket ordering already tested by headless/lifecycle.rs.
-
-## PAN-034 - Shutdown flush diagnostics lose the client
-
-**Hygiene hunt, panes-persist.**
-
-24. **Shutdown flush diagnostics lose the client.** headless/lifecycle.rs queue_shutdown_flushes collects barriers from clients.values(), losing ids. await_shutdown_flushes has only a generic debug line for an abandoned barrier and a shared timeout warning without remaining count or client. The stop answer timeout debug text is also duplicated in release_socket_after_save_observed and server/server/headless.rs. Carry ids with barriers and use one stop-answer drain helper for normal, early and bootstrap exits. Test a closed writer next to a stalled one. Keep the existing shared deadline.
 
 ## PAN-037 - The home fallback depends on a hidden account lookup
 
@@ -126,12 +114,6 @@ one is not known.
 
 46. **Search can chase a moving end.** mux/pane/terminal/backend.rs search_text_window recomputes end on every SCAN_CHUNK_ROWS pass. A continuous producer can move it ahead between holds. app/api/panes/copy.rs handle_pane_copy_search runs this synchronously, caps query and returned matches and checks history origin only after completion. The builder in pane/terminal/text.rs can retain a long soft-wrapped line across chunks, and scan_line can process that entire line under the core lock. Pin an initial end and bound total work and line storage, returning an incomplete result after invalidation or exhaustion. Test a producer advancing history between every chunk and a single wrapped line spanning many chunks. This is a possible starvation path, not a measured hang.
 
-## PAN-054 - Reported and saved directories accept different names
-
-**Hygiene hunt, panes-persist.**
-
-50. **OSC paths and saved paths accept different names.** mux/pane/osc7.rs parse_reported_cwd trims whitespace and quotes and requires UTF-8 even after percent decoding. mux/persist/schema.rs path_bytes supports arbitrary Linux path bytes. A literal path with a trailing space can resolve to an existing different directory, and an encoded non-UTF-8 directory is discarded. pane/runtime/cwd.rs ReportedCwd::resolve can prefer the reported path when the shell observation is unchanged. Decode URI bytes to OsString, separate protocol delimiter rules from path text and test two directories differing only in trailing whitespace plus a non-UTF-8 name. Local hostname matching also depends on the startup HostNames snapshot, so aliases other than localhost, the full name and its short form are ignored.
-
 ## PAN-055 - A runtime's pane id is still supplied beside the runtime
 
 Restore now builds the registry directly and refuses a duplicate. What remains:
@@ -170,13 +152,14 @@ Move transitions into a plain save coordinator that issues a capture request tag
 
 **Read effects, medium priority.** shepr-mux/pane/terminal/backend.rs::process_pty_bytes_locked and tick separately decide how to observe a flush, capture screen flips, append focus-on-enable replies, surface dropped OSC 52 sizes and hand out ProcessBytesEffects. They share collect_core_effects and commit_mutation already. Keep a single locked output transition with optional incoming bytes, followed by a common unlocked finalizer. Preserve the difference between a pure timeout and a flush followed by new input. pane/runtime/read_effects.rs::read and flush_expired_synchronized_output must still reserve reply and deferred order while serialized with the PTY actor. The repeated entry points are necessary. The effect selection belongs in one place. Test identical buffered focus, title, cwd and clipboard effects with timer expiry and next-read expiry.
 
-## PAN-063 - Directory evidence is repeatedly stripped of its type
+## PAN-063 - A deleted working directory is checked on the event loop
 
-**Design hunt, panes-persist.**
-
-*Keep path evidence and snapshot identities typed*
-
-High confidence. shepr-mux/cwd.rs already distinguishes UsableCwd from AbsolutePath. pane/process_probe.rs::readlink_process_cwd checks absoluteness and returns PathBuf. pane/runtime/cwd.rs strips UsableCwd into PathBuf in publish_reported_cwd and PaneCwdProbe::read. ReportedCwd, PersistedCwd and their shell samples carry bare paths. workspace.rs::terminal_cwd and persist/capture.rs::PendingCwds::resolve reconstruct AbsolutePath and silently fall back or skip on failure. Return AbsolutePath at the readlink boundary, keep directory checks on the worker, and retain absolute values after validation. Separate the sampled shell path from the logical report with named fields through arbitration. No extra stat belongs on the event loop.
+Directory evidence keeps its type from reading to saving. What remains: when a
+process's directory ends in the words Linux adds for a deleted one,
+crates/shepr-platform/src/proc_tree.rs reads the metadata of two paths to tell a
+real name from a deleted directory, and that can happen on the server's event
+loop. A stalled mount could then hold it. Either answer nothing there and let a
+worker decide, or keep a directory the worker has confirmed.
 
 ## PAN-064 - The private shutdown bus test may write outside its tree
 
@@ -198,12 +181,6 @@ High confidence. shepr-mux/cwd.rs already distinguishes UsableCwd from AbsoluteP
   the required Git capability explicit in fixture preflight and name
   missing support in failures. I found no confirmed production scratch
   write into another tool's cache in the surveyed code.
-
-## PAN-100 - The restore summary counts waiting panes as resumes
-
-The summary after a restore counts panes that wait for New shell among the
-planned resumes. `crates/shepr-mux/src/persist/restore.rs`. Found by reading, not
-observed.
 
 # How each report spells its paths
 

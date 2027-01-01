@@ -8,7 +8,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::writer::MakeWriter;
@@ -62,54 +62,85 @@ pub fn init_file_logging(path: &Path) -> io::Result<FileLoggingOutcome> {
     init_file_logging_with_config(path, FileLoggingConfig::from_environment()?)
 }
 
-/// Install the fallback at file-open time. The ready callback runs on a
-/// detached thread that may never start, after restore and integration work.
+/// The server's file logger. Only when its file cannot be opened, a bounded
+/// summary of severe events goes to stderr instead, through a thread of its
+/// own: a stalled boot log or foreground terminal must never stall the server
+/// loop. A server with a log file has neither the thread nor the queue.
+///
+/// Installed at file-open time, because the ready callback runs on a detached
+/// thread that may never start, after restore and integration work. The
+/// process calls [`drain_server_fallback`] before it exits.
 pub fn init_server_file_logging(path: &Path) -> io::Result<FileLoggingOutcome> {
-    let (outcome, fallback) = install_server_logging(path)?;
-    if let Some(lines) = fallback {
-        // A stalled boot log or foreground terminal must never stall the
-        // server loop. As with the ready notice, exit can beat the writer.
-        std::thread::Builder::new()
-            .name("server-log".into())
-            .spawn(move || {
-                for line in lines {
-                    // stderr-relay-ok: relay severe event summaries to the launcher.
-                    if io::stderr().write_all(line.as_bytes()).is_err() {
-                        break;
-                    }
-                }
-            })?;
-    }
-    Ok(outcome)
-}
-
-fn install_server_logging(
-    path: &Path,
-) -> io::Result<(FileLoggingOutcome, Option<mpsc::Receiver<String>>)> {
     use tracing_subscriber::prelude::*;
 
     let outcome = init_file_logging(path)?;
     if outcome.unavailable.is_none() {
-        return Ok((outcome, None));
+        return Ok(outcome);
     }
-    // Charge whole lines before enqueueing. Even if the writer never runs,
-    // all queued text combined fits the one lifetime byte allowance.
-    let (send, lines) = mpsc::channel();
+    // Lines are charged whole before they are queued. Even if the writer
+    // never runs, all queued text fits the one lifetime byte allowance.
+    let (send, items) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("server-log".into())
+        .spawn(move || write_fallback(&items))?;
     tracing_subscriber::registry()
         .with(ServerFallback {
             remaining: AtomicUsize::new(super::limits::SERVER_FALLBACK_BYTES),
-            send,
+            send: send.clone(),
         })
         .try_init()
         .map_err(io::Error::other)?;
-    Ok((outcome, Some(lines)))
+    // The subscriber above installs once per process, so this is the first.
+    SERVER_FALLBACK.set(send).ok();
+    Ok(outcome)
+}
+
+/// Gives the events queued so far a bounded time to reach stderr. Exit ends
+/// the writer thread wherever it is, and the events logged last, such as a
+/// failed final save, are the ones that explain the exit. Does nothing when
+/// the server has a log file.
+pub fn drain_server_fallback() {
+    let Some(send) = SERVER_FALLBACK.get() else {
+        return;
+    };
+    let (written, wait) = mpsc::channel();
+    // A writer that gave up on stderr drops the queue, which ends the wait.
+    if send.send(FallbackItem::Written(written)).is_ok() {
+        wait.recv_timeout(super::limits::SERVER_FALLBACK_DRAIN_TIMEOUT)
+            .ok();
+    }
+}
+
+/// The fallback writer's queue, set only while the server runs without a file.
+static SERVER_FALLBACK: OnceLock<mpsc::Sender<FallbackItem>> = OnceLock::new();
+
+enum FallbackItem {
+    Line(String),
+    /// Answered once every item before it is written.
+    Written(mpsc::Sender<()>),
+}
+
+fn write_fallback(items: &mpsc::Receiver<FallbackItem>) {
+    for item in items {
+        match item {
+            FallbackItem::Line(line) => {
+                // stderr-relay-ok: relay severe event summaries to the launcher.
+                if io::stderr().write_all(line.as_bytes()).is_err() {
+                    return;
+                }
+            }
+            FallbackItem::Written(reply) => {
+                reply.send(()).ok();
+            }
+        }
+    }
 }
 
 /// The launcher can quote stderr to a client. Keep only the structured
 /// operation and outcome and the call site, never messages or error values.
 struct ServerFallback {
     remaining: AtomicUsize,
-    send: mpsc::Sender<String>,
+    send: mpsc::Sender<FallbackItem>,
 }
 
 #[derive(Default)]
@@ -120,9 +151,15 @@ struct EventSummary {
 
 impl tracing::field::Visit for EventSummary {
     fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        let kept = || {
+            value
+                .chars()
+                .take(super::limits::SERVER_FALLBACK_FIELD_CHARS)
+                .collect()
+        };
         match field.name() {
-            "event" => self.event = value.chars().take(96).collect(),
-            "outcome" => self.outcome = value.chars().take(32).collect(),
+            "event" => self.event = kept(),
+            "outcome" => self.outcome = kept(),
             _ => {}
         }
     }
@@ -163,7 +200,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ServerFallback {
             })
             .is_ok()
         {
-            self.send.send(line).ok();
+            self.send.send(FallbackItem::Line(line)).ok();
         }
     }
 }
@@ -242,8 +279,9 @@ pub fn init_client_file_logging(
 }
 
 /// The log files `--help` names: the server and client logs, plus the boot
-/// log that holds a client-launched server's stderr until its own log is open
-/// (and is the only record when that log could not be opened).
+/// log that holds a client-launched server's stderr until its own log is open.
+/// When that log could not be opened the boot log is the only record, with
+/// summaries of severe events and a capped number of panic reports.
 pub fn help_log_paths_summary(server_log: &Path, client_log: &Path, boot_log: &Path) -> String {
     format!(
         "{} (client log: {}; server boot log: {})",
@@ -659,21 +697,22 @@ mod tests {
         let dir = shepr_test_support::ScratchDir::new("server-log-is-directory");
         let path = dir.join("server.log");
         fs::create_dir(&path).expect("a directory cannot be opened for append");
-        let (outcome, lines) = install_server_logging(&path).expect("degraded startup");
+        let outcome = init_server_file_logging(&path).expect("degraded startup");
         assert!(outcome.unavailable.is_some());
-        let lines = lines.expect("fallback");
-        tracing::info!("private");
+        crate::structured_log!(INFO, event = server.startup, outcome = Ok, "private");
         crate::structured_log!(ERROR, event = server.run, outcome = Error, "private");
         for _ in 0..2048 {
             crate::structured_log!(ERROR, event = server.panic, outcome = Panicked, "private");
             crate::structured_log!(
-                WARN, event = logging.install, outcome = Error,
-                error = "private", "private"
+                WARN,
+                event = logging.install,
+                outcome = Error,
+                error = "private",
+                "private"
             );
         }
-        for line in lines.try_iter() {
-            io::stderr().write_all(line.as_bytes()).expect("diagnostic");
-        }
+        // The process ends right after this, as the server's does.
+        drain_server_fallback();
     }
 
     #[test]

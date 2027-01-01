@@ -6,8 +6,8 @@ use shepr_core::layout::{PaneId, find_in_direction};
 use shepr_protocol::command::{
     Done, PaneCopyMotionParams, PaneCopyMotionReply, PaneCopySearchParams, PaneCopySearchReply,
     PaneDirection, PaneFocusDirectionParams, PaneInfoReply, PaneInputSetParams, PaneRenameParams,
-    PaneResizeParams, PaneScrollParams, PaneSelectionReadParams, PaneSelectionReply, PaneSplitParams,
-    PaneSwapParams, PaneTarget, PaneTextRange, PaneZoomParams,
+    PaneResizeParams, PaneScrollParams, PaneSelectionReadParams, PaneSelectionReply,
+    PaneSplitParams, PaneSwapParams, PaneTarget, PaneTextRange, PaneZoomParams,
 };
 
 use super::super::api_helpers::{detect_state_from_api, normalized_user_label};

@@ -37,13 +37,6 @@ remains: a fresh process or VM seeds from the clock, so after the clock steps
 back it can repeat or undercut an earlier sequence and its reports are ignored.
 An answer needs a reporter generation the server grants, in the report schema.
 
-## AGT-036 - A caller can still resolve a shell outside the allowed list
-
-The configured names, diagnostics and process detection share one list. What
-remains: the public `ResolvedShell::validate` takes a callback that lets a caller
-skip the policy. The test support and fixture crates use it and would need a
-named fixture constructor instead.
-
 ## AGT-037 - Shell lookup captures its environment apart from the paths
 
 Shell resolution uses captured inputs and prints no directories. What remains:
@@ -101,12 +94,6 @@ Generate typed key constants and the erased iterable registry from the same decl
 
 - **The dependency model guesses host Git defaults.** git/config.rs git_user_config_paths_at hardcodes /etc/gitconfig, HOME/.gitconfig and XDG or HOME/.config/git/config, with its own boolean parser for GIT_CONFIG_NOSYSTEM also used in discovery.rs. Git's actual origin listing and double query help for existing inputs. An absent system file under a different Git installation prefix has no origin to stamp, so its later creation can escape the guessed set. Invalid booleans become false on this side while the inherited raw value goes to Git. Model unresolved dependencies as retryable, capture one Git environment for discovery and launch, and compare behavior against a fixture executable with different origins and malformed overrides.
 
-## AGT-049 - The Git program found depends on the calling thread
-
-**Hygiene hunt, agents-host.**
-
-- **Executable selection depends on worker context.** git/access.rs git_program searches PATH relative to / with a /bin:/usr/bin fallback inside `CONTEXT` and returns a bare git outside. names.rs uses run_git outside the usual refresh context. A wrapper, relative entry or empty PATH can change which program runs. The physical resolution also means an executable symlink can have a different argv0. Make search policy explicit for both callers, pass mount announcement as a capability, and test empty, relative and symlinked PATHs in both modes. The thread-local `DENIED` and `CONTEXT` currently also require callers to understand start_job and scoped reset order.
-
 ## AGT-050 - A file stamp is trusted as proof of unchanged content
 
 **Hygiene hunt, agents-host.**
@@ -119,24 +106,6 @@ Generate typed key constants and the erased iterable registry from the same decl
 
 - **Clock injection stops at the worker.** git/status.rs git_status_snapshot samples Instant directly, config.rs builds read_at at several sites and tests elapsed internally, worker.rs samples progress while abandon_stalled takes an external now. runner.rs has a clock seam and server scheduling already passes now. Give cache decisions and progress the same clock source, leave wall IO deadlines at the boundary and extend brokkr.toml's clock rule to Git. Test retry and stall thresholds without real sleeps.
 
-## AGT-057 - Long-lived helper children have uneven ownership
-
-**Hygiene hunt, agents-host.**
-
-- **Selection owners and daemon children have different lifetime policies.** clipboard.rs wait_for_selection_owner_startup treats survival of 100 ms or remaining budget as success and detach_clipboard_owner creates a thread waiting under a mutex per live owner. A helper that reads then never owns or exits can report success and accumulate children and threads. The mutex is a spawn-failure handoff, no demonstrated competing live waiter. daemon.rs SpawnedDaemon::disarm loses the child handle on reaper spawn failure, and Drop waits synchronously after group and child kill. supervised.rs already retains reservations for stuck children and retries reaper startup. Give long-lived owners a shared bounded reaper with explicit detach semantics. Test stuck owners, failed reaper spawn and failed daemon cleanup. A living helper alone cannot prove clipboard ownership.
-
-## AGT-058 - Helper searches disagree about directories and execute access
-
-**Hygiene hunt, agents-host.**
-
-- **Helper discovery can give false advice.** clipboard.rs missing_helper_package checks relative PATH candidates against the caller's cwd, but clipboard_helper_dir starts helpers in /. integration/actions.rs uses mode bits for Python, config/shell.rs uses classify_executable and its captured cwd, and git/access.rs performs yet another search. Share executable classification and make cwd and unset PATH behavior required arguments. Test an executable visible only relative to the original directory and a non-executable mount through a fake classifier.
-
-## AGT-060 - Directory watches report fewer changes than they promise
-
-**Hygiene hunt, agents-host.**
-
-- **Directory watches have a narrower event set than their API claims.** platform/dir_watch.rs new watches create, moved-to, attributes and directory retirement. wait and wait_for_entry promise changes generally, but ordinary content writes, deletion and moved-from are missing. drain loops until WouldBlock even after finding the entry, delaying timeout and input under sustained churn. wait_inner maps EINTR to TimedOut even for Forever and checked_add overflow to Forever. Name the socket-appearance semantics or widen the mask, bound each drain, retry interrupts against the original deadline and handle overflow explicitly. Test deletion, endless unrelated events and interrupt with a fake poll/read pair.
-
 ## AGT-061 - File logging can block every thread that logs
 
 **Hygiene hunt, agents-host.**
@@ -145,29 +114,17 @@ Generate typed key constants and the erased iterable registry from the same decl
 
 ## AGT-063 - GPU readings are not tied to the window's own device
 
-GPU use now reads as unknown when the device is ambiguous. What remains: the
-window passes only the adapter's name, so neither backend is bound to the PCI
-device that draws. Two identical Nvidia cards therefore stay unknown, and a
-single DRM device cannot be checked against the renderer. A failed descriptor
-scan also discards that tick's DRM baseline, and the overlay does not tell a
-missing NVML symbol from too many rows. `crates/shepr-gui/src/meters.rs` and
-`crates/shepr-platform/src/meters/`.
+A failed device scan no longer discards the baseline, and the overlay names a
+missing NVML symbol apart from an oversized reply. What remains: two identical
+Nvidia cards stay unknown, and a single DRM device cannot be checked against the
+renderer, because the pinned GPUI exposes the adapter's name and not its PCI
+address. `crates/shepr-gui/src/meters.rs` and `crates/shepr-platform/src/meters/`.
 
 ## AGT-064 - Skipped runtime cleanup leaves no trace
 
 **Hygiene hunt, agents-host.**
 
 - **Conservative cleanup can silently accumulate artifacts.** platform/owned_runtime.rs sweep skips unreadable parents, entries, markers and ambiguous owners, including when process_identity.rs cannot establish namespace continuity. Keeping an unproven entry is correct. Return counts by skip reason and rate-limit persistent IO failures so an unusable runtime root is distinguishable from live owners. Test repeated unreadable markers and recovery. Keep these artifacts in their shepr-owned runtime branches. I found no justification to sweep unrelated ignored directories or move scratch into another tool's tree.
-
-## AGT-072 - Child output streams are told apart by position
-
-**Design hunt, agents-host.**
-
-*Supervised output loses stream identity. High confidence*
-
-shepr-platform/src/supervised.rs SupervisedRun has extra_pipes and a Vec<StreamSpec> with Extra(usize). validate_streams proves the indexes, uniqueness and count dynamically. ChildReport returns an unlabelled vector. shepr-git/src/runner.rs consumes stdout then stderr by position, shepr-server/src/claude.rs helper takes first(), and shepr-usage/src/agy.rs and agy/desktop.rs index reports. Reordering a valid request can silently swap data and diagnostics. No current swap found.
-
-Use named optional stdout and stderr specs and an ordered collection of extra specs whose length defines the pipes. Return the same named shape including partial reports on deadline. Encapsulate complete capture versus usable prefix in StreamReport methods. Keep the deadline, child budget, process-group teardown and reaper here. Consumers still decide which partial evidence is useful.
 
 # How each report spells its paths
 

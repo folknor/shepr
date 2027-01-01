@@ -59,10 +59,12 @@ fn dry_run(name: &str) -> Result<Value, String> {
     let ChildEnd::Exited(status) = run.end else {
         return Err(format!("cowbell preview failed: {:?}", run.end));
     };
-    let bytes = run.streams.complete_stdout()
+    let bytes = run
+        .streams
+        .complete_stdout()
         .ok_or("incomplete cowbell report")?;
-    let doc: Value = serde_json::from_slice(bytes)
-        .map_err(|e| format!("invalid cowbell report: {e}"))?;
+    let doc: Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("invalid cowbell report: {e}"))?;
     if doc["schema"] != 2
         || doc["mode"] != "dry"
         || status.code().is_none()

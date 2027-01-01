@@ -921,9 +921,7 @@ pub fn stand_in(dir: &Path, name: &str, steps: &[Step]) -> PathBuf {
 /// When `path` is not absolute.
 #[must_use]
 pub fn resolved_shell(path: impl AsRef<Path>) -> shepr_core::shell::ResolvedShell {
-    let path = path.as_ref();
-    shepr_core::shell::ResolvedShell::validate(path.to_path_buf(), |_| Ok(()))
-        .unwrap_or_else(|error| panic!("test shell {}: {error}", path.display()))
+    shepr_core::shell::ResolvedShell::for_fixture(path.as_ref().to_path_buf())
 }
 
 /// A stand-in pane shell named `sh` that drains its terminal without

@@ -4915,7 +4915,6 @@ dependencies = [
  "tokio",
  "toml 1.2.3+spec-1.1.0",
  "tracing",
- "unicode-width",
  "zbus 6.9.0",
 ]
 

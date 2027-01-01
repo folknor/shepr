@@ -638,7 +638,7 @@ mod tests {
         let input = "\tcode\r\n\t\tmore\rend\x00\x1b\u{7f}\u{9b}";
         tui.insert(input);
         m.paste(input);
-        assert_eq!(m.chat.draft, " code\n  more\nend");
+        assert_eq!(m.chat.draft, "\tcode\n\t\tmore\nend");
         assert_eq!(m.chat.draft, tui.as_str());
         assert_eq!(m.chat.caret, m.chat.draft.len());
         m.chat.replace(0..4, "\x07", false);

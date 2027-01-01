@@ -130,7 +130,10 @@ pub(crate) fn announce(path: &Path) -> std::io::Result<()> {
 impl Context {
     fn announce(&self, path: &Path) -> std::io::Result<()> {
         let (stall_paths, mount_known) = self.mounts.stall_paths_with_coverage(path);
-        if !self.progress.announce(&self.mounts, path, stall_paths, mount_known) {
+        if !self
+            .progress
+            .announce(&self.mounts, path, stall_paths, mount_known)
+        {
             self.denied.set(true);
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
@@ -253,9 +256,11 @@ pub(crate) fn job<R>(work: impl FnOnce() -> R) -> R {
 
 pub(crate) fn check_command() -> std::io::Result<()> {
     CONTEXT.with(|slot| {
-        if slot.borrow().as_ref().is_some_and(|context| {
-            context.progress.is_cancelled() || context.denied.get()
-        }) {
+        if slot
+            .borrow()
+            .as_ref()
+            .is_some_and(|context| context.progress.is_cancelled() || context.denied.get())
+        {
             Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 "Git dependency is on a quarantined filesystem",
@@ -388,7 +393,9 @@ mod tests {
         progress.set_excluded(vec![PathBuf::from("/bin")], false);
         scoped_with_mounts(&progress, MountTable::default(), || {
             assert_eq!(
-                git_program().expect_err("first candidate is under /bin").kind(),
+                git_program()
+                    .expect_err("first candidate is under /bin")
+                    .kind(),
                 std::io::ErrorKind::WouldBlock
             );
         });

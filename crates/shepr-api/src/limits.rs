@@ -79,8 +79,6 @@ pub const MAX_MASTER_ORDER_BYTES: usize = 16384;
 /// range and the server refuses it.
 pub(crate) const MAX_MASTER_TURN_EVENTS: usize = 8192;
 
-/// Largest drive prompt, in UTF-8 bytes. Leaves space for Claude's
-/// notification framing and hook output limits.
 pub use shepr_core::limits::MAX_DRIVE_PROMPT_BYTES;
 
 /// Most bytes Master takes from one tool or model answer. The CLI cuts a long

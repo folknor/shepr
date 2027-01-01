@@ -53,13 +53,10 @@ pub const MAX_CLIENT_MESSAGE_SIZE: usize = MAX_FRAME_SIZE;
 /// fields while keeping the unauthenticated handshake allocation small.
 pub(crate) const HANDSHAKE_FRAME_SIZE: usize = 64 * 1024;
 
-/// The one size cap on a single client request, whichever door it comes in
-/// by: pane input or a JSON API request line. A client-shell endpoint command
-/// is bounded by `MAX_CLIENT_MESSAGE_SIZE`.
-///
-/// Keeping the request cap below the frame cap leaves room for the positional
-/// wire envelope while limiting client-controlled request buffers.
+// The request cap stays below the frame cap, which leaves room for the
+// positional wire envelope.
 use shepr_core::limits::MAX_CLIENT_REQUEST_BYTES;
+
 /// Maximum text payload (bytes) the server accepts in one input message: the
 /// summed paste, committed text and generated key text of one
 /// `ClientShellPaneInput` batch.

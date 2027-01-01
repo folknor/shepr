@@ -99,7 +99,9 @@ pub fn evaluate(worker: &Path, source: &str, width: u32, height: u32) -> Result<
     });
     match report.end {
         ChildEnd::Exited(status) if status.success() => {
-            let bytes = report.streams.complete_stdout()
+            let bytes = report
+                .streams
+                .complete_stdout()
                 .ok_or_else(|| Failure::Unavailable("incomplete shepr-layout reply".into()))?;
             serde_json::from_slice::<Result<Layout, String>>(bytes)
                 .map_err(|e| Failure::Unavailable(format!("invalid shepr-layout reply: {e}")))?

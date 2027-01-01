@@ -18,12 +18,6 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## WEB-020 - Opening a pane switches tabs without a last check
-
-fleet.js now checks the view once its first frame is verified. What remains: the
-callback in app.js gets only a boolean, so it cannot check that the verified view
-is still the current one right before it switches tabs.
-
 ## WEB-034 - A lost end of a phone recording shows only as a timeout
 
 Recording failures now carry their own codes. What remains: when the last answer
@@ -355,20 +349,6 @@ Two scale issues are visible without measurements.
   and package roots, check prerequisites with path diagnostics and test
   selection against fake directories. The README already names the browser
   cache and namespace requirements.
-
-## WEB-056 - The browser harness writes into the build directory
-
-**Hygiene hunt, web-chat.**
-
-- scripts/window.py entry(web) and scripts/web/test.py independently choose
-  target/dev-web for private homes, control state, scenario files and
-  pictures. scripts/web/README.md advertises it. target may be a shared
-  symlink and belongs to the build. Move all harness writes to a checkout
-  local .local/dev-web owned by the browser harness, derive test and cleanup
-  paths from its one helper and test two checkouts with a shared target.
-  The harness mounts browser packages and model files read-only. I found
-  no comparable stray production write in the two crates. The declaration
-  tests use ScratchDir.
 
 ## WEB-057 - The phone guide copies limits without a check
 

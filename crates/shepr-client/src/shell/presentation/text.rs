@@ -156,7 +156,10 @@ mod tests {
             for limit in 1..=width {
                 assert_eq!(super::truncate_end(&label, limit), "\u{2026}");
             }
-            assert_eq!(super::truncate_end(&label, width + 1), format!("{glyph}\u{2026}"));
+            assert_eq!(
+                super::truncate_end(&label, width + 1),
+                format!("{glyph}\u{2026}")
+            );
             assert_eq!(super::truncate_end(&label, width + 2), label);
         }
     }

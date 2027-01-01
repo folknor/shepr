@@ -166,7 +166,9 @@ pub(crate) fn parse_launch(args: &[String]) -> Result<Launch, i32> {
             if args.get(1).map(String::as_str) == Some(shepr_launch::invocation::COMMAND_DRIVE)
                 && let Some(reason) = drive_usage_error(error.kind())
             {
-                print_notice(&format_args!("error: {reason}; run shepr drive --help for usage"));
+                print_notice(&format_args!(
+                    "error: {reason}; run shepr drive --help for usage"
+                ));
                 return Err(error.exit_code());
             }
             if let Err(print_error) = error.print() {

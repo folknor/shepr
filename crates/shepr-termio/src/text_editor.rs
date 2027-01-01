@@ -77,8 +77,11 @@ pub fn next_caret(text: &str, caret: usize) -> usize {
     caret + text[caret..].graphemes(true).next().map_or(0, str::len)
 }
 
-/// Master drafts in both clients use LF, one space per tab and no other
-/// controls. Stream the result so a bounded prompt can stop at its byte limit.
+/// Master drafts in both clients use LF, keep the tabs that indent pasted
+/// code, and hold no other control. What the owner pasted is what is sent, so
+/// each client measures and draws a tab itself. Single-line prompts turn both
+/// into a space. Stream the result so a bounded prompt can stop at its byte
+/// limit.
 pub fn draft_chars(text: &str) -> impl Iterator<Item = char> + '_ {
     let mut chars = text.chars().peekable();
     std::iter::from_fn(move || {
@@ -88,8 +91,7 @@ pub fn draft_chars(text: &str) -> impl Iterator<Item = char> + '_ {
                     chars.next_if_eq(&'\n');
                     return Some('\n');
                 }
-                '\n' => return Some('\n'),
-                '\t' => return Some(' '),
+                '\n' | '\t' => return Some(ch),
                 ch if !ch.is_control() => return Some(ch),
                 _ => {}
             }
@@ -154,7 +156,10 @@ impl TextEditor {
         let room = limit.saturating_sub(self.used_bytes());
         let mut normalized = String::new();
         for ch in draft_chars(text) {
-            normalized.push(if !self.multiline && ch == '\n' { ' ' } else { ch });
+            normalized.push(match ch {
+                '\n' | '\t' if !self.multiline => ' ',
+                ch => ch,
+            });
             if normalized.len() > room {
                 return EditOutcome::Full;
             }
@@ -533,6 +538,12 @@ mod tests {
         key(&mut editor, KeyCode::Left, KeyModifiers::NONE);
         editor.insert("中\r\n\r\n\t\x00\x1b\u{7f}e\u{301}");
         assert_eq!(editor.as_str(), "a中   e\u{301}b");
+        let mut draft = TextEditor::multiline();
+        draft.insert("\tif x {\r\n\t\ty\r}\x07");
+        assert_eq!(draft.as_str(), "\tif x {\n\t\ty\n}");
+        key(&mut draft, KeyCode::Home, KeyModifiers::NONE);
+        key(&mut draft, KeyCode::Delete, KeyModifiers::NONE);
+        assert_eq!(draft.as_str(), "if x {\n\t\ty\n}");
         let event = TerminalKey::new(
             KeyCode::Char('b'),
             KeyModifiers::CONTROL | KeyModifiers::ALT,

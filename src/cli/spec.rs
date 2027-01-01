@@ -611,7 +611,7 @@ mod tests {
                 panic!("{} did not parse as a CLI command", path.join(" "));
             };
             assert!(
-                super::super::CliCommand::from_matches(name, command_matches).is_some(),
+                super::super::CliCommand::from_matches(name, command_matches).is_ok(),
                 "{} has no typed command",
                 path.join(" ")
             );

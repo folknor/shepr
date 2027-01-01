@@ -606,15 +606,30 @@ paths = ["crates/shepr-test-fixtures/src/**/*.rs", "crates/shepr-test-support/sr
 pattern = '"(?:/usr)?/s?bin/(?:sh|bash|dash|zsh)"'
 message = "a fixture crate must not bake in a host shell path; use the shepr fixture program as a shell stand-in"
 
-# The fixture-shell seam of server config validation trusts a shell the
-# caller resolved. Only the config fixture may call it: a real config always
-# goes through `ValidatedServerConfig::validate`.
+# The fixture seams of pane shell validation: one skips the allowed shell
+# list, the other trusts a shell the caller resolved. Only the fixture crates
+# may call them. A real config always goes through
+# `ValidatedServerConfig::validate`, which mints its shell with
+# `ResolvedShell::new`.
 [[textlint]]
 name = "fixture-shell-validation-stays-in-fixtures"
-pattern = '\bvalidate_for_test\s*\('
+pattern = '\bvalidate_for_test\s*\(|\bResolvedShell\s*::\s*for_fixture\b'
 paths = ["crates/**/*.rs", "src/**/*.rs"]
-exclude = ["crates/shepr-test-fixtures/src/**", "crates/shepr-config/src/validated.rs"]
-message = "ValidatedServerConfig::validate_for_test is the config fixture's seam; validate real configs with ValidatedServerConfig::validate"
+exclude = ["crates/shepr-test-fixtures/src/**", "crates/shepr-test-support/src/fixture.rs", "crates/shepr-config/src/validated.rs"]
+message = "validate_for_test and ResolvedShell::for_fixture are the fixture crates' seams; validate real configs with ValidatedServerConfig::validate and mint a shell with ResolvedShell::new"
+
+# A bracketed paste marker or a DEC private mode written out by hand can
+# drift from the one shepr-term defines. Tests spell the bytes on purpose, as
+# a check independent of those builders. No `region`: the sequences sit inside
+# string literals, which a code region masks. A mode number passed in by name
+# (`{mode}`) is not caught.
+[[textlint]]
+name = "vt-modes-and-paste-markers-come-from-shepr-term"
+pattern = '(?i)\\(?:x1b|u\{1b\}|e)\[(?:20[01]~|\?[0-9;]+[hl])'
+paths = ["crates/**/*.rs", "src/**/*.rs"]
+exclude = ["crates/shepr-term/src/**", "**/tests.rs", "**/tests/**", "**/*_tests.rs"]
+skip_after = '^[ \t]*#\[cfg\(test\)\]'
+message = "spell bracketed paste with shepr_term::seq::bracketed_paste or its markers, and a DEC mode with shepr_term::seq::DecModeSequence"
 
 [[textlint]]
 name = "no-interpreter-stand-ins"
@@ -1155,7 +1170,7 @@ kinds = ["normal"]
 [[dependency_rule]]
 name = "shepr-client-layer"
 from = "shepr-client"
-allow = ["base64", "crossterm", "ctrlc", "ratatui", "serde", "serde_json", "shepr-api", "shepr-chat", "shepr-config", "shepr-core", "shepr-launch", "shepr-paths", "shepr-platform", "shepr-protocol", "shepr-remote", "shepr-surface", "shepr-term", "shepr-termio", "tokio", "toml", "tracing", "unicode-segmentation", "unicode-width"]
+allow = ["base64", "crossterm", "ctrlc", "ratatui", "serde", "serde_json", "shepr-api", "shepr-chat", "shepr-config", "shepr-core", "shepr-launch", "shepr-paths", "shepr-platform", "shepr-protocol", "shepr-remote", "shepr-surface", "shepr-term", "shepr-termio", "tokio", "toml", "tracing", "unicode-segmentation"]
 kinds = ["normal"]
 
 # Git status as one subsystem: discovery, the command runner with its
@@ -1191,7 +1206,7 @@ except = ["shepr-server"]
 [[dependency_rule]]
 name = "shepr-mux-layer"
 from = "shepr-mux"
-allow = ["bytes", "crossterm", "ratatui", "regex", "serde", "serde_json", "shepr-agent", "shepr-core", "shepr-detect", "shepr-git", "shepr-paths", "shepr-platform", "shepr-protocol", "shepr-pty", "shepr-surface", "shepr-term", "shepr-vt", "tokio", "tracing", "unicode-width"]
+allow = ["bytes", "crossterm", "ratatui", "regex", "serde", "serde_json", "shepr-agent", "shepr-core", "shepr-detect", "shepr-git", "shepr-paths", "shepr-platform", "shepr-protocol", "shepr-pty", "shepr-surface", "shepr-term", "shepr-vt", "tokio", "tracing"]
 kinds = ["normal"]
 
 # The client binary launches the server executable as a sibling process and
@@ -1245,7 +1260,7 @@ kinds = ["normal"]
 [[dependency_rule]]
 name = "shepr-server-layer"
 from = "shepr-server"
-allow = ["base64", "bytes", "crossterm", "futures-util", "libc", "ratatui", "serde", "serde_json", "shepr-agent", "shepr-api", "shepr-config", "shepr-core", "shepr-detect", "shepr-git", "shepr-integration", "shepr-mux", "shepr-paths", "shepr-platform", "shepr-protocol", "shepr-pty", "shepr-surface", "shepr-term", "shepr-usage", "shepr-vt", "tokio", "tracing", "unicode-width", "zbus"]
+allow = ["base64", "bytes", "crossterm", "futures-util", "libc", "ratatui", "serde", "serde_json", "shepr-agent", "shepr-api", "shepr-config", "shepr-core", "shepr-detect", "shepr-git", "shepr-integration", "shepr-mux", "shepr-paths", "shepr-platform", "shepr-protocol", "shepr-pty", "shepr-surface", "shepr-term", "shepr-usage", "shepr-vt", "tokio", "tracing", "zbus"]
 kinds = ["normal"]
 
 # Arbitration consumes observations; screen evaluation stays outside ownership.

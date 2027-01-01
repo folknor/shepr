@@ -1377,8 +1377,8 @@ mod tests {
             .expect("capture")
             .into_job_with_layout();
         // The worker sees a newer directory than the event loop captured.
-        let published = shepr_core::absolute_path::AbsolutePath::new(app.paths.data_dir())
-            .expect("absolute");
+        let published =
+            shepr_core::absolute_path::AbsolutePath::new(app.paths.data_dir()).expect("absolute");
         app.terminal_runtimes
             .get(&staying)
             .expect("second runtime")

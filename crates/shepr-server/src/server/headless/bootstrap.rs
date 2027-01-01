@@ -312,20 +312,35 @@ fn mint_boot_id(wall_now: std::time::SystemTime) -> shepr_protocol::BootId {
 /// Install before startup so even a failed logger leaves a safe stderr report.
 /// Payloads, thread names and previous hooks can expose arbitrary user text.
 /// Thread IDs and compiler locations identify the failure without that text.
-pub fn log_panics() {
-    std::panic::set_hook(Box::new(|info| {
+///
+/// The first `stderr_reports` panics also get a line on stderr, and every one
+/// goes to the log. A line fits in 1 KiB: the path is cut to 160 characters,
+/// at most 640 UTF-8 bytes. Installing again replaces the hook and its
+/// allowance.
+pub fn log_panics(stderr_reports: usize) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let remaining = AtomicUsize::new(stderr_reports);
+    std::panic::set_hook(Box::new(move |info| {
         use std::io::Write as _;
         let thread = std::thread::current().id();
         let location = info.location().map_or_else(
             || "unknown".to_owned(),
             |site| format!("{:.160}:{}:{}", site.file(), site.line(), site.column()),
         );
-        // stderr-relay-ok: the only report left when the log never opened.
-        writeln!(
-            std::io::stderr(),
-            "server panic on {thread:?} at {location}"
-        )
-        .ok();
+        if remaining
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            // stderr-relay-ok: the only report left when the log never opened.
+            writeln!(
+                std::io::stderr(),
+                "server panic on {thread:?} at {location}"
+            )
+            .ok();
+        }
         shepr_platform::structured_log!(
             ERROR,
             event = server.panic,
@@ -487,7 +502,7 @@ mod startup_tests {
     #[test]
     #[ignore = "installs a process-wide panic hook in a child"]
     fn panic_child() {
-        log_panics();
+        log_panics(1);
         let child = std::thread::Builder::new()
             .name("private-name".into())
             .spawn(|| panic!("{}", "private-payload".repeat(4096)))

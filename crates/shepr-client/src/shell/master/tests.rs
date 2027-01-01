@@ -17,7 +17,10 @@ fn master_route_tracks_configuration_and_connection() {
     let (absent, _) = state_with_remote();
     assert_eq!(absent.master_status(), MasterStatus::Unconfigured);
     let (mut state, id) = state_with_machines(&[machine_named("Speilegg", "test.invalid")]);
-    let guide = include_str!("../../../../../docs/drive.md");
+    let guide = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/drive.md"),
+    )
+    .expect("read docs/drive.md");
     assert!(guide.contains(&format!("Master lives on {HOST}.")));
     assert_eq!(state.master_status(), MasterStatus::Unknown);
     assert!(state.handle_input_bytes(b"\x01m").requests.is_empty());
@@ -651,6 +654,34 @@ fn multiline_cursor_moves_in_display_cells_and_never_splits_clusters() {
         state.chat.as_ref().expect("chat").draft.as_str(),
         "012!34567890123456789abc"
     );
+}
+
+#[test]
+fn a_pasted_tab_is_drawn_measured_and_sent() {
+    let mut state = idle();
+    let code = "if x {\n\t\ty\n}";
+    state.handle_raw_events(vec![RawInputEvent::Paste(code.into())]);
+    let rows = frame_rows(&state.compose(32, 12).expect("editor"));
+    assert!(rows.iter().any(|row| row.starts_with("  if x {")));
+    assert!(rows.iter().any(|row| row.starts_with("          y")));
+    // Column one of the line above is inside its first tab.
+    key(&mut state, KeyCode::Up);
+    key(&mut state, KeyCode::Char('!'));
+    assert_eq!(
+        state.chat.as_ref().expect("chat").draft.as_str(),
+        "if x {\n!\t\ty\n}"
+    );
+    key(&mut state, KeyCode::Backspace);
+    key(&mut state, KeyCode::Enter);
+    assert!(matches!(
+        step(&mut state),
+        Some(Command::Say { text, .. }) if text == code
+    ));
+    // A line of tabs wraps by the columns it is drawn with.
+    let mut state = idle();
+    state.handle_raw_events(vec![RawInputEvent::Paste("\t\t\t\t\t\tx".into())]);
+    let frame = state.compose(24, 12).expect("wrapped");
+    assert_eq!(frame.cursor().map(|c| c.x), Some(2 + 4 + 1));
 }
 
 fn pane_report(state: &mut ClientShellState, sender: bool, boot: &str) {

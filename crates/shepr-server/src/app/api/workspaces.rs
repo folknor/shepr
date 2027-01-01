@@ -54,10 +54,7 @@ impl App {
         let Some(workspace) = self.workspace_info(&id) else {
             return Err(workspace_missing(&target.workspace_id).into());
         };
-        Handled::navigating(
-            WorkspaceInfoReply { workspace },
-            target.workspace_id,
-        )
+        Handled::navigating(WorkspaceInfoReply { workspace }, target.workspace_id)
     }
 
     /// Moves the requester onto the workspace and unzooms it, so it shows its

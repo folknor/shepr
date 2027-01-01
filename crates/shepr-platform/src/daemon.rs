@@ -49,8 +49,8 @@ pub fn create_private_runtime_directory(path: &Path) -> io::Result<()> {
 /// Opens the file a launched daemon's stderr goes to, emptied. The server
 /// keeps it as stderr through startup and points stderr at `/dev/null` at
 /// readiness once its own log is running; one whose log could not be opened
-/// keeps it, writing to it after readiness only a capped number of panic
-/// reports and its exit error.
+/// keeps it, writing to it after readiness only bounded summaries of severe
+/// events, a capped number of panic reports and its exit error.
 ///
 /// A regular file rather than a pipe, so a detached daemon can never block on
 /// a reader that went away. It is opened owner-only without following a
@@ -129,8 +129,24 @@ static REAPER: Mutex<Reaper> = Mutex::new(Reaper {
 pub(super) struct ChildSlot(&'static AtomicUsize);
 
 impl ChildSlot {
+    /// A slot for a helper that may stay running as the selection's owner.
+    /// Each copy supersedes the one before it, so at the limit the helpers of
+    /// older copies are ended to make room: however many copies came first,
+    /// the next one works. Only helpers that ignore even a kill, stuck in the
+    /// kernel, can exhaust the slots, and then the caller moves on.
     pub(super) fn selection() -> Option<Self> {
-        Self::reserve(&SELECTIONS, crate::limits::MAX_SELECTION_CHILDREN)
+        Self::reserve_superseding(&SELECTIONS, crate::limits::MAX_SELECTION_CHILDREN)
+    }
+
+    fn reserve_superseding(count: &'static AtomicUsize, limit: usize) -> Option<Self> {
+        if let Some(slot) = Self::reserve(count, limit) {
+            return Some(slot);
+        }
+        lock_reaper().end_superseded(count);
+        (0..crate::limits::SUPERSEDED_HELPER_POLLS).find_map(|_| {
+            std::thread::sleep(crate::limits::HELPER_PROCESS_POLL_INTERVAL);
+            Self::reserve(count, limit)
+        })
     }
 
     fn reserve(count: &'static AtomicUsize, limit: usize) -> Option<Self> {
@@ -171,11 +187,33 @@ struct Reaper {
 
 impl Reaper {
     fn collect_exits(&mut self) {
-        self.children.retain_mut(|(child, _)| match child.try_wait() {
-            Ok(Some(_)) => false,
-            Ok(None) => true,
-            Err(error) => error.raw_os_error() != Some(libc::ECHILD),
-        });
+        self.children
+            .retain_mut(|(child, _)| match child.try_wait() {
+                Ok(Some(_)) => false,
+                Ok(None) => true,
+                Err(error) => error.raw_os_error() != Some(libc::ECHILD),
+            });
+    }
+
+    /// Kills every child holding a slot of `count` except the newest ones,
+    /// which may still own the selections of the last copy. Children are
+    /// queued in the order they were detached. Each stays here, with its
+    /// slot, until its exit is collected.
+    fn end_superseded(&mut self, count: &'static AtomicUsize) {
+        let superseded = self
+            .children
+            .iter_mut()
+            .rev()
+            .filter(|(_, slot)| std::ptr::eq(slot.0, count))
+            .skip(crate::limits::CURRENT_SELECTION_CHILDREN);
+        for (child, _) in superseded {
+            if let Err(error) = child.kill() {
+                tracing::debug!(
+                    pid = child.id(), error_kind = ?error.kind(),
+                    "could not end a superseded selection helper"
+                );
+            }
+        }
     }
 
     fn ensure_running(&mut self, start: impl FnOnce() -> io::Result<()>) {
@@ -204,15 +242,17 @@ fn lock_reaper() -> MutexGuard<'static, Reaper> {
 fn start_reaper() -> io::Result<()> {
     std::thread::Builder::new()
         .name("detached-reap".into())
-        .spawn(|| loop {
-            let mut reaper = lock_reaper();
-            reaper.collect_exits();
-            if reaper.children.is_empty() {
-                reaper.running = false;
-                return;
+        .spawn(|| {
+            loop {
+                let mut reaper = lock_reaper();
+                reaper.collect_exits();
+                if reaper.children.is_empty() {
+                    reaper.running = false;
+                    return;
+                }
+                drop(reaper);
+                std::thread::sleep(crate::limits::DETACHED_REAP_INTERVAL);
             }
-            drop(reaper);
-            std::thread::sleep(crate::limits::DETACHED_REAP_INTERVAL);
         })
         .map(|_| ())
 }
@@ -235,8 +275,10 @@ impl SpawnedDaemon {
     /// Reserve cleanup capacity before starting a daemon. Return its pid
     /// alongside the guard for launch diagnostics.
     pub fn spawn(spawn: impl FnOnce() -> io::Result<Child>) -> io::Result<(Self, u32)> {
-        let slot = ChildSlot::reserve(&DAEMONS, crate::limits::MAX_DAEMON_CHILDREN)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "daemon child limit reached"))?;
+        let slot =
+            ChildSlot::reserve(&DAEMONS, crate::limits::MAX_DAEMON_CHILDREN).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::WouldBlock, "daemon child limit reached")
+            })?;
         let child = spawn()?;
         let pid = child.id();
         Ok((
@@ -399,6 +441,49 @@ mod tests {
         reaper.collect_exits();
         assert!(reaper.children.is_empty());
         assert!(ChildSlot::reserve(&SLOTS, 1).is_some());
+    }
+
+    /// Every earlier helper still holds a slot, and the next copy gets one
+    /// anyway, without ending the helpers that may own the current selections.
+    #[test]
+    fn a_copy_past_the_limit_replaces_superseded_helpers() {
+        static SLOTS: AtomicUsize = AtomicUsize::new(0);
+        const LIMIT: usize = crate::limits::MAX_SELECTION_CHILDREN;
+        let mut pids = Vec::new();
+        for _ in 0..LIMIT {
+            let slot = ChildSlot::reserve_superseding(&SLOTS, LIMIT).expect("a free slot");
+            let child = fixture::command(&[Step::Sleep(Duration::from_secs(30))])
+                .spawn()
+                .expect("helper");
+            pids.push(child.id());
+            slot.detach(child);
+        }
+        assert!(ChildSlot::reserve(&SLOTS, LIMIT).is_none());
+
+        // The eviction's own wait is short, and a loaded host may need longer
+        // to end a process.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let slot = loop {
+            if let Some(slot) = ChildSlot::reserve_superseding(&SLOTS, LIMIT) {
+                break slot;
+            }
+            assert!(Instant::now() < deadline, "no helper made room");
+        };
+        drop(slot);
+
+        let mut reaper = lock_reaper();
+        let mut kept = Vec::new();
+        for (child, slot) in &mut reaper.children {
+            if std::ptr::eq(slot.0, &SLOTS) {
+                if child.try_wait().expect("poll helper").is_none() {
+                    kept.push(child.id());
+                }
+                child.kill().expect("end helper");
+            }
+        }
+        for pid in &pids[LIMIT - crate::limits::CURRENT_SELECTION_CHILDREN..] {
+            assert!(kept.contains(pid), "a current helper was ended");
+        }
     }
 
     #[test]

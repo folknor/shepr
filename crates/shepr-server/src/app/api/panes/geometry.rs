@@ -18,11 +18,7 @@ impl App {
             return Handled::done();
         };
         let effects = self.state.focus_pane(target_pane_id).into();
-        Handled::navigating_with_effects(
-            Done,
-            *params.pane_id.workspace_id(),
-            effects,
-        )
+        Handled::navigating_with_effects(Done, *params.pane_id.workspace_id(), effects)
     }
 
     pub(crate) fn handle_pane_resize(&mut self, params: &PaneResizeParams) -> HandlerResult {
@@ -94,17 +90,10 @@ impl App {
         if !outcome.changed && !outcome.focus_changed {
             return Handled::done();
         }
-        Handled::navigating_with_effects(
-            Done,
-            *params.pane_id.workspace_id(),
-            outcome.into(),
-        )
+        Handled::navigating_with_effects(Done, *params.pane_id.workspace_id(), outcome.into())
     }
 
-    pub(crate) fn handle_pane_show(
-        &mut self,
-        target: &PaneTarget,
-    ) -> HandlerResult<PaneInfoReply> {
+    pub(crate) fn handle_pane_show(&mut self, target: &PaneTarget) -> HandlerResult<PaneInfoReply> {
         let (_, pane_id) = self.endpoint_pane(&target.pane_id)?;
         let Some(outcome) = self.state.show_pane(pane_id) else {
             return Err(pane_missing(&target.pane_id).into());

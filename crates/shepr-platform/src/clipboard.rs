@@ -490,7 +490,8 @@ enum Startup {
 /// A wrapper can read stdin and sleep without ever owning the selection.
 /// There is no acknowledgement on this pipe. Waiting for exit could block
 /// until the next copy, and reading back matching text cannot identify the
-/// owner. Keep the short early-failure window, then leave the helper alone.
+/// owner. Keep the short early-failure window, then leave the helper alone
+/// until later copies supersede it (see [`ChildSlot::selection`]).
 fn wait_for_selection_owner_startup(
     mut child: std::process::Child,
     slot: ChildSlot,

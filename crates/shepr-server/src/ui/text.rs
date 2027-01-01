@@ -1,17 +1,19 @@
 use ratatui::style::Style;
 use ratatui::text::Span;
 
-#[cfg(test)]
-pub(crate) fn display_width(text: &str) -> usize {
-    let span = Span::raw(text);
-    shepr_term::width::rendered_text_width(span.styled_graphemes(Style::default()).map(|g| g.symbol))
-}
-
 pub(crate) fn truncate_end(text: &str, max_width: usize) -> String {
     let span = Span::raw(text);
     shepr_term::width::truncate_end(
         span.styled_graphemes(Style::default()).map(|g| g.symbol),
         max_width,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn display_width(text: &str) -> usize {
+    let span = Span::raw(text);
+    shepr_term::width::rendered_text_width(
+        span.styled_graphemes(Style::default()).map(|g| g.symbol),
     )
 }
 
@@ -31,7 +33,10 @@ mod tests {
             for limit in 1..=width {
                 assert_eq!(super::truncate_end(&label, limit), "\u{2026}");
             }
-            assert_eq!(super::truncate_end(&label, width + 1), format!("{glyph}\u{2026}"));
+            assert_eq!(
+                super::truncate_end(&label, width + 1),
+                format!("{glyph}\u{2026}")
+            );
             assert_eq!(super::truncate_end(&label, width + 2), label);
         }
     }

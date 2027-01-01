@@ -364,8 +364,12 @@ fn supervise_run(
         }
     };
     let drains = Streams {
-        stdout: specs.stdout.map(|spec| start(child.stdout.take().map(OwnedFd::from), spec)),
-        stderr: specs.stderr.map(|spec| start(child.stderr.take().map(OwnedFd::from), spec)),
+        stdout: specs
+            .stdout
+            .map(|spec| start(child.stdout.take().map(OwnedFd::from), spec)),
+        stderr: specs
+            .stderr
+            .map(|spec| start(child.stderr.take().map(OwnedFd::from), spec)),
         extra: extra_reads
             .into_iter()
             .zip(&specs.extra)
@@ -956,7 +960,10 @@ mod tests {
             report.end
         );
         assert_eq!(report.streams.stdout.expect("body").bytes, b"body");
-        assert_eq!(report.streams.stderr.expect("diagnostic").bytes, b"diagnostic");
+        assert_eq!(
+            report.streams.stderr.expect("diagnostic").bytes,
+            b"diagnostic"
+        );
         assert_eq!(report.streams.extra[0].bytes, b"HTTP/2 429\r\n");
         assert!(report.streams.extra[0].eof);
     }
@@ -1156,7 +1163,13 @@ mod tests {
     fn a_spawn_failure_releases_its_reservation() {
         static BUDGET: ChildBudget = ChildBudget::new("test", 1);
         let root = shepr_test_support::ScratchDir::new("supervised-spawn");
-        let report = run(&BUDGET, &root.join("missing"), None, Streams::default(), WAIT);
+        let report = run(
+            &BUDGET,
+            &root.join("missing"),
+            None,
+            Streams::default(),
+            WAIT,
+        );
         assert!(matches!(report.end, ChildEnd::Spawn(_)));
         wait_until_released(&BUDGET);
     }

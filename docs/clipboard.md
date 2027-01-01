@@ -57,13 +57,14 @@ The TUI decides once, at launch, from its own environment:
   - On X11 (`DISPLAY` set) it uses `xclip` or `xsel`, once for the clipboard
     and once for the primary selection.
 
-  After writing the text, shepr watches for an early failure from `wl-copy`
-  for up to 100 ms. If it is still running, it may be serving the selection.
-  shepr cannot confirm ownership and does not repeat the copy. Setting the
-  primary selection is best effort. Each client can track up to eight such
-  Wayland helpers at once, including both selections. At that limit shepr
-  skips Wayland until a helper exits. If no clipboard helper is available or
-  all fail, shepr falls back to OSC 52. For a copy you made yourself, a notice
+  `wl-copy` normally exits once it has set the selection, leaving a copy of
+  itself in the background to serve pastes. shepr watches it for up to 100 ms.
+  One that is still running then may be serving the selection itself. shepr
+  counts that copy as done and does not repeat it. Setting the primary
+  selection is best effort. Each client tracks up to eight such helpers. At
+  that limit it ends all but the two newest, whose text later copies have
+  replaced. If no clipboard helper is available or all fail, shepr falls
+  back to OSC 52. For a copy you made yourself, a notice
   then says so and names the package to check.
 - **SSH or VS Code remote.** When any of those variables is set, shepr writes
   OSC 52 to the host terminal, which sets the clipboard on the machine you are
@@ -97,8 +98,9 @@ and ignore the primary one. shepr cannot observe either.
   Dictation Copy writes only the clipboard. Successful pane dictation
   pastes without changing either selection. The rules for automatically
   sending dictation in a pane or Master are in `shepr man drive`.
-- **Master drafts.** Both editors turn each tab into one space, treat CRLF
-  and CR as line breaks and discard other controls except LF.
+- **Master drafts.** The TUI and the native window keep tabs, so pasted code is
+  sent with its indentation. They treat CRLF and CR as line breaks and discard
+  other controls except LF.
 - **Into shepr's own prompts.** In Master, copy-mode search and overlay prompts,
   `ctrl+v` reads through the same clipboard route selected when shepr starts.
   A local helper route reads with `wl-paste`, `xclip` or `xsel`. An SSH or VS

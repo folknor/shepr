@@ -1120,7 +1120,11 @@ mod tests {
             assert_eq!(wait["outcome"], "unknown");
             assert!(failed);
             assert_eq!(row["login_refused"], true);
-            assert!(row["error"].as_str().is_some_and(|s| s.contains("SSH login")));
+            assert!(
+                row["error"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("SSH login"))
+            );
             assert_eq!(
                 row.to_string().contains("private-diagnostic"),
                 stage == FailureStage::Refused

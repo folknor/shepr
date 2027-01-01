@@ -20,8 +20,13 @@ pub fn ensure_local(
     paths: &shepr_paths::AppPaths,
     machines: &[shepr_config::MachineConfig],
 ) -> Result<Option<String>, shepr_launch::local_server::LaunchError> {
-    let socket_path = paths.server_address().socket().to_path_buf();
-    shepr_platform::structured_log!(INFO, event = launch.attach, outcome = Started, path = %socket_path.display(), "auto-detect launch starting");
+    shepr_platform::structured_log!(
+        INFO,
+        event = launch.attach,
+        outcome = Started,
+        runtime_address = paths.server_address().is_runtime_address(),
+        "auto-detect launch starting"
+    );
 
     use shepr_launch::local_server::{BuildCheck, SERVER_READY_TIMEOUT, ensure_running};
     match ensure_running(paths, SERVER_READY_TIMEOUT, BuildCheck::BeforeAttach) {

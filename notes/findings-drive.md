@@ -65,29 +65,6 @@ Use ProjectName for the target lookup and a resolved project carrying key, absol
 
 - Sessions is a second lifecycle map beside terminal_runtimes. server/app/runtime.rs shutdown_pane_runtime removes both, pane_launch.rs LaunchOutcome::Failed removes only the runtime, Sessions::launched mutates any entry by pane, and drive_read overlays terminal.start_failure on the stored launch. Retaining the failed submission for wait is useful. Encode failed-with-receipt separately from a live session holding a sender. Test failed launch, placeholder closure and replacement, including that an old sender cannot survive. Submission::message similarly relies on calling before observe clears expected and uses expect. Split prepared text from pending/accepted evidence with a consuming constructor. No current operator-triggered panic established at that expect.
 
-## DRV-024 - The submission envelope and hook protocol are written several times
-
-**Hygiene hunt, drive-api.**
-
-- hooks/drive_common.py submission and server/app/drive.rs Submission::new independently implement the tag, UUIDv4, nonblank, control and UTF-8 size rules. Server limits, Python, src/cli/spec.rs help and docs/drive.md all spell 4096. Rust generates the UUID manually using two ambient unpredictable_token calls and erases their error. Python hardcodes offsets and length. External hooks need standalone code. Generate constants from a shared contract and pass deterministic IDs into the reducer. hooks/drive_test.py and the Rust exact-evidence tests cover parts separately. Add one shared corpus crossing both directions, including tabs, newline, multibyte boundary, noncanonical UUID and controls. Retain the underlying entropy error in a safe local diagnostic.
-- API/schema.rs owns method names and RequestId, yet src/cli/drive.rs uses "cli:drive" for all calls and drive_common.py, drive.py and codex_notify.py spell drive.observe, claude-stop, codex-turn, source names and the ok envelope. The ordinary pane report path in server/app/api/panes/reports.rs uses ReportOrigin::parse, drive_observe uses string comparisons. The abstract address prefix is duplicated in Rust, Python and drive_test.py. Generate a standalone hook contract at embedding or enforce it with a Rust socket fixture that actually parses the hook request and responds with the production encoder. Add drive to Request constructors and distinguish method labels from per-request correlation.
-
-**Hygiene hunt, agents-host.**
-
-- **The drive scripts are a separate handwritten protocol.** integration/drive_common.py submission repeats server/app/drive.rs Submission::new and server/limits.rs DRIVE_PROMPT_BYTES (4096), tag syntax and control policy. observe repeats api/schema.rs drive.observe. drive.py and codex_notify.py handwrite pane variables and official sources. drive.py and server/app/drive.rs drive_observe repeat the abstract socket prefix and 16-byte versus 32-hex offer size. integration/lib.rs claude_drive_hook gives 86400 seconds, drive.py uses 86390 after accept, 5 for accept, drive_common.py uses 4 for socket operations and server DRIVE_IO is 3. These are different phases, with no single total deadline. The scripts must be inline. Render a shared protocol description into them, derive phase allowances from one budget and extend drive_test.py with Rust-produced boundary vectors, delayed acknowledgement and expiry. Keep exact receipt evidence.
-
-**Design hunt, agents-host.**
-
-drive_common.py submission repeats the envelope, UUID spelling, byte cap and text restrictions of shepr-server/src/app/drive.rs Submission::new and uuid plus src/limits.rs DRIVE_PROMPT_BYTES. The 4096 limits agree today. drive.py and codex_notify.py hardcode sources and environment keys, and lib.rs claude_drive_hook takes a free string supplied by registration.rs as "release" and app/drive.rs as BuildProfile::Dev.marker(). Type that argument as BuildProfile. Generate shared literals and boundary cases from a lower-level submission contract, including multibyte limits and disallowed controls. Keep the server's exact receipt comparison and the hook's refusal to forward unrelated text. They are independent checks of the same submission.
-
-**Design hunt, drive-api.**
-
-*Keep the hook envelope contract in one place*
-
-High confidence. server/app/drive.rs Submission::new and uuid, server/limits.rs DRIVE_PROMPT_BYTES, integration/drive_common.py submission and src/cli/spec.rs drive_command independently encode parts of the same envelope and prompt limit. The current 4096-byte limits agree. Python validates canonical v4 syntax and Rust generates it. integration/lib.rs claude_drive_hook sets 86400 seconds while integration/drive.py uses 86390 seconds for the client read. The shorter timeout leaves a margin, but its relationship to the outer timeout exists only in the literals.
-
-Define the byte limit, tag format and hook timeout policy once in shared drive vocabulary or the integration asset builder. Generate embedded constants for both hooks and help. Keep independent validation where data enters each runtime. Pass actual Rust-generated tagged prompts and boundary cases through the existing integration/drive_test.py harness, which today constructs its own example tag. Keep provider-specific extraction separate. Claude checks main session and prompt id, Codex takes only the last input. Searching older inputs for a match would change the proof.
-
 ## DRV-026 - Hooks assume different Python interpreters and encodings
 
 **Hygiene hunt, agents-host.**
@@ -195,18 +172,6 @@ Put conversion from Pong to an answering state and ServerIdentity in shepr-api. 
 **Design hunt, drive-api.**
 
 - **CLI exit values, high confidence.** src/main.rs ProcessExit and src/cli/error.rs CliError::exit_status already express the allowed outcomes. Successful command handlers still return i32, including i32::from(error) in drive, and ProcessExit::from_cli_code accepts stop-specific codes from any command. Return ProcessExit or a smaller success/failure type internally. Reserve integer conversion for clap and process boundaries.
-
-## DRV-056 - CLI parse and endpoint failures lose their reason
-
-**Hygiene hunt, drive-api.**
-
-- src/cli/drive.rs parse discards typed lookup and expected-profile JSON errors with ok(). cli.rs then reports a typed parser mismatch, just as it does for an internal clap schema mistake. status --all with a scope needs a separate all_scope_refusal pass to recover its real usage error. Return a typed parse error distinguishing invalid combination, malformed private input and programmer mismatch. Test errors without echoing private argv. src/cli/fleet.rs failure_label, preflight/words.rs result_notices and drive::remote_error also choose separate wording for the same endpoint failure classes. Use shepr-launch guidance with explicit context for compact rows, interactive hints and sanitized post-send errors. Test login refusal before and after send.
-
-## DRV-057 - The restart prompt maps read errors to a silent no
-
-**Hygiene hunt, drive-api.**
-
-- src/preflight.rs confirm writes the question with a panicking macro before checking flush, maps read errors to a silent no and read_answer_line grows a Vec until newline or EOF. Keeping the server on uncertainty is right. Bound storage while draining just the first line, distinguish IO failure from refusal and test interrupted input, a long line and preserved type-ahead. stdin and stderr being terminals does not establish a common controlling terminal for SSH. Treat an unavailable prompt as an explicit outcome. src/main.rs random_nested_message also samples kernel entropy for presentation with fallback index zero. This is harmless ambient policy at the edge. Pass the selection to the formatter for deterministic tests if retained.
 
 ## DRV-059 - Narrow hook vocabularies need a round-trip check
 

@@ -155,7 +155,10 @@ impl ClientShellState {
                 let retry = shepr_launch::guidance::failure_client_action(
                     shepr_launch::FailureDisposition::Authentication,
                 );
-                format!("{retry} Restart shepr for an interactive login.\n{}", diagnostic.message)
+                format!(
+                    "{retry} Restart shepr for an interactive login.\n{}",
+                    diagnostic.message
+                )
             } else {
                 diagnostic.message.clone()
             },

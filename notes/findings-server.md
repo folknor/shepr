@@ -209,38 +209,6 @@ server baseline after each successful delivery.
   classify collection errors centrally at framing. Today transport
   oversized handling generally matches only the outer framing variant.
 
-## SRV-039 - Command replies are declared apart from commands
-
-**Hygiene hunt, server-core.**
-
-* protocol/command.rs generates commands, kinds and traits in one
-  declaration but separately maintains EndpointReply, conversion payloads
-  and CommandKind::accepts_reply. Exhaustiveness catches missing arms,
-  not a wrong Done versus PaneInfo choice. Put the reply kind in the
-  command declaration and generate validation and responder types.
-  Existing reply_contract_tests are examples, extend to every kind.
-  In client_transport.rs the post-handshake wildcard currently covers
-  only EndpointHello according to protocol/input.rs ClientMessage.
-  Its comment about a direct terminal client is stale, and future
-  commands would silently disappear. Match EndpointHello explicitly
-  and let Rust require a decision on each new variant.
-
-**Design hunt, server-core.**
-
-*Finish the typed command contract and keep queue accounting local*
-
-High confidence. The macro in shepr-protocol/command.rs generates command
-kinds, names and routing. CommandKind::accepts_reply separately lists the
-allowed reply for each kind. The app handlers under app/api.rs and app/api/
-and the loop in server/headless/endpoint_requests.rs construct unrestricted
-EndpointReply values. For example PaneZoom returns Done and PaneShow returns
-PaneInfo. A swap compiles and is discovered only by the receiver. I found
-no mismatch in those cases. Declare the reply payload alongside each
-command and generate both accepts_reply and the typed server adapters.
-Keep shepr-client/endpoint/hub.rs and shell/ledger.rs using that check.
-Work::accepts_reply is a separate question about the continuation that
-will consume a result.
-
 ## SRV-040 - The build id format is written in several scripts
 
 **Hygiene hunt, server-core.**
@@ -273,20 +241,6 @@ will consume a result.
   updates. The exhaustive TryFrom currently enforces review. A shared
   post-handshake payload enum could eliminate the field copies.
 
-## SRV-042 - Border titles are cut by character instead of grapheme
-
-**Hygiene hunt, server-core.**
-
-* ui/text.rs truncate_end measures the whole string with UnicodeWidthStr
-  but cuts by UnicodeWidthChar. shepr-client/shell/presentation/text.rs
-  truncate_end cuts graphemes. A joined emoji followed by enough text
-  can be cut after the joiner in a border while remaining whole in the
-  sidebar. ui/panes.rs then hands the result to ratatui. Move rendered
-  width and grapheme clipping to a common terminal text owner, test
-  identical output for sequences with joiners, variation selectors,
-  combining marks and CJK at every narrow width. Current server tests
-  cover CJK.
-
 ## SRV-046 - Pane and workspace creation share one event name
 
 **Hygiene hunt, server-core.**
@@ -299,22 +253,6 @@ will consume a result.
   requested work, recoverable fallback and repeated retry. Test event
   key and level for each case. The correct operator severity needs a
   product choice.
-
-## SRV-050 - Diagnostics have no sink when the log file fails
-
-**Hygiene hunt, server-core.**
-
-* start_file_logging installs a panic hook only on file success.
-  shepr-platform/logging.rs init_file_logging_with_config returns
-  unavailable before installing any subscriber when opening fails.
-  The daemon keeps the boot log and caps panic count on that path,
-  but ordinary structured warnings then have no subscriber in a normal
-  fresh process. If redirect_stderr_to_null fails after file success,
-  the boot log remains attached and the previous panic hook still
-  writes without that cap. A count cap is also not a byte cap. Give
-  the daemon an explicit bounded fallback sink for severe diagnostics,
-  including redirect failure, and test both faults with repeated panics
-  and ordinary warnings. The boot log belongs to the launch path.
 
 ## SRV-052 - Consequences of a change are recomputed by each caller
 

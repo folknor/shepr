@@ -215,6 +215,25 @@ fn short_hostname(name: &str) -> &str {
     name.split_once('.').map_or(name, |(short, _)| short)
 }
 
+/// Whether `fd` is this process's controlling terminal with this process in
+/// its foreground: a question written there is seen, and its answer can be
+/// read.
+///
+/// The kernel answers `tcgetpgrp` only for the controlling terminal and a
+/// process has at most one, so two descriptors that both pass are the same
+/// terminal. That holds whatever name each was opened under (`/dev/tty`, a
+/// `/dev/pts` entry, or one from another mount namespace), which comparing
+/// device nodes would get wrong. The one exception is a pty master, which
+/// reports the group of its other side, and no shell hands one out as stdin.
+pub fn is_foreground_terminal(fd: std::os::fd::BorrowedFd<'_>) -> bool {
+    use std::os::fd::AsRawFd as _;
+
+    // SAFETY: tcgetpgrp(3) on a descriptor borrowed for the call, and
+    // getpgrp(2), which cannot fail; neither touches memory of ours.
+    let (foreground, own) = unsafe { (libc::tcgetpgrp(fd.as_raw_fd()), libc::getpgrp()) };
+    foreground == own
+}
+
 pub fn effective_uid() -> libc::uid_t {
     // SAFETY: geteuid(2) takes no arguments, cannot fail and touches no memory.
     unsafe { libc::geteuid() }
@@ -229,6 +248,24 @@ mod tests {
         let error = super::install_signal(libc::SIGKILL, super::discard_signal, 0)
             .expect_err("uncatchable");
         assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+    }
+
+    /// Neither a file nor a terminal this process does not run on.
+    #[test]
+    fn only_the_controlling_terminal_can_be_prompted_on() {
+        use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd};
+
+        let null = std::fs::File::open("/dev/null").expect("open the null device");
+        assert!(!super::is_foreground_terminal(null.as_fd()));
+
+        // SAFETY: posix_openpt returns a new descriptor or a negative value.
+        let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+        assert!(master >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: the open succeeded, so the descriptor is ours to own.
+        let master = unsafe { OwnedFd::from_raw_fd(master) };
+        // SAFETY: isatty only inspects the live descriptor.
+        assert_eq!(unsafe { libc::isatty(master.as_raw_fd()) }, 1);
+        assert!(!super::is_foreground_terminal(master.as_fd()));
     }
 
     #[test]

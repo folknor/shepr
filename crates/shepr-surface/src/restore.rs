@@ -80,9 +80,8 @@ impl RestoreRow {
     pub fn new(area: Rect, unknown: bool) -> Self {
         let resume = RestoreChoice::Resume.binding(unknown);
         let close = RestoreChoice::Close.binding(unknown);
-        let width = |label: &str| {
-            u16::try_from(shepr_term::width::text_width(label)).unwrap_or(u16::MAX)
-        };
+        let width =
+            |label: &str| u16::try_from(shepr_term::width::text_width(label)).unwrap_or(u16::MAX);
         let (resume, close) = [(resume.full, close.full), (resume.compact, close.compact)]
             .into_iter()
             .find(|(a, b)| width(a) + width(b) < area.width)

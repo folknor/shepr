@@ -253,23 +253,6 @@ cannot print it into the preamble, and there is no other channel to the client.
   launch serialization or revalidate identity at phase changes. Test directory replacement and
   concurrent launches without claiming two active servers.
 
-## NET-057 - Client logs can keep private paths and command output
-
-**Hygiene hunt, client-remote.**
-
-- **Logging raw detail can retain private text.** R/machine/ssh_metadata.rs store logs target
-  and full executable path at debug. R/machine_ssh.rs prepare_for_launch logs the raw target at
-  warn. R/ssh.rs command_failed and R/bridge.rs ssh_bridge_exit_error_with_session include up to
-  16 KiB of stderr. E/hub.rs attempt_failed logs the resulting text. L/local_server.rs
-  launch_with_outcome copies up to 4096 bytes of boot stderr into a structured warning, and
-  L/guidance.rs appends it to failure messages. Usernames, home paths, banners and configuration
-  fragments can cross into persistent client logs. Terminal control filtering is not redaction.
-  I found no evidence of a password or dictation payload actually logged. R/fleet.rs
-  deliberately suppresses post-send drive diagnostics and the relay avoids input buffers. Keep
-  those properties. Log endpoint label, stage, class, bounded safe detail and identifiers, leave
-  private output at its owner, and test sentinel exclusion and length.
-  scripts/check_structured_logs.py checks event shape but cannot infer sensitivity.
-
 ## NET-058 - Lifecycle log lines differ in fields and levels
 
 **Hygiene hunt, client-remote.**

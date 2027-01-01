@@ -235,10 +235,7 @@ impl<T> Handled<T> {
     }
 
     /// `reply`, moving nobody, with the effects the handler actually committed.
-    pub(crate) fn reply_with_effects(
-        reply: T,
-        effects: EndpointEffects,
-    ) -> HandlerResult<T> {
+    pub(crate) fn reply_with_effects(reply: T, effects: EndpointEffects) -> HandlerResult<T> {
         Ok(Self {
             reply,
             navigate: None,

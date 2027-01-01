@@ -380,8 +380,8 @@ macro_rules! define_endpoint_commands {
                 }
             }
 
-            #[cfg(test)]
-            const ALL: &[Self] = &[$(Self::$loop_variant,)+ $(Self::$app_variant,)+];
+            /// Every kind, for checks that must cover all of them.
+            pub const ALL: &[Self] =&[$(Self::$loop_variant,)+ $(Self::$app_variant,)+];
 
             pub fn name(self) -> &'static str {
                 match self {
@@ -1124,7 +1124,13 @@ mod reply_contract_tests {
                         scroll: None,
                     }),
                 },
-                &[K::PaneSplit, K::PaneFocus, K::PaneShow, K::PaneRename, K::PaneScroll],
+                &[
+                    K::PaneSplit,
+                    K::PaneFocus,
+                    K::PaneShow,
+                    K::PaneRename,
+                    K::PaneScroll,
+                ],
             ),
             (
                 R::PaneSelection {

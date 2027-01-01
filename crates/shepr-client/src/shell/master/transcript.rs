@@ -111,7 +111,7 @@ impl Rows {
                         self.line();
                         continue;
                     }
-                    "\t" => "    ",
+                    "\t" => super::view::TAB,
                     g if g.contains(char::is_control) => continue,
                     g => g,
                 };

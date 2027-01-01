@@ -13,8 +13,8 @@
 //!    server, and probe again under it.
 //! 3. Start `shepr-server --client-spawned` detached in its own session, its
 //!    stderr going to a boot log in the runtime directory until its own
-//!    logging is up, and hold it in a
-//!    guard that cancels an unpublished daemon on launch failure.
+//!    logging is up (or for its whole life, in bounded amounts, if its log
+//!    file cannot be opened), and hold it in a guard that cancels an unpublished daemon on launch failure.
 //! 4. Poll until the child answers a status request with this build's
 //!    identity, noticing a child that dies on the way. Any answer from the child
 //!    already protects its final save from launch cancellation.
@@ -224,7 +224,12 @@ pub fn ensure_running(
     // daemon. Resolve it after transition waits so a missing install cannot
     // prevent attaching to a server that is already coming up.
     let server = server_executable().map_err(LaunchError::Executable)?;
-    shepr_platform::structured_log!(INFO, event = launch.server_start, outcome = Started, "no server running, starting the server daemon");
+    shepr_platform::structured_log!(
+        INFO,
+        event = launch.server_start,
+        outcome = Started,
+        "no server running, starting the server daemon"
+    );
     let launched = launch_daemon(paths, &server, timeout)?;
     let status = accept_running(paths, launched.status, build_check)?;
     Ok(ServerReady {
@@ -803,10 +808,11 @@ fn launch_with_outcome(
                 // The boot log is not emptied here: a server whose own log
                 // file could not be opened writes its ready notice saying so
                 // into it and keeps it as the only record of its later
-                // panics, so emptying it would hide that there is no server
-                // log. A server with a log points stderr at /dev/null once
-                // it is up and leaves nothing here; one without reports only
-                // a capped number of panics. The next launch empties it.
+                // failures, so emptying it would hide that there is no
+                // server log. A server with a log points stderr at /dev/null
+                // once it is up and leaves nothing here; one without adds
+                // only bounded summaries of severe events and a capped
+                // number of panics. The next launch empties it.
                 daemon.disarm();
                 let boot_notice =
                     ready_boot_notice_for_launch(files.boot_log, started_by_this_call);

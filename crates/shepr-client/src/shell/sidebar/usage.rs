@@ -13,8 +13,8 @@ use ratatui::{
 };
 
 use crate::usage::{
-    Account, CODEX_RESETS_URL, Figure, RESET_SOURCE as SOURCE, Standing,
-    login_problem, reset_text, reset_visible,
+    Account, CODEX_RESETS_URL, Figure, RESET_SOURCE as SOURCE, Standing, login_problem, reset_text,
+    reset_visible,
 };
 
 pub(super) struct Panel {
@@ -274,10 +274,10 @@ impl Panel {
 
 #[cfg(test)]
 mod tests {
-    use crate::usage::merge;
     use super::*;
     use crate::endpoint::ClientEndpointId;
     use crate::shell::tests::{frame_rows, state_with_remote};
+    use crate::usage::merge;
     use shepr_protocol::usage::{
         Announcement, CodexReset, Health, Provider, Reading, ResetCheck, ResetTime, Scope, Window,
     };

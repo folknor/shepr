@@ -32,6 +32,15 @@ pub(super) const BOOT_LOG_TAIL_BYTES: u64 = 4096;
 /// cannot open. Raw panic reports have a separate allowance.
 pub(super) const SERVER_FALLBACK_BYTES: usize = 64 * 1024;
 
+/// Characters of an event's name or outcome kept in such a summary. Every
+/// real one is shorter.
+pub(super) const SERVER_FALLBACK_FIELD_CHARS: usize = 96;
+
+/// How long an exiting server waits for its last summaries to reach stderr.
+/// Writing them takes no time unless the terminal behind stderr is stalled,
+/// and that must not hold up a stop.
+pub(super) const SERVER_FALLBACK_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Largest owner marker the runtime artifact sweep reads.
 /// An owner identity tag is well under this, so anything larger is not a
 /// marker and is left alone unread.
@@ -70,9 +79,18 @@ pub(super) const SUPERVISED_READ_CHUNK_BYTES: usize = 8192;
 /// The interval limits shutdown delay without continuously polling.
 pub(super) const CLIENT_STREAM_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Space for both selections and overlapping replacements. A stuck helper
-/// retains its place without consuming a finite helper or daemon slot.
+/// Space for both selections and overlapping replacements. At the limit the
+/// helpers of superseded copies are ended, so only one stuck in the kernel
+/// keeps its place, without consuming a finite helper or daemon slot.
 pub(super) const MAX_SELECTION_CHILDREN: usize = 8;
+
+/// The newest selection helpers, never ended to make room: one for the
+/// clipboard and one for the primary selection of the last copy.
+pub(super) const CURRENT_SELECTION_CHILDREN: usize = 2;
+
+/// Polls at [`HELPER_PROCESS_POLL_INTERVAL`] for a slot after superseded
+/// helpers were killed. A killed process is normally gone by the first.
+pub(super) const SUPERSEDED_HELPER_POLLS: usize = 20;
 
 /// Leave room for concurrent launches and failed launches still being reaped.
 pub(super) const MAX_DAEMON_CHILDREN: usize = 8;

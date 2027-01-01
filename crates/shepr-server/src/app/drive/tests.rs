@@ -43,8 +43,17 @@ fn drive_hooks_validate_observation_replies_and_tagged_submissions() {
     let full = "\u{f8}".repeat(shepr_api::MAX_DRIVE_PROMPT_BYTES / 2);
     let mut cases = Vec::new();
     for text in [
-        "", " \t", "one\n\ttwo", "a\r", "a\0", "a\u{1b}", "a\u{7f}", "a\u{80}", "a\u{9f}",
-        &full, &format!("{full}a"),
+        "",
+        " \t",
+        "one\n\ttwo",
+        "a\r",
+        "a\0",
+        "a\u{1b}",
+        "a\u{7f}",
+        "a\u{80}",
+        "a\u{9f}",
+        &full,
+        &format!("{full}a"),
     ] {
         let valid = Prompt::allocate(text, || Ok(id.clone())).is_ok();
         cases.push((tagged_prompt(&id, text), valid));

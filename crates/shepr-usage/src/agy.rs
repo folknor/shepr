@@ -14,8 +14,8 @@ use crate::secret::SecretBuffer;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use shepr_platform::supervised::{
-    ChildBudget, ChildEnd, Overflow, PreparedChild, StreamReport, StreamSpec, Streams, SupervisedRun,
-    run_supervised,
+    ChildBudget, ChildEnd, Overflow, PreparedChild, StreamReport, StreamSpec, Streams,
+    SupervisedRun, run_supervised,
 };
 use std::ffi::OsString;
 use std::fs;

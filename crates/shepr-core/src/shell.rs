@@ -1,30 +1,61 @@
-//! The validated pane shell path, shared by config and the PTY.
+//! The pane shells shepr runs, and the validated path of one, shared by config
+//! and the PTY.
 
 use std::path::{Path, PathBuf};
 
-/// An absolute pane shell path accepted by configuration validation.
+/// The shells a pane may run. Agent resume types a command into the pane's
+/// shell quoted as POSIX words (`crate::shell_quote`), which only the POSIX
+/// family parses as written: nu has no `'\''` concatenation and csh expands
+/// `!` inside single quotes. So [`ResolvedShell::new`] admits these alone.
+pub const POSIX_SHELL_NAMES: &[&str] = &["sh", "bash", "dash", "zsh", "ksh", "mksh"];
+
+/// Whether a program name names a shell a pane may run, from
+/// [`POSIX_SHELL_NAMES`].
+pub fn is_pane_shell_name(name: &str) -> bool {
+    POSIX_SHELL_NAMES.contains(&name)
+}
+
+/// The absolute path of a shell named in [`POSIX_SHELL_NAMES`].
 ///
-/// The validation callback owns executable access and shell-name policy. Keeping
-/// the path carrier here lets the PTY consume it without depending on config.
+/// Keeping it here lets the PTY consume it without depending on config.
+/// Whether the file can be executed is for the resolver that found it, which
+/// reads the disk; this type holds only what the path itself says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedShell(PathBuf);
 
 impl ResolvedShell {
-    /// Mint a shell only after the caller's shell validation succeeds.
-    ///
-    /// The check is a callback because recognizing a usable shell name lives in
-    /// shepr-platform, which core cannot depend on; moving the type into
-    /// platform instead would tie pty and config to it for one check, and test
-    /// fixtures pass a permissive check so stand-in shells are accepted.
-    pub fn validate(
-        path: PathBuf,
-        validate: impl FnOnce(&Path) -> Result<(), String>,
-    ) -> Result<Self, String> {
+    /// The error reads on from the name of the setting the path came from.
+    pub fn new(path: PathBuf) -> Result<Self, String> {
         if !path.is_absolute() {
-            return Err("pane shell must be an absolute path".to_owned());
+            return Err(format!(
+                "resolves to {}, which is not an absolute path",
+                path.display()
+            ));
         }
-        validate(&path)?;
+        if !path
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(is_pane_shell_name)
+        {
+            return Err(format!(
+                "resolves to {}, which is not a POSIX shell shepr can run panes in ({})",
+                path.display(),
+                POSIX_SHELL_NAMES.join(", ")
+            ));
+        }
         Ok(Self(path))
+    }
+
+    /// A stand-in program under any name, for the fixture crates only: a
+    /// textlint rule refuses a call anywhere else.
+    ///
+    /// # Panics
+    ///
+    /// When `path` is not absolute.
+    #[doc(hidden)]
+    pub fn for_fixture(path: PathBuf) -> Self {
+        assert!(path.is_absolute(), "fixture shell {}", path.display());
+        Self(path)
     }
 
     pub fn path(&self) -> &Path {
@@ -38,13 +69,21 @@ mod tests {
 
     #[test]
     fn a_relative_shell_is_never_minted() {
-        let mut validated = false;
-        let err = ResolvedShell::validate("zsh".into(), |_| {
-            validated = true;
-            Ok(())
-        })
-        .expect_err("relative shell");
-        assert!(err.contains("absolute"));
-        assert!(!validated, "the caller's check never sees a relative path");
+        let err = ResolvedShell::new("zsh".into()).expect_err("relative shell");
+        assert!(err.contains("absolute"), "{err}");
+    }
+
+    #[test]
+    fn only_the_shared_list_is_minted() {
+        for name in POSIX_SHELL_NAMES {
+            let path = Path::new("/nonexistent").join(name);
+            let shell = ResolvedShell::new(path.clone()).expect("a listed shell");
+            assert_eq!(shell.path(), path);
+        }
+        for name in ["fish", "nu", "BASH", "-bash", "sh.fixture"] {
+            let err = ResolvedShell::new(Path::new("/nonexistent").join(name))
+                .expect_err("an unlisted shell");
+            assert!(err.contains("not a POSIX shell"), "{err}");
+        }
     }
 }

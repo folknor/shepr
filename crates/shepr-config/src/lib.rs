@@ -239,11 +239,11 @@ mod tests {
             .step_by(2)
             .skip(1)
             .collect::<Vec<_>>();
-        assert_eq!(names, shepr_platform::POSIX_SHELL_NAMES);
+        assert_eq!(names, shepr_core::shell::POSIX_SHELL_NAMES);
         let template = DEFAULT_SERVER_CONFIG.replace("\n# ", " ");
         for allowed in [
             super::model::MASTER_EFFORTS,
-            shepr_platform::POSIX_SHELL_NAMES,
+            shepr_core::shell::POSIX_SHELL_NAMES,
         ] {
             let (last, rest) = allowed.split_last().expect("nonempty choices");
             assert!(template.contains(&format!("{} or {last}", rest.join(", "))));

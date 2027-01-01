@@ -31,7 +31,6 @@ shepr-vt = { path = "../shepr-vt" }
 # `net` provides `AsyncFd`, which the headless loop waits on its listeners with.
 tokio = { workspace = true, features = ["net"] }
 tracing = { workspace = true }
-unicode-width = { workspace = true }
 zbus = { workspace = true }
 
 [dev-dependencies]

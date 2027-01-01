@@ -114,7 +114,12 @@ mod tests {
         }
         let quoted = WorkingDirectoryReport::Path(b"\"/dir \"".to_vec());
         assert_eq!(parse_reported_cwd(&quoted, None), Some("/dir ".into()));
-        for uri in ["file://host", "file:///dir%00", "file:///dir%F", "file:///dir%GG"] {
+        for uri in [
+            "file://host",
+            "file:///dir%00",
+            "file:///dir%F",
+            "file:///dir%GG",
+        ] {
             assert!(parse_file_uri_cwd(uri.as_bytes(), None).is_none());
         }
     }

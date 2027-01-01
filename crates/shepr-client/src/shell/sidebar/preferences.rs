@@ -159,21 +159,45 @@ pub(in crate::shell) enum PreferencesStoreError {
     Publish(io::Error),
 }
 
+impl PreferencesStoreError {
+    /// What was being done. With the kind it is what the log keeps; the path
+    /// and the full error are only for the operator.
+    fn stage(&self) -> &'static str {
+        match self {
+            Self::InvalidPath { .. } => "locate client shell state",
+            Self::CreateDirectory(_) => "create client shell state directory",
+            Self::Encode(_) => "encode client shell state",
+            Self::Lock(_) => "lock client shell state directory",
+            Self::Read(_) => "read client shell state",
+            Self::Publish(_) => "replace client shell state",
+        }
+    }
+
+    fn kind(&self) -> io::ErrorKind {
+        match self {
+            Self::InvalidPath { .. } => io::ErrorKind::InvalidInput,
+            Self::Encode(_) => io::ErrorKind::InvalidData,
+            Self::CreateDirectory(error)
+            | Self::Lock(error)
+            | Self::Read(error)
+            | Self::Publish(error) => error.kind(),
+        }
+    }
+}
+
 impl std::fmt::Display for PreferencesStoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (stage, error) = match self {
+        let error: &dyn std::fmt::Display = match self {
             Self::InvalidPath { path } => {
                 return write!(f, "invalid state path {}", path.display());
             }
-            Self::CreateDirectory(error) => ("create client shell state directory", error),
-            Self::Encode(error) => {
-                return write!(f, "failed to encode client shell state: {error}");
-            }
-            Self::Lock(error) => ("lock client shell state directory", error),
-            Self::Read(error) => ("read client shell state", error),
-            Self::Publish(error) => ("replace client shell state", error),
+            Self::Encode(error) => error,
+            Self::CreateDirectory(error)
+            | Self::Lock(error)
+            | Self::Read(error)
+            | Self::Publish(error) => error,
         };
-        write!(f, "failed to {stage}: {error}")
+        write!(f, "failed to {}: {error}", self.stage())
     }
 }
 
@@ -194,8 +218,7 @@ pub(in crate::shell) fn load(path: &Path) -> Option<ClientChromePreferences> {
         Err(error) => {
             shepr_platform::structured_log!(
                 WARN, event = client.preferences_read, outcome = Error,
-                path = %path.display(),
-                error = %error,
+                error_kind = ?error.kind(),
                 "failed to read client chrome preferences; using defaults"
             );
             None
@@ -323,7 +346,7 @@ impl ClientShellState {
         if let Err(error) = merge_store(path, &self.chrome.last_saved, &preferences) {
             shepr_platform::structured_log!(
                 WARN, event = client.preferences_write, outcome = Error,
-                path = %path.display(), %error, "failed to save sidebar preferences"
+                stage = error.stage(), error_kind = ?error.kind(), "failed to save sidebar preferences"
             );
             let message = format!("{}: {error}", path.display());
             self.set_endpoint_error(message, self.now);
