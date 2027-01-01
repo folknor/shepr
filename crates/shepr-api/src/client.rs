@@ -282,7 +282,8 @@ pub enum ApiClientError {
     /// A successful response with a result variant other than the one asked for.
     /// Keep it distinct from transport and JSON errors so callers do not
     /// classify a decoded protocol mismatch as server unavailability.
-    UnexpectedResult(String),
+    /// Holds the variant's name alone.
+    UnexpectedResult(&'static str),
 }
 
 /// A deadline-bounded request's failure: the socket could not be reached, or

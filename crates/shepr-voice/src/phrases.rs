@@ -121,7 +121,8 @@ impl PhraseSet {
             "That phrase or a repetition is already in use."
         );
         let index = self.entries.len();
-        self.forms.extend(forms.into_iter().map(|form| (form, index)));
+        self.forms
+            .extend(forms.into_iter().map(|form| (form, index)));
         self.entries.push(phrase);
         Ok(())
     }
@@ -595,9 +596,14 @@ impl Monitor {
         // A quiet gap elsewhere in the window can make a TV syllable look
         // prominent. Require at least 9 dB over every 96 ms stretch on
         // either side of the vowel before isolating it from its context.
-        for shoulder in [PEAK - LEAD..PEAK - VOWEL_RADIUS, PEAK + VOWEL_RADIUS + 1..SPAN] {
+        for shoulder in [
+            PEAK - LEAD..PEAK - VOWEL_RADIUS,
+            PEAK + VOWEL_RADIUS + 1..SPAN,
+        ] {
             for i in shoulder.start..=shoulder.end - SHOULDER {
-                let power: f32 = (i..i + SHOULDER).map(|j| self.frames[start + j].energy).sum();
+                let power: f32 = (i..i + SHOULDER)
+                    .map(|j| self.frames[start + j].energy)
+                    .sum();
                 if power * SHOULDER_RATIO > peak * SHOULDER as f32 {
                     return None;
                 }
@@ -637,8 +643,8 @@ fn focus<const ORDER: usize>(audio: &[f32], center: f32, fade_end: bool) -> Vec<
             }
             let distance = i as f32 - center;
             // Full band within 60 ms of center, high frequencies only beyond 85 ms.
-            let weight =
-                (((FULL_BAND + CROSSFADE) as f32 - distance.abs()) / CROSSFADE as f32).clamp(0., 1.);
+            let weight = (((FULL_BAND + CROSSFADE) as f32 - distance.abs()) / CROSSFADE as f32)
+                .clamp(0., 1.);
             let fade = if fade_end {
                 ((FADE_END as f32 - distance) / FADE_LENGTH as f32).clamp(0., 1.)
             } else {
@@ -807,7 +813,10 @@ mod tests {
                 id,
                 recording: Some(control),
             } => {
-                assert!(Arc::ptr_eq(&control, if id == PhraseId(1) { &first } else { &next }));
+                assert!(Arc::ptr_eq(
+                    &control,
+                    if id == PhraseId(1) { &first } else { &next }
+                ));
                 ids.push(id.0);
             }
             _ => panic!("unexpected event"),
@@ -910,12 +919,23 @@ mod tests {
         };
         let rejected = |text: &str| Phrase::new(PhraseId(1), Scope::Always, text).is_err();
         for text in [
-            "Thank you.", "Thank you!", "Thank you for watching.",
-            "Thank you for watching!", "Thanks for watching.", "Thanks for watching!",
-            "subscribe", "like and subscribe", "please subscribe",
-            "Takk for at du så på.", "Takk for at du så på!",
-            "teksting av nicolai winther", "undertekster av ai-media", "...", "you",
-            "(music)", &format!("[{}]", "a".repeat(27)),
+            "Thank you.",
+            "Thank you!",
+            "Thank you for watching.",
+            "Thank you for watching!",
+            "Thanks for watching.",
+            "Thanks for watching!",
+            "subscribe",
+            "like and subscribe",
+            "please subscribe",
+            "Takk for at du så på.",
+            "Takk for at du så på!",
+            "teksting av nicolai winther",
+            "undertekster av ai-media",
+            "...",
+            "you",
+            "(music)",
+            &format!("[{}]", "a".repeat(27)),
         ] {
             assert!(removed(text) && rejected(text));
         }

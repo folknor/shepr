@@ -18,10 +18,6 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## TUI-059 - The pane's cursor shows through a notice box
-
-In the terminal client the cursor of the pane below is drawn inside a notice.
-
 ## TUI-020 - A clipboard read still holds the input loop
 
 A failed reader now frees its slot and is logged apart from a timeout. What
@@ -140,19 +136,6 @@ Two related representation problems:
   shell/input/word_selection.rs's undragged double-click delay of 500 ms and
   the asynchronous row read. Check examples against default bindings and test
   highlight expiry using the injected clock. Prose accuracy still needs review.
-
-## TUI-022 - Copied text can reach Debug output, and log names mislead
-
-**Hygiene hunt, tui-shell.**
-
-* shell/state.rs derives Debug for ClientShellAction::ClipboardWrite(Vec<u8>)
-  even though TypedText and ClientShellEndpointRequest redact. A debug dump
-  reconstructs the whole selection. I found no production call logging those
-  bytes. Use a redacting buffer type and a formatting test with a sentinel.
-  shell/copy/keys.rs dispatch_copy_operation also reports an overlapping
-  motion/search as clipboard.copy Busy without pane or operation. Give it a
-  copy-mode event with pane and kind only. scripts/check_structured_logs.py
-  checks vocabulary and macro usage, not payload privacy or event meaning.
 
 ## TUI-023 - Master reply and glance timing is copied and drifts
 
@@ -304,22 +287,6 @@ Use an exhaustive command classification and typed delivery outcomes for unsent,
   evidence. Test many boots without a draw and repeated snapshots of one boot.
   Notice timeout suppression is separate and already clears on success/reset.
 
-## TUI-040 - Long diagnostics are cut without saying so
-
-**Hygiene hunt, tui-shell.**
-
-* notices/machine_diagnostics.rs silently takes 4096 characters and cards.rs
-  clips the "full" diagnostic to available screen height. There is no paging,
-  title overflow indicator or omitted-tail marker. Automatic cards also lose
-  text after three body rows. On a tiny frame even a border-only card starts
-  its lifetime in view/mod.rs commit_frame. Keep a bounded, explicitly marked
-  preview and a scrollable detail or stable route to the complete diagnostic.
-  Start the timer on readable content. Test a final-line cause and tiny resize.
-  ledger.rs timeout and cancellation notices also refer to "this server"
-  without naming the endpoint, and cancellation omits the command. Use the
-  label and command already available at settlement, test identical failures
-  across two machines. Avoid including user input.
-
 ## TUI-041 - Machine actions are documented by hand and incomplete
 
 **Hygiene hunt, tui-shell.**
@@ -346,19 +313,6 @@ Use an exhaustive command classification and typed delivery outcomes for unsent,
   and share dialog layout. Test each transition one column or row either side.
   A scoped lint can catch literal popup and paging calls. The existing limits
   patterns alone cannot recognize arbitrary UI thresholds.
-
-## TUI-043 - Surface and section sizes are computed twice
-
-**Hygiene hunt, tui-shell.**
-
-* shell/config.rs initial_surface_size and shell/state.rs surface_size repeat
-  max(1) then clamped conversion. client_loop/window.rs size has its own
-  conversion for the pane grid and observer supplies a synthetic 80 by 24.
-  Centralize rectangle-to-surface conversion and give the observer a geometry-
-  free constructor or one named placeholder with a test proving it never
-  projects a size. sidebar/sidebar_tokens.rs expanded_sidebar_sections and
-  sidebar_section_divider_rect repeat the content inset and split computation.
-  Derive the divider from resolved sections and test empty and minimum areas.
 
 ## TUI-044 - Palette fallbacks and indices are restated
 
@@ -390,18 +344,6 @@ cache_endpoint_snapshot_at_generation compares state_change_seq by pane ID and c
 
 There is also duplicated navigation policy. handle_endpoint_navigation and plain_command_for_action each choose previous/next workspace deltas, find the current row and decide how to reveal the result. cycle_index and agent_target_index already own the actual stepping. accept_navigate_selection and handle_endpoint_navigation separately choose immediate versus deferred agent reveal. The mouse sidebar toggle in shell/input/mouse.rs omits reveal_selected_workspace requested by record_binding(ToggleSidebar) in navigation/actions.rs. Put target choice, reveal intent and sidebar toggling behind semantic actions. Keep the narrower Navigate viewport limit explicit.
 
-## TUI-052 - Window help lists hardcoded keys and the wrong scroll units
-
-**Design hunt, tui-shell.**
-
-*Native Help is disconnected from both its bindings and its scroll units*
-
-High confidence.
-
-shell/window.rs window_panel appends hard-coded voice rows including Ctrl+Shift+Space, Ctrl+Shift+D, Ctrl+Alt+Space and Ctrl+Alt+M. shepr-config/src/keybinds/window.rs defaults speech to Alt, speech_master to Alt+Shift and both toggles to unbound. shepr-gui/src/voice/mod.rs shortcut consults configured actions, and shepr-gui/src/input.rs speech_hint already uses window_label. Even the microphone and language entries that match defaults cannot track edits. Generate native help from the validated window bindings installed by client_loop/window.rs WindowSession::connect and the same action descriptions as shepr-gui/src/input/commands.rs. Distinguish unbound commands from fixed gestures.
-
-shell/overlays/help.rs help_lines and layout count wrapped terminal lines with group headings and blanks. HelpOverlay::on_key clamps against those rows. shell/view/resolve.rs still lays that overlay out for the native window even though view/draw.rs skips drawing it. shell/window.rs uses help.scroll() as a native item index in a flat list with extra rows. shepr-gui/src/menus/mod.rs uses model.selected for reveal. A voice-only search can yield one TUI no-match line and several native hits. Use a filtered list with stable entry IDs, a TUI wrapped-line viewport and a native item viewport. Only the shared query and semantic commands should cross that boundary.
-
 ## TUI-053 - Pointer capture has several owners
 
 **Design hunt, tui-shell.**
@@ -427,20 +369,6 @@ client_loop/mod.rs already parameterizes ClientLoop by host. Yet shell/state.rs 
 I would keep one loop for admission, deadlines and dispatch. Give it a session model with endpoint projections, typed connection targets, paired panes, command ledger and fleet indexes. Route admitted replies to their consumer directly. Have a shared interaction layer for semantic actions, copy, gestures and editor state. Put terminal layout, chrome, host modes and the TUI chat view in a terminal adapter. Put WindowFrame, WindowPanel, native shortcuts and receipts in a window adapter. An observer should need only the session and response delivery. Use ordinary Rust modules first. There is no obvious reason to introduce a new crate for these internal boundaries.
 
 Move behavior with the data. shell/navigation/actions.rs currently owns selection extraction, boot notices, server errors and endpoint failure display alongside keybinding translation. shell/sidebar/sidebar_tokens.rs owns SectionSplit and expanded section geometry while sidebar/mod.rs owns collapsed geometry and sidebar/layout.rs consumes both. Put geometry with layout, sort state with ChromeLayout, selection extraction with selection and notice translation with notices. shell/presentation/topology.rs contains only the hash used by sidebar/preferences.rs path_for_local_endpoint. Move it there. Hash the socket's actual OS bytes if non-UTF-8 paths are permitted. to_string_lossy can merge distinct paths. I did not check which path sources permit those bytes.
-
-## TUI-055 - Notice identity is assembled from optional parts
-
-**Design hunt, tui-shell.**
-
-*Keep the cause and the displayed identity of a notice*
-
-High confidence.
-
-shell/notices/mod.rs ClientEndpointNoticeKey is a product of two optional identities, kind and code. queue_boot invents a Rejected kind for boot information. command_succeeded reconstructs a timeout key with endpoint_id None. reset_endpoint and push consult boot_seen to identify a boot card even though NoticeCode::Boot already says so. shell/notices/machine_diagnostics.rs constructs another special key. shell/navigation/actions.rs push_endpoint_notice infers boot scope from Unavailable while shell/ledger.rs can explicitly attach a boot to that same kind. These are different legitimate scopes carried by conventions. VisibleBody suppression makes rendered prose part of identity.
-
-Use variants for a boot notice with endpoint and boot, a command outcome with boot and kind, a machine diagnostic and a local notice. Derive deduplication, lifetime and severity there. Keep variable details where they distinguish genuinely different messages. shell/input/mod.rs paste_rejected_notice and navigation/actions.rs receive_paste_rejection build a local string and title while receive_server_notice maps LimitKind::InputPayloadBytes to the same title and code. Use the typed limit vocabulary in shepr-protocol/src/limit_exceeded.rs for both.
-
-There is an observable mismatch in dismissal. shell/view/mod.rs FrameCommit carries notice_revision and checks it before starting a lifetime. shell/window.rs DismissNotice checks that same revision. The terminal mouse branch uses the previous view's notification_toast rect and advances whatever is visible now. If card B replaces A but the write fails, clicking A can discard B unseen. Store the revision on the committed NoticeCard and use one dismiss-if-current operation. Test it with the existing refused-frame writer. Keep boot queueing, diagnostic reopening and the independent transient error timeout.
 
 ## TUI-100 - A partly failed terminal write hides how much arrived
 

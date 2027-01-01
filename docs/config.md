@@ -57,11 +57,11 @@ it.
 ## Server OSC diagnostics
 
 Set `SHEPR_DEBUG_OSC_EVIDENCE=1` when starting the server to log pane IDs
-and OSC command numbers (0, 2 and 9) at INFO. Capture defaults off. The
+and OSC command numbers (0, 2 and 9) at the info level. Capture defaults off. The
 server samples at most one sequence every 100 ms across all panes and
 skips bodies over 4096 bytes. A busy pane can crowd out other panes.
 
-With capture on, any filter enabling TRACE for `shepr_mux::pane::osc_debug`
+With capture on, any filter enabling the trace level for `shepr_mux::pane::osc_debug`
 also logs up to 512 non-control characters of child text per sample.
 Titles and notifications can reveal paths, prompts and other private data.
 For deliberate local capture use
@@ -747,8 +747,9 @@ shows its state, and clicking the row acts the same way.
 
 In the terminal, a notice with more text below shows `v more` on its bottom
 border. Use the mouse wheel over the card to page through the text. Click
-the card to dismiss it. The machine badge reopens the last diagnostic
-while the failure persists.
+the card to dismiss it. A notice that would cover a name prompt or a
+confirmation waits until you have answered. The machine badge reopens the
+last diagnostic while the failure persists.
 
 The private control socket has to fit Linux's limit on Unix socket path
 length. If `XDG_RUNTIME_DIR` is so long that it leaves no room for shepr's

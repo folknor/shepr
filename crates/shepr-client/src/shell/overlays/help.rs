@@ -216,14 +216,11 @@ impl HelpOverlay {
     fn refilter(&mut self) {
         self.scroll = 0;
         if let Some(window) = &mut self.window {
-            let query = self.query.as_str().to_lowercase();
+            let query = self.query.as_str();
             window.selected = 0;
             window.matches.clear();
             for (id, (label, keys)) in window.rows.iter().enumerate() {
-                if query.is_empty()
-                    || label.to_lowercase().contains(&query)
-                    || keys.to_lowercase().contains(&query)
-                {
+                if shepr_termio::input::help_row_matches(label, keys, query) {
                     window.matches.push(id);
                 }
             }

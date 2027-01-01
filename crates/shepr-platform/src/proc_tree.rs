@@ -41,7 +41,9 @@ pub struct ForegroundProcess {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArgvError {
     Unavailable,
-    NonUtf8,
+    /// The arguments before the first one that is not UTF-8. They are exact,
+    /// so they can still name a script or an ordinary program.
+    NonUtf8(Vec<String>),
     /// Only NUL-terminated arguments entirely inside the read budget.
     Oversized(Vec<String>),
 }
@@ -465,11 +467,15 @@ fn parse_process_argv(bytes: &[u8]) -> Result<Vec<String>, ArgvError> {
     // empty argument in place and never use a token after invalid bytes.
     let mut parts = Vec::new();
     if !record.is_empty() {
-        for part in record.strip_suffix(&[0]).unwrap_or(record).split(|&b| b == 0) {
+        for part in record
+            .strip_suffix(&[0])
+            .unwrap_or(record)
+            .split(|&b| b == 0)
+        {
             match std::str::from_utf8(part) {
                 Ok(text) => parts.push(text.to_owned()),
                 Err(_) if oversized => break,
-                Err(_) => return Err(ArgvError::NonUtf8),
+                Err(_) => return Err(ArgvError::NonUtf8(parts)),
             }
         }
     }

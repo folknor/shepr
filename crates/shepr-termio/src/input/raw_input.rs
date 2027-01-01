@@ -3952,10 +3952,7 @@ mod tests {
         let Some((RawInputEvent::Key(key), _)) = extract_one_event(&report) else {
             panic!("expected a key");
         };
-        assert_eq!(
-            key.generated_text(),
-            Some("a".repeat(101).as_str())
-        );
+        assert_eq!(key.generated_text(), Some("a".repeat(101).as_str()));
     }
 
     #[test]

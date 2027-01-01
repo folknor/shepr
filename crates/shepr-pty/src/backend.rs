@@ -822,7 +822,10 @@ mod tests {
         let _guard = crate::locks::lock_auxiliary(pty_fd_test_lock());
         let (mut spawned, _) = spawn_and_read_status(&fixture_command(&[Step::Exit(7)]));
         let leader = spawned.child.handle();
-        let mut watch = spawned.child.watch_pidfd().expect("duplicate for registration");
+        let mut watch = spawned
+            .child
+            .watch_pidfd()
+            .expect("duplicate for registration");
         let fd = watch.as_raw_fd();
         assert!(shepr_platform::wait_for_process_exits(
             &[&leader],
@@ -832,7 +835,10 @@ mod tests {
         assert_eq!(watch.as_raw_fd(), fd);
         drop(watch);
         assert_eq!(status.code(), Some(7));
-        assert_eq!(spawned.child.try_wait().expect("cached status"), Some(status));
+        assert_eq!(
+            spawned.child.try_wait().expect("cached status"),
+            Some(status)
+        );
     }
 
     #[test]

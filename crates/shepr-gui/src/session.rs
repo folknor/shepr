@@ -887,7 +887,10 @@ mod recovery_tests {
         let (tx, mut rx) = channel();
         let huge = String::with_capacity(BYTES + 1);
         let offer = RestartOffer(Arc::new(huge));
-        assert!(tx.send(Action::Decide(offer, RestartDecision::Keep)).is_err());
+        assert!(
+            tx.send(Action::Decide(offer, RestartDecision::Keep))
+                .is_err()
+        );
         tx.send(Action::Panes(Panes::Visible))
             .expect("still usable");
         assert!(matches!(
@@ -904,7 +907,10 @@ mod recovery_tests {
                 .expect("room");
         }
         let offer = RestartOffer(Arc::new(String::new()));
-        assert!(tx.send(Action::Decide(offer, RestartDecision::Keep)).is_err());
+        assert!(
+            tx.send(Action::Decide(offer, RestartDecision::Keep))
+                .is_err()
+        );
         assert!(tx.refused());
         // State past the limit replaces its older value and is never refused.
         for panes in [Panes::Hidden, Panes::Opening, Panes::Visible] {

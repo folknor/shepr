@@ -303,7 +303,7 @@ impl App {
 
     /// Creates the workspace an empty session gets, sized for `geometry`.
     /// The caller chooses the geometry, owns the retry backoff after a failure
-    /// and settles the clients' locations and geometry controllers
+    /// and settles the clients' locations and geometry preferences
     /// (`create_automatic_workspace` on the server loop).
     pub(crate) fn create_default_workspace(&mut self, geometry: SpawnGeometry) -> DefaultWorkspace {
         if !self.state.workspaces().is_empty() {

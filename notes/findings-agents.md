@@ -51,26 +51,11 @@ Shell resolution uses captured inputs and prints no directories. What remains:
 directory at another moment, so the three need not belong together. One launch
 snapshot next to `AppPaths` would settle it.
 
-## AGT-004 - An oversized command line reads like an unreadable one
-
-shepr-platform/src/proc_tree.rs refuses a command line over
-`PROCESS_CMDLINE_BYTE_LIMIT` as a whole and reports it exactly like one it could
-not read, so a long prompt can hide an otherwise recognisable wrapper and the
-probe evidence does not say why. Arguments are also converted to text lossily,
-so distinct path bytes can become the same path before canonicalization.
-Telling these apart touches the probe evidence and its consumers.
-
 ## AGT-026 - Hook transport rules differ per runtime
 
 **Hygiene hunt, agents-host.**
 
 - **The generated copies have an owner, the transport still has several.** integration/bundle.rs renders agent facts, API methods, state names, environment gates and limits into assets that must work independently inside other runtimes. bundled_assets_are_current, every_asset_with_a_decoder_is_generated and hook_assets_share_one_envelope check these copies. scripts/check_agent_asset_tests.py runs Bun fixtures. Keep this gate. templates/hook_kit.py sets a per-operation timeout, reads once and ignores errors. plugin_kit.js settles on data, error, close or timeout alike. extension_kit.ts retries once on transport failure, and tui_kit.js treats any data as successful delivery. A partial line or JSON refusal counts as an answer even where a decoder retries until delivery. Best effort and a clean hook exit are intentional. Share a bounded response parser and deadline policy per runtime and use cross-runtime traces for split replies, refusal, EOF and timeout. Separate transport completion from application acceptance. No retry of an ambiguous drive send.
-
-## AGT-030 - Process evidence is joined across different moments
-
-**Hygiene hunt, agents-host.**
-
-- **Process evidence is assembled across time.** platform/proc_tree.rs foreground_job_from_members joins an earlier comm/start_ticks with a later cmdline by pid. detect/lib.rs resolved_agent_from_path_token then constructs /proc/<pid>/cwd itself, canonicalizing against the process's current directory or the observer's absolute filesystem. Exit, PID reuse, chdir or a different mount namespace can give a wrong alias or no result. Errors collapse to None. Centralize procfs resolution in platform, carry ProcessInstance and check continuity as proc_environ.rs does. Inject a token resolver into recognition. Test exit, replacement, changed cwd and unavailable path. No subsequent check can reconstruct an unobserved original cwd.
 
 ## AGT-031 - Agent names have two lookup tie-breakers
 
@@ -173,16 +158,6 @@ missing NVML symbol from too many rows. `crates/shepr-gui/src/meters.rs` and
 **Hygiene hunt, agents-host.**
 
 - **Conservative cleanup can silently accumulate artifacts.** platform/owned_runtime.rs sweep skips unreadable parents, entries, markers and ambiguous owners, including when process_identity.rs cannot establish namespace continuity. Keeping an unproven entry is correct. Return counts by skip reason and rate-limit persistent IO failures so an unusable runtime root is distinguishable from live owners. Test repeated unreadable markers and recovery. Keep these artifacts in their shepr-owned runtime branches. I found no justification to sweep unrelated ignored directories or move scratch into another tool's tree.
-
-## AGT-068 - Two scans decide which detection rule won
-
-**Design hunt, agents-host.**
-
-*Share the winning rule, keep two evaluation costs. High confidence*
-
-shepr-detect/src/manifest.rs compile_manifest_with_catalog owns stable priority order. detect_with_manifest scans it until the first match. explain_loaded_manifest scans declaration order, stores booleans, then searches priority order for the first true bit. The same predicate and order make the answers agree today, covered by manifest/tests.rs priority_ordered_detection_agrees_with_full_explain. The remaining duplicated question is which matching rule supplies the verdict, including a skip. DetectionExplain also exposes independent optional fields for a match, skip and fallback.
-
-Have a single priority walk return a winning rule index or typed fallback. With an evidence sink, continue to collect all matches into declaration-order slots. With no sink, return immediately and allocate no evidence. Derive explanation fields from the winner including the fallback reason. Keep the manifest compiler, region extraction and runtime evaluation as separate modules. Keep the bundled TOML as the rule vocabulary. There is no reason to introduce another manifest source.
 
 ## AGT-072 - Child output streams are told apart by position
 

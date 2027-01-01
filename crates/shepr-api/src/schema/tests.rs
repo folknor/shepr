@@ -326,8 +326,34 @@ fn a_result_names_its_kind_without_its_payload() {
             },
             "drive_list",
         ),
+        (
+            ResponseResult::MasterTurns { rows: vec![1] },
+            "master_turns",
+        ),
+        (
+            ResponseResult::ServerSummary {
+                workspaces: 3,
+                panes: 7,
+                agents: 4,
+                blocked_agents: 1,
+            },
+            "server_summary",
+        ),
+        (
+            ResponseResult::DetectCapture {
+                pane_id: "w1:p1".parse().expect("test pane id"),
+                capture: DetectionCapture {
+                    screen: "private".into(),
+                    osc_title: String::new(),
+                    osc_progress: String::new(),
+                },
+            },
+            "detect_capture",
+        ),
     ] {
         assert_eq!(result.kind(), kind);
+        let wire = serde_json::to_value(&result).expect("test precondition");
+        assert_eq!(wire["type"], kind);
     }
 }
 

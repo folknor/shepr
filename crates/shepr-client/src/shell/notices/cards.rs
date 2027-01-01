@@ -1,5 +1,8 @@
 use crate::endpoint::{ClientEndpointId, ClientEndpointStatus};
-use crate::limits::{MAX_MACHINE_DIAGNOSTIC_CHARS, NOTICE_CARD_RIGHT_MARGIN, NOTICE_CARD_TOP_MARGIN};
+use crate::limits::{
+    MAX_MACHINE_DIAGNOSTIC_CHARS, NOTICE_CARD_READABLE_WIDTH, NOTICE_CARD_RIGHT_MARGIN,
+    NOTICE_CARD_TOP_MARGIN,
+};
 use crate::shell::endpoints::endpoint_status_presentation;
 use crate::shell::notices::ClientVisibleEndpointNotice;
 use crate::shell::palette::Palette;
@@ -77,7 +80,10 @@ impl EndpointNotice {
 }
 
 /// Each row includes its line ending so the lengths give byte offsets
-/// for paging. Drawing a page only walks the graphemes that fit on it.
+/// for paging. Drawing a page only walks the graphemes that fit on it. A row
+/// breaks before the word that does not fit, or inside one wider than the
+/// card. The spaces at a break stay on the row they end, where drawing clips
+/// them, so wrapping the rows above an offset again gives the same rows.
 pub(super) fn body_rows(mut body: &str, card_width: u16) -> impl Iterator<Item = &str> {
     let width = usize::from(card_width.saturating_sub(4)).max(1);
     std::iter::from_fn(move || {
@@ -86,25 +92,32 @@ pub(super) fn body_rows(mut body: &str, card_width: u16) -> impl Iterator<Item =
         }
         let mut used = 0;
         let mut end = body.len();
+        // An indent alone is no row of its own.
+        let mut in_text = false;
+        let mut next_word = None;
         for (index, grapheme) in body.grapheme_indices(true) {
             if grapheme.ends_with('\n') {
                 end = index + grapheme.len();
                 break;
             }
             used += shepr_term::width::text_width(grapheme);
+            if grapheme.chars().all(char::is_whitespace) {
+                if in_text {
+                    next_word = Some(index + grapheme.len());
+                }
+                continue;
+            }
             if used > width && index > 0 {
-                end = index;
+                end = next_word.unwrap_or(index);
                 break;
             }
+            in_text = true;
         }
         let (row, rest) = body.split_at(end);
         body = rest;
         Some(row)
     })
 }
-
-/// Two borders, the status dot and space, and four columns of text.
-pub(in crate::shell) const READABLE_WIDTH: u16 = 8;
 
 /// Where a notice card anchored to the top-right corner of `area` goes: below `top_offset`
 /// rows and `NOTICE_CARD_TOP_MARGIN` more, `NOTICE_CARD_RIGHT_MARGIN` columns in from the
@@ -139,7 +152,7 @@ fn notification_card_rect(
             .saturating_add(6);
         u16::try_from(content_width)
             .unwrap_or(u16::MAX)
-            .max(READABLE_WIDTH)
+            .max(NOTICE_CARD_READABLE_WIDTH)
             .min(max_width)
     };
     let desired_height = if body.is_empty() {
@@ -253,7 +266,9 @@ pub(in crate::shell) fn draw_notice_card(
         Span::raw(" "),
         Span::styled(
             title,
-            Style::default().fg(palette.text).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(palette.text)
+                .add_modifier(Modifier::BOLD),
         ),
     ]))
     .render(Rect::new(inner.x, inner.y, inner.width, 1), buffer);
@@ -288,7 +303,7 @@ pub(in crate::shell) fn draw_notice_card(
 
 #[cfg(test)]
 mod tests {
-    use super::notification_card_rect;
+    use super::{body_rows, notification_card_rect};
     use crate::limits::{
         MAX_AUTOMATIC_NOTICE_BODY_ROWS, NOTICE_CARD_RIGHT_MARGIN, NOTICE_CARD_TOP_MARGIN,
     };
@@ -301,6 +316,17 @@ mod tests {
             let card = notification_card_rect(area, "title", "body", offset, None);
             assert_eq!(card.right(), area.right() - NOTICE_CARD_RIGHT_MARGIN);
             assert_eq!(card.y, area.y + offset + NOTICE_CARD_TOP_MARGIN);
+        }
+    }
+
+    #[test]
+    fn rows_break_between_words_and_wrap_the_same_again() {
+        let body = "one two  three\nabcdefghij k\n";
+        let rows = body_rows(body, 11).collect::<Vec<_>>();
+        assert_eq!(rows, ["one two  ", "three\n", "abcdefg", "hij k\n"]);
+        for count in 1..rows.len() {
+            let above = rows[..count].concat();
+            assert_eq!(body_rows(&above, 11).collect::<Vec<_>>(), rows[..count]);
         }
     }
 

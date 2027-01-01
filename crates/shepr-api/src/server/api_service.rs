@@ -72,7 +72,10 @@ pub(super) fn try_send_busy_refusal(mut stream: LocalStream, admission: &Connect
     if stream.set_nonblocking(true).is_ok() {
         let mut body = busy_refusal(None, admission);
         body.push('\n');
-        let _ = stream.write(body.as_bytes());
+        let sent = stream.write(body.as_bytes());
+        if !matches!(sent, Ok(n) if n == body.len()) {
+            debug!("API connection limit refusal was not sent whole");
+        }
     }
 }
 
@@ -1430,9 +1433,11 @@ mod tests {
 
             fn event(&self, event: &tracing::Event<'_>) {
                 let mut log = self.0.lock().expect("capture");
-                event.record(&mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
-                    log.push_str(&format!(" {}={value:?}", field.name()));
-                });
+                event.record(
+                    &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                        log.push_str(&format!(" {}={value:?}", field.name()));
+                    },
+                );
             }
         }
 
@@ -1441,7 +1446,10 @@ mod tests {
         let (tx, rx) = mpsc::channel(1);
         drop(rx);
         let id = "private-marker".repeat(1024);
-        assert_eq!(request_label(&"x".repeat(MAX_INITIAL_REQUEST_BYTES)), "other");
+        assert_eq!(
+            request_label(&"x".repeat(MAX_INITIAL_REQUEST_BYTES)),
+            "other"
+        );
         for known in [
             crate::schema::RequestId::OperatorStop,
             crate::schema::RequestId::StartupRestart,
@@ -1461,8 +1469,8 @@ mod tests {
             writeln!(client, "{line}").expect("request");
             serve_connection_with_stop(server, &tx, &app_admission(Arc::default()), &stop)
                 .expect("serve");
-            let answer: serde_json::Value = serde_json::from_str(&read_line(&mut client))
-                .expect("answer");
+            let answer: serde_json::Value =
+                serde_json::from_str(&read_line(&mut client)).expect("answer");
             assert_eq!(answer["id"], id);
         }
         let log = log.lock().expect("capture");

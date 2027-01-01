@@ -10,8 +10,8 @@ use crate::shell::copy::{
 use crate::shell::input::events::PaneInputBatchAccounting;
 use crate::shell::ledger::{Submitted, Ticket, Work};
 use crate::shell::state::{
-    ClientShellEndpointError, ClientShellInput, ClientShellMode, ClientShellState, Repaint,
-    TypedText,
+    ClientShellEndpointError, ClientShellInput, ClientShellMode, ClientShellState, PrivateText,
+    Repaint,
 };
 use crate::shell::view::PaneHit;
 use crossterm::event::KeyCode;
@@ -90,7 +90,7 @@ impl ClientShellState {
         rows: super::CopyRows,
         pane_id: &shepr_protocol::PublicPaneId,
         origin: shepr_protocol::command::PaneTextPoint,
-        query: TypedText,
+        query: PrivateText,
         direction: shepr_protocol::command::PaneCopySearchDirection,
         repeat: bool,
         result: Result<shepr_protocol::command::PaneCopySearchReply, ClientShellEndpointError>,
@@ -551,7 +551,7 @@ impl ClientShellState {
 
     fn request_copy_search(
         &mut self,
-        query: TypedText,
+        query: PrivateText,
         direction: shepr_protocol::command::PaneCopySearchDirection,
         repeat: bool,
         outcome: &mut ClientShellInput,
@@ -578,7 +578,7 @@ impl ClientShellState {
         &mut self,
         pane_id: &shepr_protocol::PublicPaneId,
         origin: shepr_protocol::command::PaneTextPoint,
-        query: TypedText,
+        query: PrivateText,
         direction: shepr_protocol::command::PaneCopySearchDirection,
         repeat: bool,
         rows: super::CopyRows,

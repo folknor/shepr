@@ -307,7 +307,10 @@ mod tests {
         let mut detector = DetectorState::new(now, LaunchKind::AgentResume);
         let deadline = now + crate::limits::AGENT_ABSENCE_STARTUP_HOLD;
         let mut hold = detector.holds.absence;
-        assert_eq!(hold.advance(deadline - Duration::from_millis(1)), Hold::Active);
+        assert_eq!(
+            hold.advance(deadline - Duration::from_millis(1)),
+            Hold::Active
+        );
         assert_eq!(hold.advance(deadline), Hold::Expired);
         assert_eq!(hold.advance(deadline), Hold::Inactive);
         let update = detector.publish_screen(&tick(deadline, 1), None, None, false);

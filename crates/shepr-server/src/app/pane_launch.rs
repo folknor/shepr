@@ -2,7 +2,8 @@
 //! `shepr_mux::pane::LaunchSettlement`). A runtime exists from the fork, but
 //! its shell only from the settlement: a deferred agent resume types its
 //! command then, and a launch that failed leaves the pane as a placeholder that
-//! says why, instead of removing it.
+//! says why, instead of removing it. So does an agent or a resume that ended
+//! before its start was confirmed. A plain shell that did so closes normally.
 
 use bytes::Bytes;
 use shepr_core::layout::PaneId;
@@ -116,6 +117,10 @@ impl App {
                 );
                 true
             }
+            // A shell the owner left at once looks the same as one that never
+            // started. The death that follows closes the pane, as it would
+            // for any shell, rather than leave a dead one to clear away.
+            LaunchOutcome::Unconfirmed(_) if kind != LaunchKind::Agent => false,
             // Retire this generation to end any unobservable child and keep
             // its queued death from erasing the cause and drive submission.
             // A fast successful exec can also exit before confirmation.
@@ -459,12 +464,37 @@ mod tests {
     }
 
     #[test]
-    fn an_unconfirmed_fresh_launch_keeps_the_reason_after_runtime_removal() {
+    fn an_unconfirmed_agent_launch_keeps_the_reason_after_runtime_removal() {
         let (mut app, pane_id) = app_with_launching_resume();
-        assert!(settle(&mut app, pane_id, LaunchKind::Fresh));
+        assert!(settle(&mut app, pane_id, LaunchKind::Agent));
         let terminal = app.state.terminal(pane_id).expect("terminal");
         let failure = terminal.start_failure().expect("placeholder");
         assert_eq!(failure.cause().as_deref(), Some("missing handshake"));
         assert!(app.terminal_runtimes.get(&pane_id).is_none());
+    }
+
+    #[test]
+    fn a_shell_that_ends_before_confirmation_closes_its_pane() {
+        for kind in [LaunchKind::Fresh, LaunchKind::Restored] {
+            let mut app = App::new(&shepr_config::ServerConfig::default());
+            let workspace = shepr_mux::workspace::Workspace::test_new("quick-exit");
+            let pane_id = workspace.tree().root();
+            app.state.test_set_workspaces(vec![workspace]);
+            app.insert_idle_test_runtime(pane_id);
+            assert!(!settle(&mut app, pane_id, kind));
+            let terminal = app.state.terminal(pane_id).expect("terminal");
+            assert!(terminal.start_failure().is_none());
+
+            // The runtime stays current, so the ending the coordinator
+            // always publishes next still closes the pane.
+            let death = app.test_pane_death(
+                pane_id,
+                shepr_mux::pane::PaneEndReason::Exited,
+                app.clock.now,
+            );
+            let prepared = crate::app::events::PreparedPaneExit::settled(death);
+            assert!(app.handle_prepared_pane_exit(&prepared));
+            assert!(app.state.terminal(pane_id).is_none());
+        }
     }
 }

@@ -94,7 +94,12 @@ impl Row {
             Scope::Busy => 1,
             Scope::Dictating => 2,
         };
-        (self.id.0, self.text.clone(), when, self.action.name().into())
+        (
+            self.id.0,
+            self.text.clone(),
+            when,
+            self.action.name().into(),
+        )
     }
 
     fn phrase(&self) -> Result<Phrase, String> {
@@ -567,7 +572,8 @@ impl Desktop {
             Err(reason) => self.voice.notify_briefly(reason, cx),
             Ok(InterruptTarget::Master(id, revision)) => {
                 if !self.master.interrupt(id, revision) {
-                    self.voice.notify_briefly("No interruptible Master turn", cx);
+                    self.voice
+                        .notify_briefly("No interruptible Master turn", cx);
                 }
             }
             Ok(InterruptTarget::Agent(target, agent)) => {
@@ -1294,9 +1300,22 @@ mod tests {
     fn only_explicit_spoken_actions_round_trip() {
         use WindowKey as W;
         let expected = [
-            W::Commands, W::Interrupt, W::InterruptMaster, W::InterruptAgent, W::Master,
-            W::NextMachine, W::Attention, W::Copy, W::Builds, W::Limits, W::Settings,
-            W::Language, W::Microphone, W::MasterPrevious, W::MasterNext, W::MasterStart,
+            W::Commands,
+            W::Interrupt,
+            W::InterruptMaster,
+            W::InterruptAgent,
+            W::Master,
+            W::NextMachine,
+            W::Attention,
+            W::Copy,
+            W::Builds,
+            W::Limits,
+            W::Settings,
+            W::Language,
+            W::Microphone,
+            W::MasterPrevious,
+            W::MasterNext,
+            W::MasterStart,
             W::MasterEnd,
         ];
         let mut names = vec!["cancel", "send"];
@@ -1312,7 +1331,13 @@ mod tests {
                 assert_eq!(row.saved(), saved);
             }
         }
-        for name in ["paste", "close_pane", "approve", "restart", "interrupt_future"] {
+        for name in [
+            "paste",
+            "close_pane",
+            "approve",
+            "restart",
+            "interrupt_future",
+        ] {
             assert!(Row::read((2, "go".into(), 1, name.into())).is_err());
         }
         assert!(Row::read((2, "go".into(), 3, "cancel".into())).is_err());

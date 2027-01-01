@@ -1239,7 +1239,11 @@ mod tests {
         let typed = Item::Save.edit(&empty, Page::Edit(0), "stopp")?;
         assert_eq!(typed[0].scope, Scope::Dictating);
         assert_eq!(typed[0].action, SpokenAction::Cancel);
-        assert!(Item::Save.edit(&typed, Page::Edit(1), "Stopp, stopp!").is_err());
+        assert!(
+            Item::Save
+                .edit(&typed, Page::Edit(1), "Stopp, stopp!")
+                .is_err()
+        );
         let renamed = Item::Save.edit(&preset, Page::Edit(0), "hold")?;
         assert_eq!(renamed[0].id, preset[0].id);
         assert_eq!(renamed[0].action, preset[0].action);

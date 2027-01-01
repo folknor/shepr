@@ -100,7 +100,9 @@ impl super::Chat {
                         .or_insert_with(|| super::super::markdown::parse(text))
                         .preview();
                 }
-                Some(Event::Notice { text } | Event::DeployResult { text }) => return preview(text),
+                Some(Event::Notice { text } | Event::DeployResult { text }) => {
+                    return preview(text);
+                }
                 Some(_) => {}
                 None if self.nav.failed.contains_key(&row) => return self.nav.missing(row),
                 None => return "Reply preview not loaded".into(),
@@ -427,7 +429,9 @@ mod tests {
         use super::super::{Chat, Event};
         let mut chat = Chat {
             end: 100,
-            events: vec![Event::Notice { text: "done".into() }],
+            events: vec![Event::Notice {
+                text: "done".into(),
+            }],
             ..Chat::default()
         };
         assert_eq!(chat.reply_preview(1..100), "done");

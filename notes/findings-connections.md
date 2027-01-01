@@ -78,19 +78,6 @@ cannot print it into the preamble, and there is no other channel to the client.
   pre-session refusals. Test unfamiliar, truncated and mixed diagnostics alongside known network
   errors. Text matching cannot prove the reason for every OpenSSH exit.
 
-## NET-029 - Client and fleet run discovery with different policies
-
-**Hygiene hunt, client-remote.**
-
-- **Discovery has two orchestration policies.** R/discovery.rs DiscoveryProgress collects PATH
-  and known locations, tracks rejected paths and first probe failure.
-  installed_remote_shepr_candidates plus R/fleet.rs first_answering repeats the sequence and
-  loses rejected-path detail. A valid executable under a home containing a space can yield a
-  quoting diagnostic in the client and "no shepr is installed" in fleet status. The build
-  acceptance difference is intentional. Share enumeration, rejection evidence and selection with
-  a supplied acceptance predicate, leaving resumability to the caller. Test the same
-  rejected-only and mixed lists in both modes.
-
 ## NET-033 - Two labels for one target act independently
 
 **Hygiene hunt, client-remote.**
@@ -132,17 +119,6 @@ cannot print it into the preamble, and there is no other channel to the client.
   literal contract. The subprocess is necessary for blocked stdio. R/ssh_paths/tests.rs uses a
   short synthetic runtime spelling for length checks, which is appropriate. Add boundary cases
   with the profile suffix that production passes.
-
-## NET-041 - The first health window starts before the connection does
-
-**Hygiene hunt, client-remote.**
-
-- **First local health starts before connection.** C/attach.rs Prepared::connect samples
-  launch_now before geometry, connect, handshake and terminal setup in C/launch.rs. activate
-  passes it into E/registry.rs new_at, where E/health.rs starts its ten-second initial snapshot
-  window. The reader only starts at activate. A slow setup can leave no time for the first
-  snapshot. Later connections use supervisor event time. Sample at activation for both, with an
-  injected time in a test that advances past the heartbeat timeout between prepare and activate.
 
 ## NET-042 - Failure handling relies on event-loop order
 
@@ -324,12 +300,6 @@ cannot print it into the preamble, and there is no other channel to the client.
   IO, which does not make it injectable. R/process.rs
   a_stderr_pipe_held_by_a_background_process_does_not_block_the_result has to wait the real
   drain grace. Supply a private timing policy to runner and bridge tests.
-
-## NET-066 - Opening a connection takes independent stream, policy and guidance
-
-**Design hunt, client-remote.**
-
-- High confidence. C/attach.rs and E/supervisor.rs turn ServerAddress into a PathBuf and separately rendered mismatch guidance. E/connection_io.rs attach_endpoint_stream accepts a stream, policy, optional guidance and optional SSH owner independently. supervisor.rs establish even dismantles EndpointLink to do it. Move a local ServerAddress or owned SSH connection into one opening type that derives the stream, policy, guidance and end classification. Keep the foreground local active hello distinct from an inactive background hello. This removes combinations such as a machine using local mismatch guidance.
 
 # How each report spells its paths
 

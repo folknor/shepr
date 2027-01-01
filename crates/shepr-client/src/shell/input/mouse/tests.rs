@@ -1524,7 +1524,9 @@ fn pane_pixel_mouse_preserves_pane_relative_pixel_coordinates() {
                         ),
                         position: ClientMousePosition::Pixels { report, .. },
                         ..
-                    }] if (report.x(), report.y()) == (20, 20) && report.extent() == extent
+                    // The child's integer pitch is 9 by 19, so its third column
+                    // starts at pixel 19.
+                    }] if (report.x(), report.y()) == (19, 20) && report.extent() == extent
                 )
     ));
 
@@ -1542,7 +1544,7 @@ fn pane_pixel_mouse_preserves_pane_relative_pixel_coordinates() {
                 ),
                 position: ClientMousePosition::Pixels { report, .. },
                 ..
-            }] if (report.x(), report.y()) == (20, 20)
+            }] if (report.x(), report.y()) == (19, 20)
         )
     ));
 }
@@ -2170,7 +2172,9 @@ fn retained_mouse_selection_survives_output_and_copies_without_terminal_input() 
             }),
         )
         .into_parts();
-    assert!(matches!(&actions[..], [ClientShellAction::ClipboardWrite(text)] if text.as_str() == "yIV"));
+    assert!(
+        matches!(&actions[..], [ClientShellAction::ClipboardWrite(text)] if text.as_str() == "yIV")
+    );
 }
 
 #[test]
@@ -2536,6 +2540,8 @@ fn retained_word_copies_when_the_row_arrives_before_ctrl_c() {
     let copy = state.handle_input_bytes(b"\x03");
     assert!(copy.requests.is_empty());
     let copied = word_row_reply(&mut state, &word_read_id(&copy.actions), "bravo");
-    assert!(matches!(&copied[..], [ClientShellAction::ClipboardWrite(text)] if text.as_str() == "bravo"));
+    assert!(
+        matches!(&copied[..], [ClientShellAction::ClipboardWrite(text)] if text.as_str() == "bravo")
+    );
     assert!(state.mouse_selection.selection.is_none());
 }

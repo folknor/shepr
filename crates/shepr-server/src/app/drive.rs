@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use shepr_agent::Agent;
 use shepr_api::error::{ApiError, ApiErrorCode, ApiResult};
-use shepr_api::schema::drive::{DriveTransport, LaunchProfile, valid_prompt};
+use shepr_api::schema::drive::{DriveTransport, LaunchProfile, StartProfile, valid_prompt};
 use shepr_api::schema::{
     Acceptance, DriveAgent, DriveLaunch, DriveObservation, DrivePrompt, DriveStart, DriveStatus,
     ResponseResult,
@@ -126,7 +126,9 @@ fn creation_error(failure: CreationFailure) -> ApiError {
                 format!("agent pane {stage} failed ({:?})", error.kind()),
             )
         }
-        CreationFailure::Commit => ApiError::new(code, "workspace commit refused after pane launch"),
+        CreationFailure::Commit => {
+            ApiError::new(code, "workspace commit refused after pane launch")
+        }
     }
 }
 
@@ -514,7 +516,7 @@ pub(crate) fn resolve_profile(
     let profiles = c
         .effective_profiles(std::path::Path::new(&p.project))
         .ok_or("Unknown project or unreadable or conflicting profiles")?;
-    let name = p.profile.as_deref().ok_or("Missing profile")?;
+    let name = p.profile.name().ok_or("Missing profile")?;
     select_profile(&profiles, p.agent, name).map_err(|error| error.to_string())
 }
 
@@ -593,10 +595,10 @@ pub(super) fn check_review(
     params: &DriveStart,
     live: Option<&LaunchProfile>,
 ) -> Result<(), ApiError> {
-    match (&params.profile, &params.expected_profile, live) {
-        (None, None, None) => Ok(()),
-        (Some(name), None, Some(p)) if name == &p.name => Ok(()),
-        (Some(name), Some(expected), Some(p)) if name == &p.name && expected == p => Ok(()),
+    match (&params.profile, live) {
+        (StartProfile::Unprofiled, None) => Ok(()),
+        (StartProfile::Named(name), Some(p)) if name == &p.name => Ok(()),
+        (StartProfile::Reviewed(review), Some(p)) if review == p => Ok(()),
         _ => Err(ApiError::new(
             ApiErrorCode::ProfileChanged,
             "missing or changed profile",

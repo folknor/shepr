@@ -27,7 +27,7 @@ impl super::HeadlessServer {
         params: DriveStart,
         reply: Sender<ApiResult>,
     ) -> bool {
-        if params.profile.is_none() {
+        if params.profile.is_unprofiled() {
             return self.finish_start(&id, Ok((params, None)), &reply);
         }
         let Some(slot) = self.admit_completion(BackgroundWork::Start, PendingReply::Api(reply))
@@ -199,7 +199,7 @@ mod tests {
     use super::super::{ClientConnection, ClientId, HeadlessServer};
     use super::*;
     use crate::test_support::{ValidatedServerConfigFixture as _, WorkspaceFixture as _};
-    use shepr_api::schema::{AppMethod, AppRequest, DriveAgent, ResponseResult};
+    use shepr_api::schema::{AppMethod, AppRequest, DriveAgent, ResponseResult, StartProfile};
     use shepr_test_support::{
         IsolatedEnv,
         fixture::{Step, stand_in},
@@ -242,8 +242,11 @@ mod tests {
                 method: AppMethod::DriveStart(DriveStart {
                     agent: DriveAgent::Codex,
                     project: project.display().to_string(),
-                    profile: profiled.then(|| "review".into()),
-                    expected_profile: None,
+                    profile: if profiled {
+                        StartProfile::Named("review".into())
+                    } else {
+                        StartProfile::Unprofiled
+                    },
                     text: "review".into(),
                 }),
             },

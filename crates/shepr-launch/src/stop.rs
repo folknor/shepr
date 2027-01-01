@@ -791,7 +791,7 @@ fn send_stop_request(
             }
         }
         Err(ApiClientDeadlineError::Request(ApiClientError::UnexpectedResult(result))) => {
-            Err(ServerStopError::Protocol(result))
+            Err(ServerStopError::Protocol(result.to_owned()))
         }
     }
 }

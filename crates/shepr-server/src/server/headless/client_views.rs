@@ -122,7 +122,7 @@ fn workspace_geometry_source(
     let mut has_multiple_presenters = false;
     let mut lowest_viewer = None;
     let mut lowest_focused_viewer = None;
-    let mut current_controller = None;
+    let mut preferred_viewer = None;
     for (&client_id, client) in clients.presenting() {
         if sole_presenter.is_some() {
             has_multiple_presenters = true;
@@ -142,7 +142,7 @@ fn workspace_geometry_source(
                 // A remembered choice has effect only while its client is a
                 // current viewer; navigation can make it stale before any
                 // geometry settlement runs.
-                current_controller = Some(client_id);
+                preferred_viewer = Some(client_id);
             }
         }
     }
@@ -152,13 +152,10 @@ fn workspace_geometry_source(
         }
         return clients.is_empty().then_some(GeometrySource::Headless);
     }
-    if let Some(controller) = current_controller {
-        return Some(GeometrySource::Client(controller));
-    }
-    if let Some(viewer) = lowest_focused_viewer.or(lowest_viewer) {
-        return Some(GeometrySource::Client(viewer));
-    }
-    None
+    preferred_viewer
+        .or(lowest_focused_viewer)
+        .or(lowest_viewer)
+        .map(GeometrySource::Client)
 }
 
 impl HeadlessServer {
@@ -278,10 +275,10 @@ impl HeadlessServer {
         }
     }
 
-    /// The client an automatically created workspace is sized for and
-    /// controlled by: `trigger` if it presents a surface, else the presenting
-    /// client with the lowest id. `None` when no client presents one, and the
-    /// workspace is sized for the headless area with no controller.
+    /// The client an automatically created workspace is sized for and remembers
+    /// as its preference: `trigger` if it presents a surface, else the
+    /// presenting client with the lowest id. `None` when no client presents
+    /// one, and the workspace is sized for the headless area.
     fn automatic_creation_source(&self, trigger: Option<ClientId>) -> Option<ClientId> {
         trigger
             .filter(|client_id| self.clients.is_presenting(client_id))
@@ -312,7 +309,7 @@ impl HeadlessServer {
     /// the requester for an endpoint command), and `None` for the main loop and
     /// the JSON paths.
     ///
-    /// The workspace is sized for, and controlled by, the client
+    /// The workspace is sized for, and prefers, the client
     /// `automatic_creation_source` picks from the clients as they are now.
     /// Repair locations before remembering that viewer, then settle geometry
     /// and pane focus. Returns whether a workspace was created.
@@ -675,9 +672,8 @@ impl HeadlessServer {
         })
     }
 
-    /// Settles a stale controller to the lowest-id outer-focused viewer, or
-    /// the lowest-id viewer when none is focused, then applies the view-derived
-    /// PTY size rule to every workspace.
+    /// Applies the view-derived PTY size rule to every workspace, which passes
+    /// over a preference whose client no longer views its workspace.
     pub(super) fn reapply_controlled_shell_workspace_geometry(&mut self) -> bool {
         self.apply_all_workspace_geometry(None, PaneResizeTiming::Reconcile)
     }
@@ -728,7 +724,7 @@ impl HeadlessServer {
                 } else {
                     // A split ratio or pane resize command can be one step of
                     // a drag, so the panes follow once it settles; any other
-                    // command (a zoom, a swap) and a new controller are sized
+                    // command (a zoom, a swap) and a new preference are sized
                     // at once.
                     let timing = if gesture_step {
                         PaneResizeTiming::Settled
@@ -742,8 +738,8 @@ impl HeadlessServer {
         }
     }
 
-    /// Makes `client_id` the geometry controller of the workspace it views
-    /// and, if that changed the controller, applies the PTY size rule.
+    /// Makes `client_id` the preferred viewer of the workspace it views and,
+    /// if that changed the preference, applies the PTY size rule.
     pub(super) fn claim_shell_workspace_geometry(&mut self, client_id: ClientId) -> bool {
         let Some(workspace_id) = self.shell_target_for_client(client_id) else {
             return false;
@@ -754,8 +750,8 @@ impl HeadlessServer {
         self.apply_all_workspace_geometry(Some(workspace_id), PaneResizeTiming::Immediate)
     }
 
-    /// As `claim_shell_workspace_geometry`, for a workspace no client controls
-    /// yet.
+    /// As `claim_shell_workspace_geometry`, for a workspace without a
+    /// preference.
     pub(super) fn claim_unowned_shell_workspace_geometry(&mut self, client_id: ClientId) -> bool {
         let Some(workspace_id) = self.shell_target_for_client(client_id) else {
             return false;
@@ -799,7 +795,7 @@ mod tests {
     }
 
     #[test]
-    fn pty_size_rule_prefers_focused_viewer_when_controller_is_stale() {
+    fn pty_size_rule_prefers_focused_viewer_when_the_preference_is_stale() {
         let workspace_id: shepr_protocol::WorkspaceId = shepr_test_fixtures::id("w1");
         let mut clients = crate::server::clients::ClientRegistry::default();
         assert_eq!(
@@ -838,7 +834,7 @@ mod tests {
         assert_eq!(
             workspace_geometry_source(&clients, &workspace_id),
             Some(GeometrySource::Client(first)),
-            "a remembered controller wins while it still views the workspace"
+            "the preferred viewer wins while it still views the workspace"
         );
 
         let other_workspace_id: shepr_protocol::WorkspaceId = shepr_test_fixtures::id("w2");
@@ -851,7 +847,7 @@ mod tests {
         assert_eq!(
             workspace_geometry_source(&clients, &workspace_id),
             Some(GeometrySource::Client(second)),
-            "a focused viewer wins after the remembered controller leaves"
+            "a focused viewer wins after the preferred one leaves"
         );
 
         // An inactive surface presents nothing: the other one is sole again.
@@ -901,7 +897,8 @@ mod tests {
         assert_eq!(server.clients.geometry_preference(&away_id), None);
         assert!(server.place_test_client_on_workspace(first, &away_id));
         let mut focused = client(true);
-        focused.shell_state_mut().outer_terminal_focus = crate::server::clients::OuterFocus::Focused;
+        focused.shell_state_mut().outer_terminal_focus =
+            crate::server::clients::OuterFocus::Focused;
         server.insert_test_client(second, focused);
         assert!(!server.claim_client_geometry(second, GeometryClaimReason::Connect));
         assert_eq!(server.clients.geometry_preference(&home_id), Some(first));

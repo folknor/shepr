@@ -210,10 +210,7 @@ impl RenameOverlay {
         if key.code == KeyCode::Esc {
             return OverlayEffect::Close;
         }
-        if key
-            .generated_text()
-            .is_some_and(|text| !text.is_empty())
-        {
+        if key.generated_text().is_some_and(|text| !text.is_empty()) {
             return self.edit(key);
         }
         if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {

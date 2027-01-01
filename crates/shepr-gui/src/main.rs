@@ -754,7 +754,9 @@ impl Desktop {
                             .is_err()
                     {
                         shepr_platform::structured_log!(
-                            WARN, event = window.paint_receipt, outcome = Error,
+                            WARN,
+                            event = surface.paint_receipt,
+                            outcome = Error,
                             "could not queue the painted surface receipt"
                         );
                     }

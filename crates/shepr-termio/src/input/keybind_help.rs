@@ -114,25 +114,30 @@ fn merge_help_row(rows: &mut Vec<HelpRow>, keys: String, label: &'static str) {
     }
 }
 
+/// The one search over commands and their keys, for both help screens and the
+/// window's command menu: every word of `query` has to appear in the label or
+/// the keys, in any order and case. An empty query matches everything.
+pub fn help_row_matches(label: &str, keys: &str, query: &str) -> bool {
+    let haystack = format!("{label} {keys}").to_lowercase();
+    query
+        .to_lowercase()
+        .split_whitespace()
+        .all(|word| haystack.contains(word))
+}
+
 pub fn filter_keybind_help_groups(
     groups: Vec<KeybindHelpGroup>,
     query: &str,
 ) -> Vec<KeybindHelpGroup> {
-    if query.is_empty() {
-        return groups;
-    }
-    let query = query.to_lowercase();
     groups
         .into_iter()
         .filter_map(|(group, rows)| {
             let rows = rows
                 .into_iter()
-                .filter(|row| {
-                    row.keys.to_lowercase().contains(&query)
-                        || row.label.to_lowercase().contains(&query)
-                })
+                .filter(|row| help_row_matches(row.label, &row.keys, query))
                 .collect::<Vec<_>>();
-            (!rows.is_empty()).then_some((group, rows))
+            // A group without rows still shows its heading when nothing is searched for.
+            (query.is_empty() || !rows.is_empty()).then_some((group, rows))
         })
         .collect()
 }
@@ -187,6 +192,14 @@ mod tests {
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].1[0].label, "close pane");
         assert!(filter_keybind_help_groups(groups(), "panes").is_empty());
+        assert_eq!(filter_keybind_help_groups(groups(), "").len(), 2);
+    }
+
+    #[test]
+    fn a_search_combines_words_of_the_label_and_the_keys() {
+        assert!(help_row_matches("split right", "F12", "f12  SPLIT"));
+        assert!(!help_row_matches("split down", "F12", "right f12"));
+        assert!(help_row_matches("split down", "F12", ""));
     }
 
     #[test]

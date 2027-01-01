@@ -977,10 +977,7 @@ mod tests {
         assert_eq!(encode_key(release, kitty_protocol(3)), b"\x1b[106;1:3u");
 
         let release = TerminalKey::from(release).with_generated_text(Some("j".to_owned()));
-        assert_eq!(
-            encode_key(release, kitty_protocol(3)),
-            b"\x1b[106;1:3u"
-        );
+        assert_eq!(encode_key(release, kitty_protocol(3)), b"\x1b[106;1:3u");
     }
 
     #[test]

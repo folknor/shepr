@@ -10,7 +10,7 @@ use shepr_client::WindowDestination;
 use shepr_config::{IndexedAction, WindowKey as W};
 use shepr_protocol::ClientKeyKind as Kind;
 
-use shepr_termio::input::KeybindAction;
+use shepr_termio::input::{KeybindAction, help_row_matches};
 
 #[derive(Clone)]
 enum Run {
@@ -155,7 +155,7 @@ impl Menus {
             .iter()
             .enumerate()
             .map(|(i, c)| (i, c.label.as_str(), c.keys.as_str()))
-            .filter(|(_, label, keys)| matches_query(label, keys, &self.query))
+            .filter(|(_, label, keys)| help_row_matches(label, keys, &self.query))
     }
 
     fn reveal(&mut self, index: Option<usize>, help_id: Option<usize>) {
@@ -167,14 +167,6 @@ impl Menus {
             }
         }
     }
-}
-
-fn matches_query(label: &str, keys: &str, query: &str) -> bool {
-    let haystack = format!("{label} {keys}").to_lowercase();
-    query
-        .to_lowercase()
-        .split_whitespace()
-        .all(|word| haystack.contains(word))
 }
 
 impl crate::Display {
@@ -936,9 +928,7 @@ mod tests {
     }
 
     #[test]
-    fn query_combines_shortcut_and_command_words() {
-        assert!(matches_query("split right", "F12", "f12  SPLIT"));
-        assert!(!matches_query("split down", "F12", "right f12"));
+    fn a_query_keeps_no_controls_and_stops_at_its_limit() {
         let mut menu = Menus::default();
         menu.insert("s\np\tlit");
         assert_eq!(menu.query, "split");

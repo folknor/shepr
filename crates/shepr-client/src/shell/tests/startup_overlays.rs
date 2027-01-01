@@ -10,7 +10,11 @@ use crate::shell::tests::{frame_rows, open_help, snapshot};
 fn endpoint_notice_expires_without_a_click() {
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&ClientConfig::default()));
     state.set_snapshot(Box::new(snapshot()));
-    assert!(state.notices.push(NoticeCause::SelectionEmpty, "title", "body"));
+    assert!(
+        state
+            .notices
+            .push(NoticeCause::SelectionEmpty, "title", "body")
+    );
     // Not drawn yet: its lifetime has not started.
     let far = std::time::Instant::now() + std::time::Duration::from_secs(60);
     assert!(!state.tick_timers(far).repaint);
@@ -42,7 +46,11 @@ fn transient_shell_deadlines_schedule_their_expiry() {
     assert_eq!(state.next_timer_deadline(), Some(error_deadline));
     state.endpoint_error.dismiss();
 
-    assert!(state.notices.push(NoticeCause::SelectionEmpty, "title", "body"));
+    assert!(
+        state
+            .notices
+            .push(NoticeCause::SelectionEmpty, "title", "body")
+    );
     state.compose(106, 20).expect("notice frame");
     let notice_deadline = state.notices.deadline().expect("notice deadline");
     assert_eq!(state.next_timer_deadline(), Some(notice_deadline));

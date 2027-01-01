@@ -339,7 +339,8 @@ mod split_tests {
     #[test]
     fn divider_starts_at_the_first_resizable_detail_row() {
         use super::{
-            MIN_EXPANDED_SIDEBAR_SECTION_ROWS, expanded_sidebar_sections, sidebar_section_divider_rect,
+            MIN_EXPANDED_SIDEBAR_SECTION_ROWS, expanded_sidebar_sections,
+            sidebar_section_divider_rect,
         };
         use ratatui::layout::Rect;
         let minimum = MIN_EXPANDED_SIDEBAR_SECTION_ROWS * 2;

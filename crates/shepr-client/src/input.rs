@@ -522,9 +522,11 @@ mod tests {
         let plain_lease_key = shepr_termio::input::InputLeaseKey::new(0_u8, plain_key);
         let mut plain_leases = shepr_termio::input::InputLeaseTable::<u8, u8, u8>::default();
         let press = plain_leases.prepare_press(0, plain_key, plain_text.keyboard_mode);
-        assert!(plain_leases
-            .complete_press(press, Some(&1), Some(&1), Some(2))
-            .is_empty());
+        assert!(
+            plain_leases
+                .complete_press(press, Some(&1), Some(&1), Some(2))
+                .is_empty()
+        );
         assert_eq!(
             plain_leases.plan_repeat(plain_lease_key, Some(&1)),
             shepr_termio::input::RepeatPlan::Reprocess,
@@ -545,9 +547,11 @@ mod tests {
         let kitty_lease_key = shepr_termio::input::InputLeaseKey::new(0_u8, kitty_key);
         let mut kitty_leases = shepr_termio::input::InputLeaseTable::<u8, u8, u8>::default();
         let press = kitty_leases.prepare_press(0, kitty_key, report_all);
-        assert!(kitty_leases
-            .complete_press(press, Some(&1), Some(&1), Some(2))
-            .is_empty());
+        assert!(
+            kitty_leases
+                .complete_press(press, Some(&1), Some(&1), Some(2))
+                .is_empty()
+        );
         assert_eq!(
             kitty_leases.plan_repeat(kitty_lease_key, Some(&1)),
             shepr_termio::input::RepeatPlan::Forwarded(2),

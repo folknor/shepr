@@ -385,6 +385,9 @@ pub(crate) const NOTICE_CARD_TOP_MARGIN: u16 = 1;
 /// Columns between a notice card and the right edge of the pane area, for the same reason.
 /// A card is at most the pane area's width less this margin.
 pub(crate) const NOTICE_CARD_RIGHT_MARGIN: u16 = 2;
+/// The narrowest notice card whose text can be read: two borders, the status dot and
+/// space, and four columns of text.
+pub(crate) const NOTICE_CARD_READABLE_WIDTH: u16 = 8;
 
 // Copy mode.
 

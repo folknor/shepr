@@ -466,7 +466,7 @@ fn failed_launch_keeps_the_submission_for_wait() {
         assert!(app.handle_pane_launch_settled(
             pane,
             LaunchSettlement {
-                kind: LaunchKind::Fresh,
+                kind: LaunchKind::Agent,
                 outcome,
             },
         ));

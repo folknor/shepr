@@ -53,13 +53,13 @@ pub struct ForwardedInputLease<Target> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ConsumedInputLease<Context> {
+enum ConsumedInputLease<Context> {
     ReprocessRepeats(Context),
     SuppressRepeats,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum InputLease<Context, Target> {
+enum InputLease<Context, Target> {
     Forwarded(ForwardedInputLease<Target>),
     Consumed(ConsumedInputLease<Context>),
 }
@@ -321,11 +321,11 @@ mod tests {
         let mut leases = Leases::default();
 
         leases.insert_forwarded(lease_key, 10, key.release());
-        let _ = leases.prepare_press(7, &key, KITTY_REPORT_ALL);
+        drop(leases.prepare_press(7, &key, KITTY_REPORT_ALL));
         assert!(!leases.contains(&lease_key));
 
         leases.insert_consumed(lease_key, ConsumedInputLease::SuppressRepeats);
-        let _ = leases.prepare_press(7, &key, KITTY_REPORT_ALL);
+        drop(leases.prepare_press(7, &key, KITTY_REPORT_ALL));
         assert!(!leases.contains(&lease_key));
     }
 
@@ -338,7 +338,11 @@ mod tests {
         leases.insert_forwarded(lease_key, 10, key.release());
 
         let press = leases.prepare_press(7, &key, HostKeyboardInputMode::Legacy);
-        assert!(leases.complete_press(press, None, None, Some(10)).is_empty());
+        assert!(
+            leases
+                .complete_press(press, None, None, Some(10))
+                .is_empty()
+        );
         assert!(!leases.contains(&lease_key));
     }
 
@@ -350,9 +354,11 @@ mod tests {
         let mut leases = Leases::default();
 
         let press = leases.prepare_press(7, &key, KITTY_EVENT_TYPES);
-        assert!(leases
-            .complete_press(press, Some(&context), Some(&context), Some(10))
-            .is_empty());
+        assert!(
+            leases
+                .complete_press(press, Some(&context), Some(&context), Some(10))
+                .is_empty()
+        );
         assert_eq!(
             leases.plan_repeat(lease_key, Some(&context)),
             RepeatPlan::Forwarded(10)
@@ -369,9 +375,11 @@ mod tests {
         let mut leases = Leases::default();
 
         let press = leases.prepare_press(7, &key, HostKeyboardInputMode::default());
-        assert!(leases
-            .complete_press(press, Some(&context), Some(&context), Some(10))
-            .is_empty());
+        assert!(
+            leases
+                .complete_press(press, Some(&context), Some(&context), Some(10))
+                .is_empty()
+        );
         assert_eq!(leases.remove_forwarded(&lease_key), None);
     }
 
@@ -385,30 +393,36 @@ mod tests {
 
         // Plain text commits have no release with event-types alone.
         let press = leases.prepare_press(7, &key, KITTY_EVENT_TYPES);
-        assert!(leases
-            .complete_press(press, Some(&context), Some(&context), Some(10))
-            .is_empty());
+        assert!(
+            leases
+                .complete_press(press, Some(&context), Some(&context), Some(10))
+                .is_empty()
+        );
         assert!(!leases.contains(&lease_key));
 
         // Report-all makes even a text key's release available.
         let press = leases.prepare_press(7, &key, KITTY_REPORT_ALL);
-        assert!(leases
-            .complete_press(press, Some(&context), Some(&context), Some(10))
-            .is_empty());
+        assert!(
+            leases
+                .complete_press(press, Some(&context), Some(&context), Some(10))
+                .is_empty()
+        );
         assert_eq!(
             leases.plan_repeat(lease_key, Some(&context)),
             RepeatPlan::Forwarded(10)
         );
         // A fresh text press in report-all mode replaces the old lease.
-        let _ = leases.prepare_press(7, &key, KITTY_REPORT_ALL);
+        drop(leases.prepare_press(7, &key, KITTY_REPORT_ALL));
         assert!(!leases.contains(&lease_key));
 
         // A fresh text press supersedes the prior report-all lease, even if
         // the host mode now sends the commit as plain text.
         let press = leases.prepare_press(7, &key, KITTY_EVENT_TYPES);
-        assert!(leases
-            .complete_press(press, Some(&context), Some(&context), Some(10))
-            .is_empty());
+        assert!(
+            leases
+                .complete_press(press, Some(&context), Some(&context), Some(10))
+                .is_empty()
+        );
         assert!(!leases.contains(&lease_key));
     }
 
@@ -448,9 +462,11 @@ mod tests {
         leases.insert_consumed(lease_key, ConsumedInputLease::SuppressRepeats);
 
         let press = leases.prepare_press(7, &key, KITTY_EVENT_TYPES);
-        assert!(leases
-            .complete_press(press, Some(&context), Some(&context), None)
-            .is_empty());
+        assert!(
+            leases
+                .complete_press(press, Some(&context), Some(&context), None)
+                .is_empty()
+        );
         assert_eq!(
             leases.plan_repeat(lease_key, Some(&context)),
             RepeatPlan::Reprocess
@@ -464,9 +480,11 @@ mod tests {
         let mut leases = Leases::default();
 
         let press = leases.prepare_press(7, &key, KITTY_EVENT_TYPES);
-        assert!(leases
-            .complete_press(press, Some(&Context::Pane), Some(&Context::Pane), None)
-            .is_empty());
+        assert!(
+            leases
+                .complete_press(press, Some(&Context::Pane), Some(&Context::Pane), None)
+                .is_empty()
+        );
         assert_eq!(
             leases.plan_repeat(lease_key, Some(&Context::Overlay)),
             RepeatPlan::Ignore
@@ -484,9 +502,11 @@ mod tests {
         let mut leases = Leases::default();
 
         let press = leases.prepare_press(7, &key, KITTY_EVENT_TYPES);
-        assert!(leases
-            .complete_press(press, Some(&Context::Pane), Some(&Context::Overlay), None)
-            .is_empty());
+        assert!(
+            leases
+                .complete_press(press, Some(&Context::Pane), Some(&Context::Overlay), None)
+                .is_empty()
+        );
         assert_eq!(
             leases.plan_repeat(lease_key, Some(&Context::Overlay)),
             RepeatPlan::Ignore

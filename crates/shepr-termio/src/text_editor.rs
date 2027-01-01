@@ -249,10 +249,7 @@ impl TextEditor {
         let previous_len = self.text.len();
         let shepr_term::key::KeyChord { code, modifiers } = key.chord().normalized();
         // Explicit text from the host is authoritative, including AltGr/composition.
-        if let Some(text) = key
-            .generated_text()
-            .filter(|text| !text.is_empty())
-        {
+        if let Some(text) = key.generated_text().filter(|text| !text.is_empty()) {
             return self.try_insert(text, limit);
         }
         let ctrl = modifiers == KeyModifiers::CONTROL;

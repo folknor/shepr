@@ -248,6 +248,30 @@ impl Overlay {
         }
     }
 
+    /// Where an overlay that waits for the owner's answer stands in the frame `view` belongs
+    /// to: its popup, or all of `screen` when it does not fit and only the hint that says so
+    /// is drawn. `None` for an overlay that asks nothing.
+    pub(in crate::shell) fn question_area(
+        &self,
+        view: Option<&OverlayView>,
+        screen: Rect,
+    ) -> Option<Rect> {
+        if !matches!(
+            self,
+            Self::Rename(_) | Self::ConfirmClose(_) | Self::ConfirmRestart(_)
+        ) {
+            return None;
+        }
+        Some(match view {
+            Some(
+                OverlayView::Rename(dialog)
+                | OverlayView::ConfirmClose(_, dialog)
+                | OverlayView::ConfirmRestart(_, dialog),
+            ) => dialog.popup,
+            _ => screen,
+        })
+    }
+
     /// Draws the overlay into `buffer` from its view. A view of another overlay's kind draws
     /// nothing.
     pub(in crate::shell) fn draw(

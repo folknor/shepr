@@ -113,20 +113,22 @@ impl HostPixels {
         // extent's remainder across cells would shift later columns.
         let (width, height) = extent.cell_pitch();
         let (left, top) = extent.cell_origin(column, row);
-        let x = left + map_axis_within_cell(
-            self.x,
-            host_column,
-            self.geometry.cols(),
-            self.geometry.width_px,
-            width.get(),
-        )?;
-        let y = top + map_axis_within_cell(
-            self.y,
-            host_row,
-            self.geometry.rows(),
-            self.geometry.height_px,
-            height.get(),
-        )?;
+        let x = left
+            + map_axis_within_cell(
+                self.x,
+                host_column,
+                self.geometry.cols(),
+                self.geometry.width_px,
+                width.get(),
+            )?;
+        let y = top
+            + map_axis_within_cell(
+                self.y,
+                host_row,
+                self.geometry.rows(),
+                self.geometry.height_px,
+                height.get(),
+            )?;
         extent.contains(x, y).then_some((x, y))
     }
 }
@@ -191,8 +193,8 @@ mod tests {
             let cols = child.grid().cols();
             let rows = child.grid().rows();
             let rect = ratatui::layout::Rect::new(0, 0, cols, rows);
-            let geometry = HostPixelExtent::new(cols, rows, u32::from(cols) * 10, 21)
-                .expect("host");
+            let geometry =
+                HostPixelExtent::new(cols, rows, u32::from(cols) * 10, 21).expect("host");
             let (width, height) = child.cell_pitch();
             for x in 1..=geometry.width_px() {
                 for y in 1..=geometry.height_px() {
@@ -200,8 +202,8 @@ mod tests {
                         .pane_position(rect, child)
                         .expect("inside grid");
                     assert!(child.contains(px, py));
-                    assert_eq!((px - 1) / width.get(), (x - 1) / 10);
-                    assert_eq!((py - 1) / height.get(), (y - 1) / 7);
+                    assert_eq!((px - 1) / width, (x - 1) / 10);
+                    assert_eq!((py - 1) / height, (y - 1) / 7);
                 }
             }
         }

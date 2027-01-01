@@ -142,7 +142,9 @@ impl Opening<'_> {
                 endpoint::ClientEndpointId::Ssh(label.clone()),
                 Some(Arc::new(connection)),
             ),
-            Self::Foreground(_) | Self::Reconnect(_, _) => (endpoint::ClientEndpointId::Local, None),
+            Self::Foreground(_) | Self::Reconnect(_, _) => {
+                (endpoint::ClientEndpointId::Local, None)
+            }
         };
         EndpointConnectionIo::start(
             AcceptedEndpoint {

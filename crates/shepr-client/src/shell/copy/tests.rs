@@ -97,7 +97,7 @@ fn search_counts_become_unknown_when_eviction_is_outside_the_returned_window() {
         end: shepr_term::Point::new(shepr_term::AbsRow(50), 1),
     };
     copy.search = Some(super::ClientCopySearch {
-        query: crate::shell::state::TypedText::from("needle"),
+        query: crate::shell::state::PrivateText::from("needle"),
         results: super::ClientCopySearchResult {
             matches: vec![found],
             total: Some(100),

@@ -546,7 +546,10 @@ mod tests {
         state.present_pending();
         assert!(state.repaint_pending);
         state.shell.click_drawn_notice();
-        assert_eq!(state.shell.visible_notice_title(), Some("No clipboard helper took the copy"));
+        assert_eq!(
+            state.shell.visible_notice_title(),
+            Some("No clipboard helper took the copy")
+        );
     }
 
     #[test]

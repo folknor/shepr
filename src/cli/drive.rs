@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use shepr_api::MASTER_REPORT_BYTES;
 use shepr_api::client::{ApiClient, ApiClientDeadlineError, ApiClientError};
 use shepr_api::error::{ApiErrorCode, FailureStage};
-use shepr_api::schema::drive::{DriveTransport, valid_prompt};
+use shepr_api::schema::drive::{DriveTransport, LaunchProfile, StartProfile, valid_prompt};
 use shepr_api::schema::{
     Acceptance, DriveAgent, DriveLaunch, DriveList, DrivePrompt, DriveStart, DriveStatus,
     DriveWorkspace, ErrorBody, Method, PaneTarget, Request, ResponseResult,
@@ -65,14 +65,19 @@ pub(super) fn parse(group: &clap::ArgMatches) -> Option<Command> {
         "read" => Action::Read(pane()?),
         "start" => {
             let project = arg("project")?;
-            let profile = arg("profile");
-            let expected_profile = arg("expected-profile")
-                .map(|s| serde_json::from_str(&s))
+            // A review travels beside the name it must be for.
+            let review = arg("expected-profile")
+                .map(|s| serde_json::from_str::<LaunchProfile>(&s))
                 .transpose()
                 .ok()?;
+            let profile = match (arg("profile"), review) {
+                (None, None) => StartProfile::Unprofiled,
+                (Some(name), None) => StartProfile::Named(name),
+                (Some(name), Some(review)) if name == review.name => StartProfile::Reviewed(review),
+                _ => return None,
+            };
             Action::Start(DriveStart {
                 profile,
-                expected_profile,
                 project,
                 agent: match arg("agent").as_deref() {
                     Some("codex") => DriveAgent::Codex,
@@ -598,7 +603,6 @@ impl Action {
                     .ok_or("invalid project name or conflicting project paths")?;
                 Method::DriveStart(DriveStart {
                     profile: params.profile.clone(),
-                    expected_profile: params.expected_profile.clone(),
                     agent: params.agent,
                     project,
                     text: params.text.clone(),
@@ -889,8 +893,7 @@ mod tests {
                     text: text.into(),
                 }),
                 Action::Start(DriveStart {
-                    profile: None,
-                    expected_profile: None,
+                    profile: StartProfile::Unprofiled,
                     agent: DriveAgent::Claude,
                     project: "shepr".into(),
                     text: text.into(),
@@ -1019,9 +1022,35 @@ mod tests {
             panic!("start")
         };
         assert_eq!(p.project, "straumr");
-        assert_eq!(p.profile.as_deref(), Some("write-l4"));
+        assert!(p.profile == StartProfile::Named("write-l4".into()));
         assert_eq!(p.agent, DriveAgent::Codex);
         assert_eq!(p.text, task);
+    }
+
+    #[test]
+    fn a_review_must_be_for_the_named_profile() {
+        for (reviewed, accepted) in [("write-l4", true), ("light", false)] {
+            let matches = super::super::spec::drive_command()
+                .try_get_matches_from([
+                    "drive",
+                    "start",
+                    "--profile=write-l4",
+                    &format!("--expected-profile={}", json!({"name": reviewed})),
+                    "--",
+                    "dm6",
+                    "straumr",
+                    "task",
+                ])
+                .expect("profile");
+            let parsed = parse(&matches);
+            assert_eq!(parsed.is_some(), accepted);
+            if let Some(Command::Call { action, .. }) = parsed {
+                let Action::Start(start) = *action else {
+                    panic!("start")
+                };
+                assert!(matches!(start.profile, StartProfile::Reviewed(_)));
+            }
+        }
     }
 
     #[test]
@@ -1294,8 +1323,7 @@ type='rust'",
         use shepr_api::error::FailureStage::{Refused, Unconfirmed};
 
         let start = Action::Start(DriveStart {
-            profile: None,
-            expected_profile: None,
+            profile: StartProfile::Unprofiled,
             agent: DriveAgent::Claude,
             project: "shepr".into(),
             text: "private".into(),

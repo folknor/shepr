@@ -43,26 +43,6 @@ tests. Separately, live/command.rs and shepr-server/src/app/master/process.rs
 report whether windows accepted a saved layout through the exit status and
 prose, so a caller cannot tell saved, accepted and rejected apart.
 
-## WIN-022 - Clipboard and receipt slots are locked during desktop calls
-
-**Hygiene hunt, window.**
-
-- **A clipboard payload shares a lock with desktop I/O.** main.rs Desktop::new takes the slot in an if-let chain and keeps its MutexGuard through both GPUI writes. The paint callback likewise sends Drawn under the receipt guard, which session.rs also checks to defer composition. No await found under either guard, and the current send is nonblocking. Extract owned values in a short scope before side effects, especially before introducing backpressure. Poison currently means silently skip. Test single consumption across cloned Display values and make a failed receipt observable.
-
-**Design hunt, window.**
-
-High confidence in storage behavior. session.rs Display carries a replaceable watch snapshot plus clipboard as Arc<Mutex<Option<String>>>. main.rs takes it once. This prevents duplicate delivery on cloned displays, but two clipboard updates before the consumer runs replace the first slot. If latest clipboard wins is intended, document that policy in the type and test it. A receipt is different. It belongs to the exact Surface and only paint may consume it. Keep that association and the hidden-pane early exit.
-
-## WIN-023 - Offers and prompts are identified by their wording
-
-**Hygiene hunt, window.**
-
-- **Local restart logic uses prose as identity.** session.rs connect trims the literal "[y/N] " from shepr_launch::guidance::local_offer, stores the resulting String as the prompt and matches Action::Decide by that String. main.rs repeats the comparison. login.rs request separately authors remote restart wording. Changes to terminal formatting leak into the GUI, and identical words are not an offer identifier. Return a typed offer with its identity and separate renderings. Test two equal-looking prompts and a delayed answer. I did not establish a wrong-boot stop in the underlying conditional stop protocol.
-
-**Design hunt, window.**
-
-Local restart offers in session.rs connect and main.rs use formatted question text as the token in Action::Decide. login.rs Dialog::answer already uses the exact current dialog and a take-once reply. Its own Waiting, Secret, Trust, Restart and Error kinds all share Option<String>, with yes standing for a positive non-secret answer. Use an offer with a typed responder for restart, trust and secret input. Keep the local offer's captured server and the existing remote conditional boot stop in shepr-remote/server_lifecycle.rs. I found no evidence that identical local prompt text alone currently stops the wrong boot.
-
 ## WIN-024 - Login recognises SSH questions by text and loses errors
 
 **Hygiene hunt, window.**
@@ -178,12 +158,6 @@ High confidence. master/mod.rs Chat owns id, optional summary, end, parallel eve
 Give a conversation a typed revision and an indexed page with a checked range and timestamp lookup. Keep a live head separate from the bounded historical cache. Put turn offsets, answer cache eviction, history loading and stale completion checks with that cache. Navigation should own ListState, the rail, follow mode and measured positions. In particular Chat::load currently checks only id and row on completion. Clearing and reopening the same chat can reuse both. Give outstanding loads a visit generation. Preserve the good separation that a history page never replaces the head used for decisions. Keep private output out of the shared event and Markdown model.
 
 Move draft, caret, anchor, decision binding and history into a real draft editor. Most methods in master/editor.rs are on Chat while Editor owns only part of a snapshot. Chat::recover, send_at and speech_with_original all perform their own multi-field edits. Have the editor return effects for cancellation, primary selection and repaint. One concrete edge is that speech_with_original inserts original through replace, which contracts CRLF, then uses original.len() to replace the inserted range. If CRLF reaches this API, the range can exceed the inserted bytes or consume a neighbor. I did not check whether the dictation producer can emit it. Return the actual normalized range from insertion.
-
-## WIN-048 - One failed history read blocks unrelated rows
-
-**Hygiene hunt, window.**
-
-- **History errors lose the reason and block unrelated rows.** navigation/mod.rs Chat::load sets failed to Some(row) on any Err, losing the actual error. All future loads, including rail previews, stop until Retry history clears the flag. A hover failure can block scrolling at a different row. Master/navigation/rail.rs looks for a reply only among cached events in the next 31 positions, while fetch initially asks up to row + 16 and the server uses recent(before,32) with byte trimming. A blank preview can mean an unloaded reply. Keep a scoped failure with a cause, use a typed preview read or expose missing data, and test failed hover then unrelated scroll and a long turn.
 
 ## WIN-049 - Draft, undo and expanded rows have unrelated limits
 

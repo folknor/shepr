@@ -1,4 +1,4 @@
-//! Client shell state. `TextEditor`, `TypedText` and shell endpoint requests
+//! Client shell state. `TextEditor`, `PrivateText` and shell endpoint requests
 //! redact their contents in `Debug`; other types here may carry typed or pasted
 //! text (such as queued keys), so log ids, lengths or kinds instead.
 
@@ -20,11 +20,12 @@ use crate::shell::overlays::{Overlay, OverlayKind};
 use crate::shell::presentation::Presentation;
 use crate::shell::sidebar::agent_sidebar::AgentPanelSort;
 
-/// User-entered text stored in shell state, with redacted debug output.
+/// Text the owner typed or copied out of a pane. Debug output never shows it,
+/// so a state or an action that holds some can still be logged.
 #[derive(Clone, Default, PartialEq, Eq)]
-pub(crate) struct TypedText(String);
+pub(crate) struct PrivateText(String);
 
-impl TypedText {
+impl PrivateText {
     pub(crate) fn into_bytes(self) -> Vec<u8> {
         self.0.into_bytes()
     }
@@ -38,21 +39,21 @@ impl TypedText {
     }
 }
 
-impl From<String> for TypedText {
+impl From<String> for PrivateText {
     fn from(text: String) -> Self {
         Self(text)
     }
 }
 
-impl From<&str> for TypedText {
+impl From<&str> for PrivateText {
     fn from(text: &str) -> Self {
         Self(text.to_owned())
     }
 }
 
-impl std::fmt::Debug for TypedText {
+impl std::fmt::Debug for PrivateText {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("TypedText([redacted])")
+        f.write_str("PrivateText([redacted])")
     }
 }
 
@@ -99,7 +100,7 @@ pub(crate) enum ClientShellAction {
         request: Box<ClientShellEndpointRequest>,
     },
     // Keep the selection redacted until the hub hands it to the clipboard writer.
-    ClipboardWrite(TypedText),
+    ClipboardWrite(PrivateText),
     /// Pick an endpoint, and the navigation inside it the pick names.
     ActivateEndpoint(Location),
     /// The operator's Connect on a configured machine with no server: start
@@ -629,6 +630,9 @@ mod tests {
     #[test]
     fn clipboard_action_redacts_the_selection() {
         let action = ClientShellAction::ClipboardWrite("private selection".into());
-        assert_eq!(format!("{action:?}"), "ClipboardWrite(TypedText([redacted]))");
+        assert_eq!(
+            format!("{action:?}"),
+            "ClipboardWrite(PrivateText([redacted]))"
+        );
     }
 }

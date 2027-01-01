@@ -260,6 +260,14 @@ pub(super) fn resolve_frame(state: &ClientShellState, cols: u16, rows: u16) -> R
         }
     };
 
+    // The overlay is laid out before anything is drawn. One that does not fit has no view,
+    // and resolves no scroll, so it keeps the one it had.
+    let (overlay, overlay_scroll) = state
+        .overlay
+        .as_ref()
+        .and_then(|overlay| overlay.layout(screen, &overlay_context(state)))
+        .map_or((None, None), |(view, scroll)| (Some(view), scroll));
+
     let notice_offset = if has_surface {
         u16::from(lifecycle.is_some())
     } else {
@@ -274,15 +282,17 @@ pub(super) fn resolve_frame(state: &ClientShellState, cols: u16, rows: u16) -> R
         .map(|notice| NoticeCard {
             revision: state.notices.revision,
             rect: cards::notice_card_rect(layout.pane_surface, notice, notice_offset),
+        })
+        // A card paints over menus and help, but not over a question that waits for an
+        // answer. Left out of the view it is neither drawn nor clickable, and `commit_frame`
+        // holds its lifetime until a frame shows it.
+        .filter(|card| {
+            state
+                .overlay
+                .as_ref()
+                .and_then(|open| open.question_area(overlay.as_ref(), screen))
+                .is_none_or(|question| !question.intersects(card.rect))
         });
-
-    // The overlay is laid out before anything is drawn. One that does not fit has no view,
-    // and resolves no scroll, so it keeps the one it had.
-    let (overlay, overlay_scroll) = state
-        .overlay
-        .as_ref()
-        .and_then(|overlay| overlay.layout(screen, &overlay_context(state)))
-        .map_or((None, None), |(view, scroll)| (Some(view), scroll));
 
     ResolvedFrame {
         view: ShellView {

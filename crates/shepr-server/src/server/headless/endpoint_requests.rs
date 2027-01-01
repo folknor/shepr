@@ -363,7 +363,7 @@ impl HeadlessServer {
     ///    geometry against that drained state, and execute it (the app);
     /// 3. apply the command's navigation effect to the requesting client;
     /// 4. reconcile every client's location, and the workspace geometry;
-    /// 5. settle geometry controllers on the workspace the requester views
+    /// 5. settle geometry preferences on the workspace the requester views
     ///    now, never on the workspace the command acted on.
     ///
     /// Pane focus is shared per workspace; only which workspace a client views

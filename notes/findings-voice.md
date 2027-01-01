@@ -124,26 +124,6 @@ The model inventory is distributed across repository reference/voice/install.py 
 
 - **Storage keys and labels.** G/preferences.rs and mod.rs repeat microphone.json, dictation-language, English and Norwegian, listener.rs repeats speech.json and listening, names.rs repeats names.json. Language bool-to-engine mapping repeats in Choices::language and begin_voice. G/panel.rs speech_button derives switch position from label == "On". Give each preference a typed key, codec and default, keep labels independent, and round-trip all choices. Brokkr's numeric-constant and environment rules do not catch these strings.
 
-## VOX-048 - Phrase actions and scopes are tuples and string prefixes
-
-**Hygiene hunt, voice.**
-
-- **Phrase policy.** G/listener.rs Row encodes scope as usize with WHEN, parallel Scope array, panel defaults 1/2 and event checks 1/2. String actions are filtered by `LOCAL`/`TRANSCRIPT`, tested again at dispatch, and interrupt identity inferred by starts_with. G/listener.rs phrases and V/phrases.rs Monitor::new both check pairwise repetitions. Phrase::new copies the cleanup vocabulary and short-bracket rule from the pinned roest version. Use typed scope/action records and one validated phrase set for loading, editing, trials and listening. Keep a release check against roest cleanup for the unavoidable external boundary. Test safe action enumeration and repetitions. G/panel.rs defaults a manually typed first "stopp" to interrupt too, despite docs/config.md assigning this special default to the Add stopp button. Carry the creation intent explicitly.
-
-**Design hunt, voice.**
-
-The action and condition decisions also have several owners.
-
-- GUI/listener.rs Row is (u64, String, usize, String). WHEN, phrases, GUI/panel.rs Item::When and Item::Save and listener_event encode scope by position or literal 1 and 2. audio/phrases.rs Scope::active answers the basic scope question again. Capture and execution both need checks, using the same predicate plus live execution constraints.
-- shepr-gui/src/input/commands.rs `LOCAL` and `TRANSCRIPT` already own voice eligibility. GUI/listener.rs actions adds cancel and send, phrases checks membership, listener_event repeats the table lookup, classifies interrupts by string prefix and passes a string to local_command. Work::available and interrupt_work independently select Master versus agent. Their current explicit and combined choices agree, including no fallback to hidden Master. Work::available("") is also used for any busy work. The table flags are a good allowlist. The prefix and wildcard routing would silently classify a new action.
-- Replace the tuple with a stable PhraseId, source spelling, Scope and SpokenAction parsed at the preference boundary. Keep the allowable window commands in the command registry and use a closed interrupt selector with one resolve(work) returning the pinned target or an unavailable reason. Dispatch that target directly. Keep a private trial reply incapable of invoking the action dispatcher.
-
-## VOX-050 - Phrase detector geometry is inline and can go out of step
-
-**Hygiene hunt, voice.**
-
-- **Tuning hazards.** V/phrases.rs Segment::push and Monitor::release each require three speech frames and `HISTORY`. Monitor::peak hard-codes 21 and 10 while isolated_word indexes using PEAK and SPAN. A change to just one can move the filter or cause an out-of-range slice. Room history 1875, offsets 32/124, percentile 9/10, power window 6, thresholds 2.5/50/0.001, shoulder ratios, repetition count 4 and focus sample constants 1360/400/2560/800/1280 are inline. Derive windows from SAMPLE_RATE, FRAME_SAMPLES and one documented detector policy, assert geometric invariants at compile time and test exact onset, pause, release and peak boundaries. No need to expose all of them as user config.
-
 ## VOX-051 - Unrelated voice limits borrow each other
 
 **Hygiene hunt, voice.**

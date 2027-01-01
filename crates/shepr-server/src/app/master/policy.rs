@@ -1,7 +1,7 @@
 //! Admit typed proposals against facts in the current turn.
 use serde::Deserialize;
-use shepr_api::schema::drive::valid_prompt;
-use shepr_api::schema::master::{Action, Event, LayoutTool, StartProfile};
+use shepr_api::schema::drive::{StartProfile, valid_prompt};
+use shepr_api::schema::master::{Action, Event, LayoutTool};
 use shepr_config::projects::{Profiles, merge_profiles, valid_project_name};
 
 use crate::app::drive::select_profile;

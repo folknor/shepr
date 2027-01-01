@@ -254,6 +254,42 @@ fn oversized_wrapper_can_prove_a_script_but_not_letta_interactivity() {
 }
 
 #[test]
+fn an_unreadable_argument_leaves_the_ones_before_it_usable() {
+    let process = |name: &str, args: &[&str]| ForegroundProcess {
+        instance: instance(1),
+        name: name.into(),
+        argv: Err(ArgvError::NonUtf8(
+            args.iter().map(|arg| (*arg).to_owned()).collect(),
+        )),
+    };
+    for (name, args) in [
+        ("vim", &["vim"][..]),
+        ("node", &["node", "server.js"]),
+        ("python3", &["python3", "-c"]),
+    ] {
+        assert_eq!(recognize(process(name, args)), Recognition::Other, "{name}");
+    }
+    let Recognition::Agent(candidate) = recognize(process("node", &["node", "/bin/claude"])) else {
+        panic!("the script comes before the unreadable argument");
+    };
+    assert_eq!(candidate.identity.agent, Agent::Claude);
+    for (name, args) in [
+        ("node", &["node"][..]),
+        ("ordinary", &[]),
+        ("bash", &["bash"]),
+        ("node", &["node", "/bin/letta"]),
+    ] {
+        assert!(
+            matches!(
+                recognize(process(name, args)),
+                Recognition::Unknown(ArgvError::NonUtf8(_))
+            ),
+            "{name} {args:?}"
+        );
+    }
+}
+
+#[test]
 fn the_leader_shortcut_requires_a_decisive_outer_agent() {
     let mut e = evidence(
         3,

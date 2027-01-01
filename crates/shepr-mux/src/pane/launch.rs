@@ -36,6 +36,10 @@ pub enum LaunchKind {
     Restored,
     /// A restored pane that resumes an agent's conversation in its directory.
     AgentResume,
+    /// A new workspace whose pane runs an agent with its prompt, no shell.
+    /// A drive caller waits on that prompt, so the pane outlives a launch
+    /// that could not be confirmed. A shell that ends as fast just closes.
+    Agent,
 }
 
 pub(super) fn apply_pane_terminal_env(cmd: &mut PtyCommand) {

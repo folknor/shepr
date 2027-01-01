@@ -135,9 +135,9 @@ impl HandshakeError {
                 std::io::ErrorKind::Unsupported,
                 EndpointFailure::incompatible(error.to_string()),
             ),
-            HandshakeError::Preamble(
-                shepr_protocol::preamble::PreambleError::DifferentBuild(peer),
-            ) => (
+            HandshakeError::Preamble(shepr_protocol::preamble::PreambleError::DifferentBuild(
+                peer,
+            )) => (
                 std::io::ErrorKind::Unsupported,
                 EndpointFailure::different_build(match local {
                     Some(address) => shepr_launch::guidance::local_handshake_mismatch(

@@ -1096,7 +1096,7 @@ fn agents_without_a_screen_manifest_are_unknown_not_idle() {
         let detection = detect_with_osc(agent, screen_input(" \n"));
         assert_eq!(detection.state(), AgentState::Unknown);
         assert!(!detection.visible_idle());
-        let explain = fallback_explain(agent, None);
+        let explain = explain_with_input(agent, screen_input(" \n"));
         assert_eq!(explain.verdict.state(), AgentState::Unknown);
         assert_eq!(
             explain.fallback_reason,

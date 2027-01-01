@@ -603,6 +603,9 @@ impl ClientShellState {
         } = commit;
         if let Some(painted) = master {
             self.commit_master(*painted);
+            if !self.config.native_window {
+                self.notices.hold();
+            }
             self.presentation.commit(resolved.view, effects, self.now);
             return;
         }
@@ -630,15 +633,20 @@ impl ClientShellState {
         }
         // Native cards are painted separately. A terminal card needs room
         // for actual text before its first successful frame starts the clock.
-        let readable = self.config.native_window || resolved.view.notice.as_ref().is_some_and(|card| {
-            self.notices.visible().is_some_and(|notice| {
-                let height = if notice.body.is_empty() { 3 } else { 4 };
-                card.rect.width >= crate::shell::notices::cards::READABLE_WIDTH
-                    && card.rect.height >= height
-            })
-        });
-        if readable && self.notices.revision == notice_revision {
-            self.notices.drawn(self.now);
+        let readable = self.config.native_window
+            || resolved.view.notice.as_ref().is_some_and(|card| {
+                self.notices.visible().is_some_and(|notice| {
+                    let height = if notice.body.is_empty() { 3 } else { 4 };
+                    card.rect.width >= crate::limits::NOTICE_CARD_READABLE_WIDTH
+                        && card.rect.height >= height
+                })
+            });
+        if self.notices.revision == notice_revision {
+            if readable {
+                self.notices.drawn(self.now);
+            } else {
+                self.notices.hold();
+            }
         }
         // Several drags can share one deadline. In the asynchronous
         // window only the timer knows that all of them have been seen.
@@ -762,7 +770,7 @@ impl ClientShellState {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: rect.x,
             row: rect.y,
-            modifiers: Default::default(),
+            modifiers: crossterm::event::KeyModifiers::NONE,
         })]);
     }
 
@@ -916,7 +924,11 @@ mod tests {
         let mut state = shell_beside_a_sidebar(true);
         let before = state.compose(80, 24).expect("pane");
         let cursor = before.cursor().expect("pane cursor");
-        assert!(state.notices.push(NoticeCause::SelectionEmpty, "short", "body"));
+        assert!(
+            state
+                .notices
+                .push(NoticeCause::SelectionEmpty, "short", "body")
+        );
         let beside = state.compose(80, 24).expect("short card");
         assert_eq!(beside.cursor(), Some(cursor));
         state.click_drawn_notice();
@@ -944,6 +956,62 @@ mod tests {
         assert!(state.notices.deadline().is_some());
     }
 
+    /// A question too large to sit beside the card hides it, and the card then gets its whole
+    /// lifetime after the answer.
+    #[test]
+    fn a_card_waits_while_it_would_cover_a_question() {
+        let mut state = shell_beside_a_sidebar(true);
+        push_wide_notice(&mut state);
+        state.compose(80, 24).expect("card");
+        assert!(state.notices.deadline().is_some());
+
+        let workspace = state.workspace_action_id().expect("workspace");
+        state.open_confirm_close_overlay(workspace);
+        state.compose(80, 12).expect("question");
+        assert!(state.drawn().overlay.is_some());
+        assert!(state.drawn().notification_toast().is_empty());
+        assert!(state.notices.deadline().is_none());
+        assert!(state.notices.visible().is_some());
+
+        // Too small for the question: the hint about it is not covered either.
+        state.compose(80, 4).expect("hint");
+        assert!(state.drawn().overlay.is_none());
+        assert!(state.drawn().notification_toast().is_empty());
+
+        state.overlay = None;
+        state.compose(80, 24).expect("card again");
+        assert!(!state.drawn().notification_toast().is_empty());
+        assert!(state.notices.deadline().is_some());
+    }
+
+    #[test]
+    fn every_press_and_wheel_on_a_card_stops_at_the_card() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        use shepr_termio::input::raw_input::RawInputEvent;
+
+        let mut state = shell_beside_a_sidebar(true);
+        push_wide_notice(&mut state);
+        state.compose(80, 24).expect("card");
+        let rect = state.drawn().notification_toast();
+        for kind in [
+            MouseEventKind::Down(MouseButton::Right),
+            MouseEventKind::Down(MouseButton::Middle),
+            MouseEventKind::ScrollLeft,
+            MouseEventKind::ScrollRight,
+        ] {
+            let outcome = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+                kind,
+                column: rect.x,
+                row: rect.y,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            })]);
+            assert!(outcome.actions.is_empty(), "{kind:?}");
+            assert!(outcome.requests.is_empty(), "{kind:?}");
+            assert!(state.overlay.is_none(), "{kind:?}");
+            assert!(state.notices.visible().is_some(), "{kind:?}");
+        }
+    }
+
     #[test]
     fn a_delayed_paint_does_not_start_the_replacement_notice_or_clear_a_new_selection_timer() {
         let mut state = shell_beside_a_sidebar(true);
@@ -964,27 +1032,48 @@ mod tests {
         assert!(state.mouse_selection.repaint_deadline.is_none());
     }
 
+    /// The window lays the navigator out through the shell and paints asynchronously. Its help
+    /// is the window's own list and resolves no scroll here.
     #[test]
-    fn a_delayed_paint_does_not_rewind_help_scroll() {
+    fn a_delayed_paint_does_not_rewind_the_navigator_scroll() {
         use crate::shell::overlays::{Overlay, OverlayScroll};
         let mut state = shell_beside_a_sidebar(true);
         state.config.native_window = true;
-        state.overlay = Some(Overlay::Help(Default::default()));
-        let old = state.compose_frame(80, 24).expect("help");
+        state.open_navigator_overlay();
+        let old = state.compose_frame(80, 24).expect("navigator");
         assert!(matches!(
             old.commit.resolved.overlay_scroll,
-            Some(OverlayScroll::Help(0))
+            Some(OverlayScroll::Navigator(0))
         ));
-        state
-            .overlay
-            .as_mut()
-            .expect("help")
-            .commit_scroll(OverlayScroll::Help(1));
-        state.commit_frame(old.commit);
-        let Some(Overlay::Help(help)) = state.overlay else {
-            panic!("help closed")
+
+        // The selection moves far down before the first paint is acknowledged.
+        let mut projected = crate::shell::tests::snapshot();
+        for index in 2..=60 {
+            let mut pane = projected.panes[0].clone();
+            pane.pane_id = shepr_protocol::PublicPaneId::new(
+                &crate::tests::test_workspace_id("w1"),
+                shepr_protocol::PanePublicNumber::new(index).expect("nonzero test number"),
+            );
+            pane.label = Some(format!("agent {index}"));
+            projected.panes.push(pane);
+        }
+        state.set_snapshot(Box::new(projected));
+        let Some(Overlay::Navigator(navigator)) = state.overlay.as_mut() else {
+            panic!("navigator closed")
         };
-        assert_eq!(help.scroll(), 1);
+        navigator.selected = state
+            .endpoints
+            .navigator_index
+            .rows(state.endpoints.presented(), navigator)
+            .last()
+            .map(|row| row.target.clone());
+        navigator.scroll = 5;
+
+        state.commit_frame(old.commit);
+        let Some(Overlay::Navigator(navigator)) = state.overlay else {
+            panic!("navigator closed")
+        };
+        assert_eq!(navigator.scroll, 5);
     }
 
     #[test]

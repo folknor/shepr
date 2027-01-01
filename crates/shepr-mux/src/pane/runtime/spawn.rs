@@ -286,6 +286,13 @@ fn missing_session() -> std::io::Error {
     )
 }
 
+fn missing_program() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "agent launches require the program to run",
+    )
+}
+
 // Resume runs the configured shell with a saved detection identity.
 // Drive runs the agent directly, even though its workspace is fresh.
 enum PaneProgram<'a> {
@@ -366,19 +373,24 @@ impl PaneLauncher {
             LaunchKind::Fresh => PaneProgram::Fresh,
             LaunchKind::Restored => PaneProgram::Restored,
             LaunchKind::AgentResume => return Err(missing_session()),
+            LaunchKind::Agent => return Err(missing_program()),
         };
         self.launch_inner(request, program)
     }
 
+    /// Starts a pane that runs `program` directly. Its settlement says so
+    /// whatever kind the request carried, since the app treats an early end
+    /// of an agent and of a shell differently.
     pub fn launch_agent(
         &self,
         request: PaneLaunchRequest<'_>,
         program: &str,
         args: Vec<String>,
     ) -> std::io::Result<PaneRuntime> {
-        if request.kind == LaunchKind::AgentResume {
-            return Err(missing_session());
-        }
+        let request = PaneLaunchRequest {
+            kind: LaunchKind::Agent,
+            ..request
+        };
         self.launch_inner(request, PaneProgram::Drive(program, args))
     }
 

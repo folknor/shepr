@@ -30,12 +30,6 @@ own path shorthand, listed at the end.
 
 - **Changing history assumes exactly which events a library call emits.** shepr-vt/src/history.rs HistoryCapacity::set snapshots Effects::queued_len, calls Term::set_options and truncates everything since that length via src/effects.rs. The pinned implementation emits a synthetic title/reset synchronously. Exclusive mutation currently makes this safe, but an additional event would vanish too. Suppress only the expected title notification at the listener while setting options or expose a history-only operation. Test pending real titles and replies on both sides of a resize and fail on unexpected suppressed event types.
 
-## TRM-018 - Title updates queue behind an all-events list
-
-**Hygiene hunt, terminal.**
-
-- **A latest-only title crosses an all-events queue.** In shepr-vt/src/effects.rs Listener queues every owned title until with_handler drains and retains just the last. alacritty_terminal push_title and pop_title clone/restore the title. A synchronized replay (vte src/ansi.rs buffers up to about 2 MiB) can repeat short push/pop controls against a 4096-byte title, queuing many copies even though stack depth stays near one. This is bounded per replay but the stack cap does not cover it. Coalesce title updates in the listener separately from ordered replies, then the history suppression above can preserve one prior value. Test queue high-water and last-title semantics under repeated push/pop. More generally write_at and take_effects are independent, so a caller that never takes effects can accumulate vectors indefinitely. Return a batch from the mutation or require a sink. I did not find evidence of a live pane omitting all drains.
-
 ## TRM-019 - Reply order has two definitions
 
 **Hygiene hunt, terminal.**
@@ -60,18 +54,6 @@ own path shorthand, listed at the end.
 
 - **Shift fallback assumes a US keyboard.** shepr-term/src/key/mod.rs SHIFTED_ASCII_KEYS and produced_character infer e.g. Shift+2 as @ without host alternate evidence. CanonicalKey uses that for bindings. shepr-termio/src/text_editor.rs reaches it through input/keybind_help.rs keybind_help_text_char and copy_mode.rs copy_mode_key_char. shepr-term/src/key/encode.rs shifted_text_char deliberately declines that punctuation guess for Kitty text. On another layout with no alternate or committed text the prompt and binding can infer the wrong character. Keep explicit text, reported alternates and guesses distinct in the key type. Test Shift+2 with a reported double quote, committed text and no evidence across prompt, binding and pane paths. The absent layout cannot be recovered by a lint.
 
-## TRM-028 - Input state allows combinations its contract forbids
-
-**Hygiene hunt, terminal.**
-
-- **Input state relies on callers constructing legal combinations.** shepr-term/src/key/mod.rs with_kind and with_generated_text clear release text, but all TerminalKey fields are public. shepr-termio/src/input/lease.rs HostKeyboardInputMode allows report-all without event types despite its contract. InputLeaseTable::prepare_press and complete_press take a separately constructed InputLeaseKey and key and must be called in order. shepr-client/src/terminal_setup.rs keyboard_input_mode and src/input.rs keyboard_mode_for_input currently maintain the flag dependency. Use a three-state mode and a press token computed from source and key, consumed when recording the outcome. Make release text impossible at construction. Test mode transitions, focus loss and missing releases. No actual mismatched caller established. Leases also have no small held-key bound if a host keeps reporting distinct character presses without releases. The key space is finite, but this can retain many cloned contexts and generated strings. Exercise a bounded reset policy with missing releases.
-
-**Design hunt, terminal.**
-
-HostKeyboardInputMode in termio input/lease.rs permits report-all without confirmed events despite its contract. Use three cases for unconfirmed, event types and all keys with events. terminal_setup.rs keyboard_input_mode, client input.rs keyboard_mode_for_input and shell/window.rs can then explicitly distinguish confirmed host behavior, per-frame downgrade and window input. The compatibility exception for plain Enter, Tab and Backspace is independently listed in press_takes_lease and term key/encode.rs try_encode_csi_u. They agree. Share precisely that key classification, leaving generated text, observed host capability and child flags separate.
-
-TerminalKey in term key/mod.rs also exposes kind and generated_text independently despite both builders clearing text on release. shepr-protocol/src/input.rs ClientPaneInputEvent::Key repeats the pair and server apply_client_pane_input_event normalizes it again. Make release incapable of carrying a commit or make the fields private and convert wire events in one place. Preserve distinct physical spelling evidence at the host boundary and canonical chord matching for bindings.
-
 ## TRM-029 - Input framing samples time in several places
 
 **Hygiene hunt, terminal.**
@@ -93,12 +75,6 @@ High confidence. shepr-termio/src/input/raw_input.rs RawInputByteFramer::drain_a
 The second parse still leaves shepr-client/src/input.rs classify_unix_input testing a raw SGR prefix and keyboard_mode_for_input testing a CSI prefix. parse_sgr_mouse has already subtracted one from each u16 as if these were cells, saturating zero. The client adds one back for pixels. ParsedHostInput in events.rs can carry both a fake cell mouse event and an optional HostPixels, or pixels beside a key. The original one-based drag coordinate zero cannot be recovered. HostPixels::pane_position and HostPixelExtent::cell_for_event in termio input/mouse.rs have distinct out-of-window policies, so the loss occurs before the code that could use it.
 
 Emit a parsed frame once with the evidence callers need. Use explicit legacy and CSI key origins, default mouse cells and unresolved SGR coordinates. Resolve SGR units with the reader's mode and geometry snapshot into either a host cell or a host pixel event. Preserve the existing no-extent drop and edge drag policy. Keep the one-report race across mode writes explicit. Have timeout paths construct the intended key or discarded frame directly. Advance a consumed cursor and compact once per batch. Keep raw spans only where exact replay is actually needed, such as unrelated bytes during a startup probe. Split the pure decoder, hold/timeout policy and probe collector around this interface. Held is a useful exclusive state already.
-
-## TRM-032 - Clamped pixel grids map to different columns
-
-**Hygiene hunt, terminal.**
-
-- **There are two child pixel grids after clamping.** shepr-core/src/geometry.rs PaneGeometry::pixel_extent clamps each axis at 65535. PanePixelExtent::cell_pitch and cell_origin use floor division, as do shepr-vt/src/lib.rs CellSizeQuery and shepr-term/src/mouse.rs cell fallback. shepr-termio/src/input/mouse.rs map_axis_within_cell uses floor(index * extent / count) for each target boundary. For 1000 columns at 80 pixels, extent 65535, column 999 begins at 64936 by pitch and 65470 by proportional mapping (one-based). A pixel can map to a different column for a child using reported pitch. The VT comment claiming pitch times grid always equals extent is false. Choose a representable whole-cell extent or share one pitch mapping everywhere. Assert every mapped pixel round-trips to its expected cell at clamped and non-divisible sizes.
 
 ## TRM-033 - Host padding is assumed to trail the text
 

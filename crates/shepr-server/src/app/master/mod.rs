@@ -100,12 +100,7 @@ impl Drop for Worker {
     }
 }
 
-fn worker_error(
-    phase: &'static str,
-    directory: &MasterPaths,
-    revision: usize,
-    error: &io::Error,
-) {
+fn worker_error(phase: &'static str, directory: &MasterPaths, revision: usize, error: &io::Error) {
     shepr_platform::structured_log!(
         ERROR, event = persist.master, outcome = Error,
         phase = phase, path = %directory.root().display(), revision = revision,

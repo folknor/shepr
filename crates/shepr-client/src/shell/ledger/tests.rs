@@ -211,10 +211,13 @@ fn identical_timeouts_and_interruptions_name_the_original_machine_and_command() 
     for timeout in [true, false] {
         let mut state = ready_shell();
         for label in ["Build", "Desk"] {
-            let endpoint = ClientEndpointId::Ssh(
-                shepr_config::MachineLabel::parse(label).expect("label"),
-            );
-            let key = CommandKey { endpoint, boot: boot.clone(), command };
+            let endpoint =
+                ClientEndpointId::Ssh(shepr_config::MachineLabel::parse(label).expect("label"));
+            let key = CommandKey {
+                endpoint,
+                boot: boot.clone(),
+                command,
+            };
             let id = state.ledger.open(key, None, Work::Plain, 1);
             if timeout {
                 state.handle_endpoint_result(&boot, &id, Err(ClientShellEndpointError::Timeout));

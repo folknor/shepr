@@ -27,12 +27,13 @@ Add `--profile NAME` to select a hrafnar profile on the target. For example,
 uses the Codex entry of write-l4. Omit the option for the usual agent defaults.
 Without a profile, shepr leaves the Codex sandbox, approval policy and
 reasoning summaries to Codex.
-The JSON start accepts a `profile` string. A project can add profiles in
+The JSON start accepts a `profile` name. It also accepts the complete reviewed
+settings in its place, which must match the selected profile exactly and
+reject unknown fields. A project can add profiles in
 `.hrafnar.toml`. Reusing a global name makes the selection invalid. Unknown
 names and missing harnesses stop the launch. Profile names must be nonempty
 and cannot contain slashes or control characters. Only Claude and Codex can
-start. The optional JSON `expected_profile` must match the selected profile
-and rejects unknown fields.
+start.
 
 The result includes the chosen profile, model, effort and sandbox. Claude
 takes model and effort. When supplied, these settings must be nonempty

@@ -127,10 +127,19 @@ pub enum ResponseResult {
 impl ResponseResult {
     /// The wire kind alone, for an error about an unexpected result. Never
     /// print the payload there: it can hold a pane's screen or a conversation.
-    pub fn kind(&self) -> String {
-        serde_json::to_value(self)
-            .ok()
-            .and_then(|value| value["type"].as_str().map(str::to_owned))
-            .unwrap_or_else(|| "unknown".into())
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::MasterStatus { .. } => "master_status",
+            Self::MasterPage(_) => "master_page",
+            Self::MasterTurns { .. } => "master_turns",
+            Self::DriveList { .. } => "drive_list",
+            Self::Drive(_) => "drive",
+            Self::Pong { .. } => "pong",
+            Self::ServerSummary { .. } => "server_summary",
+            Self::DetectCapture { .. } => "detect_capture",
+            Self::DetectExplain { .. } => "detect_explain",
+            Self::ServerStopCompleted { .. } => "server_stop_completed",
+            Self::Ok {} => "ok",
+        }
     }
 }

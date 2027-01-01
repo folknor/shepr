@@ -285,6 +285,7 @@ pub(super) fn draw_frame(state: &ClientShellState, view: &ShellView) -> Option<D
     }
     // A card owns its hit rectangle even over a popup. Paint it last
     // and hide only a cursor that would shine through that rectangle.
+    // Resolution left out one that would cover a question.
     if let (Some(card), Some(notice)) = (&view.notice, state.notices.visible()) {
         let mut scratch = Buffer::empty(screen);
         cards::draw_notice_card(&mut scratch, card.rect, notice, palette);

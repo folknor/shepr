@@ -149,6 +149,8 @@ impl App {
             .map_err(Into::into)
     }
 
+    /// An `agent` runs in the first pane instead of a shell, and its launch
+    /// then counts as `LaunchKind::Agent`.
     pub(super) fn create_workspace_with_agent(
         &mut self,
         initial_cwd: &AbsolutePath,
@@ -172,7 +174,9 @@ impl App {
                     presentation,
                 };
                 let runtime = match agent {
-                    Some((program, args)) => self.pane_launcher.launch_agent(request, program, args),
+                    Some((program, args)) => {
+                        self.pane_launcher.launch_agent(request, program, args)
+                    }
                     None => self.pane_launcher.launch(request),
                 }?;
                 Ok((runtime, request.public_id))

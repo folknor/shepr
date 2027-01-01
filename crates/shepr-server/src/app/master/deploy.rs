@@ -947,7 +947,11 @@ mod tests {
         assert_eq!(inspect_record(&next), Observation::Running);
         assert_eq!(next.tail(3).expect("window"), "log");
         std::fs::rename(record.pending(), record.exit()).expect("publish status");
-        assert!(dir.join("master/deploy-fern-7.exit").try_exists().expect("stat"));
+        assert!(
+            dir.join("master/deploy-fern-7.exit")
+                .try_exists()
+                .expect("stat")
+        );
         drop(lease);
         assert!(!paths.running_deploy().expect("stop"));
         assert_eq!(inspect_record(&next), Observation::Completed(-9));

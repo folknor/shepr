@@ -270,7 +270,7 @@ impl std::ops::BitOrAssign for WireModifiers {
 /// A key carries no physical key identity: the Linux host terminal reports
 /// none, so a key is identified by its code alone. Report-all hosts can
 /// release even a key that committed text. The client clears that text on
-/// release. The server only tracks presses without generated text.
+/// release, and the server holds the press like any other until then.
 ///
 /// `Key` is deliberately not `shepr_term::key::TerminalKey`: that type holds
 /// crossterm's `KeyCode`, `KeyModifiers` and `KeyEventKind`, which have no

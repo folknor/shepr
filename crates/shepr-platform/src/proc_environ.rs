@@ -46,7 +46,9 @@ impl ProcessInstance {
         path: &Path,
         identify: impl FnOnce(&str) -> Option<T>,
     ) -> Option<T> {
-        let cwd = path.is_relative().then(|| format!("/proc/{}/cwd", self.pid));
+        let cwd = path
+            .is_relative()
+            .then(|| format!("/proc/{}/cwd", self.pid));
         if cwd.is_some() && !self.is_live() {
             return None;
         }

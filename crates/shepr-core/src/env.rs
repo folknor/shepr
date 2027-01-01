@@ -155,7 +155,7 @@ env_vocabulary! {
         /// `SHEPR_LOG`: the `tracing` filter directives for the file logs.
         SheprLog => "SHEPR_LOG", PaneEnvPolicy::Allowed,
         /// `SHEPR_DEBUG_OSC_EVIDENCE` samples selected OSC command numbers
-        /// at INFO. TRACE also logs truncated child text, which can reveal
+        /// at the info level. The trace level also logs truncated child text, which can reveal
         /// private paths, titles and prompts. Use only for local diagnosis.
         SheprDebugOscEvidence => "SHEPR_DEBUG_OSC_EVIDENCE", PaneEnvPolicy::ServerOnly,
         /// `HOME`: the user's home directory, the parent of every default path.

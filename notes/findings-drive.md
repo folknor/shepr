@@ -25,12 +25,6 @@ probes run during traffic. What remains: shutdown waits for filesystem work in
 flight, and no test pauses a rebind while shutdown runs.
 `crates/shepr-api/src/server/socket_owner.rs`.
 
-## DRV-062 - An auxiliary Codex thread hides an accepted receipt in dev
-
-In a dev build, which has no session hook, a notification from another Codex
-thread withdraws the bound thread's offer and also hides its accepted receipt,
-so a later wait can report unknown. Found by reading, not observed.
-
 ## DRV-011 - Program predictions cover a subset of how projects install
 
 shepr-config/src/projects.rs predicts which programs a project installs by
@@ -58,12 +52,6 @@ inventory, or shepr keeps a documented subset and says unknown outside it.
 High confidence. The same DriveStart.project string names a project in src/cli/drive.rs parse and an absolute directory after Action::method. project_path drops PathBuf into a String. server/app/drive.rs drive_start rebuilds AbsolutePath. An unprofiled direct JSON request accepts any absolute directory. A profiled request asks Catalog::effective_profiles for any present entry at the same path. Neither operation can still identify which catalog key was selected. An entry that moves between listing and launch can be silently selected at its new location even with an unchanged expected_profile. I did not establish whether direct absolute-path starts are intentionally a separate capability.
 
 Use ProjectName for the target lookup and a resolved project carrying key, absolute path and provenance for launch. If explicit absolute directory starts are desired, name them separately. Keep the target responsible for its own registry, retain Programs fallback and conflicting-path refusal, and make a changed listed path observable when the caller depends on that listing. The final chdir is a necessary recheck. shepr-pty/src/command.rs agent already calls require_cwd, so the fresh shell's fallback does not accidentally apply to drive.
-
-## DRV-018 - Launch failures lose their stage and cause
-
-**Hygiene hunt, drive-api.**
-
-- server/app/creation.rs create_workspace_with_agent launches before commit. A refused commit drops the runtime after the child could have started. drive_start erases all creation errors into "cannot create agent pane", including ID exhaustion before launch. The CLI maps ServerUnavailable to unknown for sends. Preserve the stage and safe cause, distinguish definitely unlaunched from possibly executed, and keep unknown for the latter. Test both failure points with a fake launcher. The typed workspaces.rs handler already retains the creation error. server/app/pane_launch.rs records a later start failure but DriveStatus only reports Failed, with no reason. Include a bounded failure category. The mux spawn log in crates/shepr-mux/src/pane/runtime/spawn.rs launch_inner names inherited_command.program() even after cmd.agent selects a different program. Log the selected executable role without argv and assert it in a fixture.
 
 ## DRV-020 - The Codex queue command runs with a different path and directory from the launch
 
@@ -168,23 +156,11 @@ Two budgets deserve explicit treatment. shepr-launch/src/limits.rs allows a 60-s
 
 - API/limits.rs ORDINARY_CONNECT_TIMEOUT duplicates crates/shepr-platform/src/limits.rs LOCAL_CONNECT_TIMEOUT at 5 seconds with a comment promising agreement. Expose the platform default or assert equality. API_REQUEST_DRAIN_LIMIT in server/limits.rs and MAX_APP_REQUESTS_IN_FLIGHT in API/limits.rs both happen to be 64, but loop fairness and admission are distinct decisions. Document their relationship instead of coupling all equal numbers. ORDINARY_REQUEST_TIMEOUT also indirectly controls FINAL_SAVE_ANSWER_TIMEOUT through ORDINARY_RESPONSE_TIMEOUT despite stop bypassing the app. Name that choice separately and test the derived launcher budget.
 
-## DRV-042 - Busy refusals run outside the advertised connection caps
-
-**Hygiene hunt, drive-api.**
-
-- API/server/listener.rs Dispatch::classify_and_serve drops the unclassified ConnectionSlot before admitting. When admission is full it runs serve inline, including reject_busy_connection or refuse_client. Those threads now hold neither classification nor service slots and bypass the bounded refuser queue. Repeated peers that send their first byte just after classification can create more simultaneously waiting refusal threads than the advertised caps. This is a structural gap, with actual concurrency dependent on scheduling. Keep the slot through inline refusal or route all refusals through the bounded queue. Test delayed first bytes while service slots are occupied and count live workers. hand_off on a full queue also writes an idless refusal on the accept thread. Keep that fallback strictly nonblocking.
-
 ## DRV-047 - API logging loses codes and uses inconsistent levels
 
 **Hygiene hunt, drive-api.**
 
 - API/logging.rs tests mutates_ui && !routine for info-level starts and successes. API/schema.rs currently marks every UI mutation routine, including drive.start, so the info success branch has no current method. API/error.rs reduces failures to Error or Timeout, dropping the code for logging. API/server/api_service.rs warns for invalid JSON requests, listener.rs logs oversized/invalid UTF-8 input at debug, and busy refusal can bypass the completion event. A failed observation can leave only method, static request ID and generic Error. Define explicit method log policy, log bounded error code, operation and safe pane correlation, and test event fields and levels. scripts/check_structured_logs.py checks vocabulary, not these semantics.
-
-## DRV-048 - Request ids and unexpected results can put private text in logs
-
-**Hygiene hunt, drive-api.**
-
-- Request IDs in API/schema.rs are unrestricted strings, echoed into logs by logging.rs and the malformed request and stop paths in api_service.rs. One ID can approach the entire request cap and can carry personal text. server/app/api/panes/reports.rs logs raw unknown start source and debug session_ref, which can contain a session path or ID. src/cli.rs unexpected_result formats the full Debug response, including DetectionCapture.screen in API/schema/response.rs if the wrong variant arrives. Existing opaque drive Debug tests protect only some payloads. Use bounded safe correlation, source category, reference kind and result discriminant. Test marker absence for malformed requests, unknown start, wrong result and oversized IDs. No live logs inspected.
 
 ## DRV-050 - Agent names, defaults and wait limits are listed several times
 

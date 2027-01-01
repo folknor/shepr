@@ -57,7 +57,7 @@ pub(super) struct OscDebugEvent {
 static ENABLED: OnceLock<bool> = OnceLock::new();
 
 /// Validate the server-only capture flag before any pane is constructed.
-/// INFO records the command. TRACE can include private child output.
+/// The info level records the command. The trace level can include private child output.
 /// Pane children never see the variable (`pane::launch` scrubs it).
 pub fn init_osc_evidence_capture() -> std::io::Result<()> {
     let enabled = shepr_core::env::read_flag(shepr_core::env::EnvVar::SheprDebugOscEvidence)
@@ -217,8 +217,8 @@ mod tests {
         let (command, bytes) = admit(&bodies, &mut last, now).expect("first sample");
         assert_eq!(super::event(command, bytes, false).payload, None);
         assert!(admit(&bodies, &mut last, now).is_none());
-        let (command, bytes) = admit(&bodies, &mut last, now + OSC_EVIDENCE_INTERVAL)
-            .expect("next sample");
+        let (command, bytes) =
+            admit(&bodies, &mut last, now + OSC_EVIDENCE_INTERVAL).expect("next sample");
         assert_eq!(
             super::event(command, bytes, true).payload.as_deref(),
             Some("private marker")

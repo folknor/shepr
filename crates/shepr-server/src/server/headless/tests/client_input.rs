@@ -1035,9 +1035,9 @@ async fn client_shell_release_cleanup_does_not_promote_and_survives_disconnect()
         modifiers: shepr_protocol::WireModifiers::NONE,
         kind,
         shifted_codepoint: None,
-        // No generated text: the server only holds presses that will get a
-        // release, and a key that committed text does not.
-        generated_text: None,
+        // A report-all host attaches the text to the press and still
+        // reports the release, which the pane asked for.
+        generated_text: (kind == shepr_protocol::ClientKeyKind::Press).then(|| "x".to_owned()),
     };
 
     // The first press claims the workspace's geometry, which queues the

@@ -461,11 +461,7 @@ mod tests {
     fn cell_geometry_is_bounded_before_wire_use_and_disables_inexact_pixel_mouse() {
         let geometry = bounded_cell_geometry(HostGeometry::new(
             GridSize::clamped(80, 24),
-            HostCell::from_host(
-                CellPx::MAX_DIMENSION + 1,
-                CellPx::MAX_DIMENSION + 2,
-                true,
-            ),
+            HostCell::from_host(CellPx::MAX_DIMENSION + 1, CellPx::MAX_DIMENSION + 2, true),
         ));
         assert_eq!(
             geometry.cell(),

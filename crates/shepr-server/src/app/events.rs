@@ -1084,9 +1084,9 @@ mod runtime_generation_tests {
             RuntimeEvent::PaneLaunchSettled {
                 settlement: shepr_mux::pane::LaunchSettlement {
                     kind: shepr_mux::pane::LaunchKind::Fresh,
-                    outcome: shepr_mux::pane::LaunchOutcome::Unconfirmed(
-                        std::io::Error::other("stale launch"),
-                    ),
+                    outcome: shepr_mux::pane::LaunchOutcome::Unconfirmed(std::io::Error::other(
+                        "stale launch",
+                    )),
                 },
             },
             RuntimeEvent::OwnerObserved(shepr_mux::pane::OwnerObservation {

@@ -3,7 +3,7 @@ use std::io;
 use std::process::Stdio;
 
 use serde_json::{Value, json};
-use shepr_api::schema::master::{Action, AgentLink, Event, LayoutTool, StartProfile};
+use shepr_api::schema::master::{Action, AgentLink, Event, LayoutTool};
 use shepr_core::env::{ChildEnv, EnvVar};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -11,7 +11,7 @@ use tokio::sync::watch;
 
 use super::{Location, ProcessReport};
 use crate::limits::{MASTER_BATCH, MASTER_OUTPUT, MASTER_STREAM_LINE};
-use shepr_api::schema::drive::DriveAgent;
+use shepr_api::schema::drive::{DriveAgent, StartProfile};
 use shepr_config::projects::valid_project_name;
 
 const INSTRUCTIONS: &str = r#"You are the owner's shepr master. Always respond in English,
@@ -187,7 +187,10 @@ Quiet preview is not proof of equal revisions. Never sync.
 "#;
 
 pub(super) fn child(location: &Location, program: impl AsRef<std::ffi::OsStr>) -> Command {
-    let mut command = Command::from(shepr_platform::child_command(program, location.paths.root()));
+    let mut command = Command::from(shepr_platform::child_command(
+        program,
+        location.paths.root(),
+    ));
     command
         .kill_on_drop(true)
         .stdin(Stdio::null())
@@ -985,7 +988,9 @@ mod tests {
         row["profile"] = json!({"name":"light","model":"selected"});
         let reviewed = flags(row).expect("reviewed");
         assert_eq!(reviewed[3], "--profile=light");
-        let settings = reviewed[4].strip_prefix("--expected-profile=").expect("review");
+        let settings = reviewed[4]
+            .strip_prefix("--expected-profile=")
+            .expect("review");
         let settings: Value = serde_json::from_str(settings).expect("settings");
         assert_eq!(settings["name"], "light");
         assert_eq!(settings["model"], "selected");

@@ -77,12 +77,13 @@ pub(super) struct Identified {
 }
 
 fn process_identity(process: &ForegroundProcess) -> Option<Identified> {
-    // A complete leading script operand survives a long prompt. Never
-    // resolve a prefix on disk or use it to rule out trailing Letta flags.
+    // A complete leading script operand survives a long prompt or a later
+    // argument that is not UTF-8. Never resolve an oversized prefix on disk,
+    // or use either prefix to rule out trailing Letta flags.
     let (argv, instance) = match &process.argv {
-        Ok(args) => (Some(args.as_slice()), Some(process.instance)),
+        Ok(args) | Err(ArgvError::NonUtf8(args)) => (Some(args.as_slice()), Some(process.instance)),
         Err(ArgvError::Oversized(prefix)) => (Some(prefix.as_slice()), None),
-        Err(_) => (None, None),
+        Err(ArgvError::Unavailable) => (None, None),
     };
     if let Some(runtime) = Runtime::classify(&process.name)
         && let Some(identified) = wrapped_agent_from_runtime_argv(runtime, argv, instance)
@@ -116,6 +117,29 @@ pub(super) fn identify_process(process: &ForegroundProcess) -> Option<Identified
         return None;
     }
     Some(identified)
+}
+
+/// Whether the arguments before one that is not UTF-8 already show that no
+/// agent runs here, as for an editor given an oddly named file. A rejected
+/// Letta is still a Letta, and a runtime needs its script operand.
+pub(super) fn readable_arguments_rule_out_an_agent(
+    process: &ForegroundProcess,
+    args: &[String],
+) -> bool {
+    let Some(program) = args.first() else {
+        return false;
+    };
+    let has_script = match Runtime::classify(&process.name).or_else(|| Runtime::classify(program)) {
+        None => true,
+        Some(Runtime::Node | Runtime::Bun) => {
+            script_arg_index(args, NODE_EVAL_FLAGS, &[], NODE_VALUE_FLAGS).is_some()
+        }
+        Some(Runtime::Python) => {
+            script_arg_index(args, &["-c"], &["-m"], PYTHON_VALUE_FLAGS).is_some()
+        }
+        Some(Runtime::Shell) => false,
+    };
+    has_script && process_identity(process).is_none()
 }
 
 pub(super) fn identified_display_name(
@@ -431,7 +455,7 @@ fn is_interactive_letta_process(process: &ForegroundProcess) -> bool {
     let argv = match process.argv.as_deref() {
         Ok(argv) => argv,
         Err(ArgvError::Unavailable) => return true,
-        Err(ArgvError::Oversized(_) | ArgvError::NonUtf8) => return false,
+        Err(ArgvError::Oversized(_) | ArgvError::NonUtf8(_)) => return false,
     };
 
     let cli_args = letta_entrypoint_index(argv, Some(process.instance))
@@ -1382,7 +1406,10 @@ mod tests {
         child.kill().expect("kill the stand-in process");
         child.wait().expect("reap the stand-in process");
 
-        assert_eq!(agent_from_path_token("bin/agent", Some(child_instance)), None);
+        assert_eq!(
+            agent_from_path_token("bin/agent", Some(child_instance)),
+            None
+        );
         assert_eq!(wrong_instance, None);
         assert_eq!(resolved_via_target, Some(Agent::Cursor));
         assert_eq!(resolved_via_dot, Some(Agent::Cursor));

@@ -1,7 +1,9 @@
 //! Notice suppression, boot-card queueing and drawn lifetimes have one owner.
 
 use crate::endpoint::ClientEndpointId;
-use crate::limits::{ENDPOINT_NOTICE_TIMEOUT, MAX_AUTOMATIC_NOTICE_BODY_ROWS};
+use crate::limits::{
+    ENDPOINT_NOTICE_TIMEOUT, MAX_AUTOMATIC_NOTICE_BODY_ROWS, NOTICE_CARD_READABLE_WIDTH,
+};
 use shepr_protocol::BootId;
 use shepr_protocol::command::{CommandKind, EndpointError};
 use std::collections::{HashSet, VecDeque};
@@ -30,16 +32,25 @@ pub(in crate::shell) enum TextRefusal {
     Stalled,
     TooLarge,
     SearchLimit,
-    EditorFull { max: usize },
-    EditorRoom { bytes: usize, used: usize, max: usize },
+    EditorFull {
+        max: usize,
+    },
+    EditorRoom {
+        bytes: usize,
+        used: usize,
+        max: usize,
+    },
 }
 
 impl TextRefusal {
     pub(in crate::shell) fn message(self) -> String {
         match self {
             Self::Stalled => "A paste has not finished. It and all input after it are dropped. \
-                Press Ctrl+C to type again, or paste again.".to_owned(),
-            Self::TooLarge => "The paste is over shepr's 16 MiB limit. Nothing was pasted.".to_owned(),
+                Press Ctrl+C to type again, or paste again."
+                .to_owned(),
+            Self::TooLarge => {
+                "The paste is over shepr's 16 MiB limit. Nothing was pasted.".to_owned()
+            }
             Self::SearchLimit => "Search exceeds the text limit".to_owned(),
             Self::EditorFull { max } => format!("The text exceeds the {max} byte limit"),
             Self::EditorRoom { bytes, used, max } => format!(
@@ -96,15 +107,6 @@ impl NoticeCause {
                 )
         )
     }
-
-    #[cfg(test)]
-    pub(in crate::shell) fn boot_id(&self) -> Option<BootId> {
-        match self {
-            Self::Boot(_, boot, _) => Some(boot.clone()),
-            Self::Command(key, _) => Some(key.boot.clone()),
-            _ => None,
-        }
-    }
 }
 
 pub(in crate::shell) struct ClientVisibleEndpointNotice {
@@ -134,7 +136,10 @@ impl Notices {
     }
 
     fn showing_boot(&self) -> bool {
-        matches!(self.visible().map(|card| &card.key), Some(NoticeCause::Boot(..)))
+        matches!(
+            self.visible().map(|card| &card.key),
+            Some(NoticeCause::Boot(..))
+        )
     }
 
     pub(in crate::shell) fn reset_endpoint(&mut self) {
@@ -164,7 +169,10 @@ impl Notices {
                 }
             }
             NoticeCause::Boot(endpoint, boot, code) => {
-                if !self.boot_seen.insert((endpoint.clone(), boot.clone(), *code)) {
+                if !self
+                    .boot_seen
+                    .insert((endpoint.clone(), boot.clone(), *code))
+                {
                     return false;
                 }
                 self.boot_queue.push_back(ClientVisibleEndpointNotice {
@@ -237,7 +245,7 @@ impl Notices {
             return false;
         };
         let rows = usize::from(rect.height.saturating_sub(3));
-        if rows == 0 || rect.width < cards::READABLE_WIDTH {
+        if rows == 0 || rect.width < NOTICE_CARD_READABLE_WIDTH {
             return false;
         }
         // Keep one row for context where there is room. Only move down
@@ -275,6 +283,12 @@ impl Notices {
         }
     }
 
+    /// A frame without the card, or with one too small to read, stops its lifetime, so it
+    /// cannot run out behind a question or Master. The next readable frame starts it anew.
+    pub(in crate::shell) fn hold(&mut self) {
+        self.drawn_until = None;
+    }
+
     /// Hides the endpoint notice card once its lifetime (started when first drawn) runs
     /// out. A replacement notice carries its own lifetime, so it is not cut short by its
     /// predecessor's. Returns whether anything was hidden.
@@ -306,6 +320,17 @@ impl Notices {
     #[cfg(test)]
     pub(in crate::shell) fn queued(&self) -> usize {
         self.boot_queue.len()
+    }
+}
+
+#[cfg(test)]
+impl NoticeCause {
+    pub(in crate::shell) fn boot_id(&self) -> Option<BootId> {
+        match self {
+            Self::Boot(_, boot, _) => Some(boot.clone()),
+            Self::Command(key, _) => Some(key.boot.clone()),
+            _ => None,
+        }
     }
 }
 

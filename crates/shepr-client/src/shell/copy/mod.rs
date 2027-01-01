@@ -9,7 +9,7 @@ use crate::shell::input::scroll_lanes::ScrollLanes;
 use crate::shell::input::selection::MouseSelection;
 use crate::shell::ledger::{Ledger, Ticket};
 use crate::shell::mode::ModeState;
-use crate::shell::state::{ClientShellMode, TypedText};
+use crate::shell::state::{ClientShellMode, PrivateText};
 pub(in crate::shell) use pipeline::CopyInput;
 use pipeline::CopyPipeline;
 use shepr_protocol::{ClientShellSnapshot, PaneSurfaceFrame};
@@ -38,7 +38,7 @@ pub(in crate::shell) struct ClientCopySearchPrompt {
 enum ClientCopyOperation {
     Motion(shepr_protocol::command::PaneCopyMotion),
     Search {
-        query: TypedText,
+        query: PrivateText,
         direction: shepr_protocol::command::PaneCopySearchDirection,
         repeat: bool,
     },
@@ -60,7 +60,7 @@ pub(in crate::shell) struct ClientCopySearchResult {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::shell) struct ClientCopySearch {
     pub(in crate::shell) prompt: Option<ClientCopySearchPrompt>,
-    pub(in crate::shell) query: TypedText,
+    pub(in crate::shell) query: PrivateText,
     direction: Option<shepr_protocol::command::PaneCopySearchDirection>,
     pub(in crate::shell) results: ClientCopySearchResult,
 }

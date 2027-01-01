@@ -72,31 +72,6 @@ returns.
   with two clients and an in-flight write. A slow client must never block
   the other's progress.
 
-## SRV-020 - Who sizes a workspace is written through three setters
-
-**Hygiene hunt, server-core.**
-
-* Geometry ownership has three write APIs in server/clients.rs,
-  set_geometry_controller, claim_geometry and claim_unowned_geometry,
-  plus the live selection in workspace_geometry_source. The three
-  setters check presentation but cannot enforce viewing. An absent
-  previous controller and a refused setter both return None from set.
-  The selector deliberately ignores a remembered nonviewer and permits
-  a sole presenter to size hidden workspaces. Store the remembered
-  preference as such and make one reducer return controller changes
-  and the actual sizes owed. Test connect, navigation, deactivation and
-  a returning viewer with a stale preference. I found no evidence of
-  a resize alone taking foreground theme ownership.
-
-**Design hunt, server-core.**
-
-A related distinction matters here. App::apply_workspace_geometry returns
-whether the recorded area/cell changed. The loop samples visible grid sizes
-before and after to infer whether PTYs changed. resize_workspace_panes already
-knows whether full PaneGeometry changed. Return both facts directly. A
-pending cell-only resize flushed at identical recorded geometry can escape
-both loop comparisons. I did not establish a stale mouse mode on screen.
-
 ## SRV-026 - Unreachable duplicate guards around workspaces
 
 **Hygiene hunt, server-core.**
@@ -221,12 +196,6 @@ server baseline after each successful delivery.
   could hit the message limit, while server/client_commands.rs refuses
   it near 16 MiB and render_client_full handles oversized grids. Describe
   transport ceilings separately from producer limits.
-
-## SRV-037 - A protocol size alias serves only client tests
-
-`MAX_CELL_SIZE_PX` in shepr-protocol/src/limits.rs is used only by tests in
-shepr-client/src/terminal_geometry.rs. Move them to `CellPx::MAX_DIMENSION` and
-remove the alias.
 
 ## SRV-038 - Codec limit errors travel as text
 

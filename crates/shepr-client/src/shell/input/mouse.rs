@@ -830,7 +830,13 @@ impl ClientShellState {
                     );
                     return;
                 }
-                _ => {}
+                // Nothing under the card may take a press or a wheel step
+                // aimed at it. A drag or release can end a gesture begun
+                // elsewhere, so those go on.
+                MouseEventKind::Down(_)
+                | MouseEventKind::ScrollLeft
+                | MouseEventKind::ScrollRight => return,
+                MouseEventKind::Drag(_) | MouseEventKind::Up(_) | MouseEventKind::Moved => {}
             }
         }
         if mouse.kind == MouseEventKind::Drag(MouseButton::Left) {

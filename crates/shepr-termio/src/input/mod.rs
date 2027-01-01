@@ -7,7 +7,7 @@ mod parse;
 pub mod raw_input;
 
 pub use keybind_help::{
-    HelpRow, KeybindHelpGroup, filter_keybind_help_groups, keybind_help_groups,
+    HelpRow, KeybindHelpGroup, filter_keybind_help_groups, help_row_matches, keybind_help_groups,
     keybind_help_text_char,
 };
 pub use keybindings::{KeybindAction, resolve_direct_binding, resolve_prefix_binding};

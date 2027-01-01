@@ -24,13 +24,6 @@ The death of a pane now waits up to 250 ms for its reader. What remains: output
 that takes longer is lost, and a clipboard effect is lost when the event queue is
 full. `crates/shepr-mux/src/pane/launch_status.rs`.
 
-## PAN-043 - A child's setup failure is only in the log
-
-Early child failures now report their stage. What remains: the server still shows
-an unconfirmed launch as an ordinary exit, so the owner sees no reason, and a
-failed socket or hello leaves no precise report. `LaunchOutcome` and
-`crates/shepr-server/src/app/pane_launch.rs`.
-
 ## PAN-065 - A test leaves sleep children behind
 
 After a green `brokkr check`, the next run reports killing orphaned sleep
@@ -97,12 +90,6 @@ one is not known.
 
 32. **Shell exec is treated as readiness for typed input.** app/pane_launch.rs sends the held command on Launched, which mux/pane/launch_status.rs derives from a chdir report, status EOF and child liveness. PTY/actor.rs try_write_user_input confirms admission only. An interactive startup script can read or discard that input before the shell prompt. finish_agent_resume_launch clears the pending state immediately. pane/detect/publish.rs already recognizes that later process presence cannot prove conversation acceptance. This is a conditional host assumption, not a claim of duplicate submission. Document the startup-script requirement or introduce an explicit ready signal and a separate unconfirmed state. Test a fixture that consumes startup input. Never retry an uncertain send automatically.
 
-## PAN-041 - The OSC debug switch logs content
-
-**Hygiene hunt, panes-persist.**
-
-34. **Opt-in OSC logging is content logging.** mux/pane/osc_debug.rs records OSC 0, 2 and 9 payloads at INFO with SHEPR_DEBUG_OSC_EVIDENCE. Removing control characters and limiting characters does not remove titles, notification text, paths or prompt fragments. A child can also produce many small records. The flag is registered and sampled at startup, but enabled() silently reads false before initialization. Document the content exposure, pass a startup setting to the terminal, default to metadata and rate-limit deliberate content capture. Test repeated private markers and omitted initialization. The debug body ceiling and the larger shepr-vt scanner ceiling serve different purposes.
-
 ## PAN-044 - The launch status record layout is implicit
 
 **Hygiene hunt, panes-persist.**
@@ -126,12 +113,6 @@ one is not known.
 **Hygiene hunt, panes-persist.**
 
 41. **Resource pressure multiplies during shutdown.** PTY/actor.rs starts one thread per live PTY. mux/pane/teardown.rs starts another per closing pane, each doing its own proc scans and opening member handles. PTY/backend.rs detach_reaper starts a thread per abandoned child. Failure to start the latter can leave zombies until exit. server/server/headless.rs logs the entire unfinished list and teardown logs all survivor pids. Bound teardown concurrency with a shared scheduled scan and reaping owner while keeping the immediate signal and per-session grace clocks. Log counts and bounded samples. Stress with injected thread and descriptor limits. No measured host exhaustion.
-
-## PAN-048 - The child watcher duplicates its process handle again
-
-**Hygiene hunt, panes-persist.**
-
-42. **The watcher duplicates an already duplicated pidfd.** mux/pane/child_watcher.rs spawn takes a duplicate for AsyncFd. After readiness PTY/backend.rs PaneChild::wait_pidfd clones the original again for shepr_platform::reap_pidfd. Under fd pressure this second allocation falls back to polling even with a registered readable descriptor. The initial duplication error includes pane and pid, later registration, readiness and wait errors omit both. Reap through the registered borrowed fd tied to the owned child and centralize fallback diagnostics. Test no additional allocation after readiness. The shared process identity itself is sound in the paths reviewed.
 
 ## PAN-051 - Detection windows measure sampled time
 
@@ -176,16 +157,6 @@ High confidence in the structural issue. I did not find a stale warning releasin
 - SessionSaver::deadline already owns wake and admission timing. But App methods start_background_session_save, finish_session_save, finish_checkpointed_pane_exit_after_event and capture_final_session_save_job directly edit or inspect its machines. SessionSaver::note_mutation voids an in-flight layout, finish_session_save filters again for unconsumed mutations, and the final path checks again. Those freshness checks are necessary. A consumed bool plus manual erasure makes them difficult to verify.
 
 Move transitions into a plain save coordinator that issues a capture request tagged with purpose, host generation, exit generation and durable-state revision. Keep an immutable ticket for each receipt. Apply a host receipt only to its matching outstanding warning. Use a revision comparison for layout reuse, explicitly distinguishing checkpointed removal from an ordinary edit. App should orchestrate capture, worker submission and projection updates. Keep the file worker and Linux inhibitor outside the coordinator. Put transition tests beside the coordinator, with app/session.rs retaining integration tests for actual layout capture, replay and retirement. Preserve one in-flight job and the ability of one write to satisfy both checkpoint requests.
-
-## PAN-060 - Detector holds are evaluated separately for diagnostics
-
-**Design hunt, panes-persist.**
-
-*Keep one policy for detector holds and their explanation*
-
-High confidence in repeated decisions, no demonstrated ordinary timing disagreement. pane/detect/state.rs::DetectorGateSnapshot::active_gate independently tests startup deadline, absent agent plus resume deadline, and pending idle age against AGENT_PENDING_IDLE_CAP. Actual transitions are in detect/publish.rs::may_scan_screen and publish_screen, agent_detection.rs::withhold_agent_absence and PendingIdleConfirmation::should_hold_working_to_idle, and detect/probe.rs::observe_process_probe clears holds on identification. publish_screen even retires absence before the optional verdict so it can log expiry when nothing publishes. The diagnostics snapshot recomputes rules over copied fields. The tests in detect/state.rs and detect/publish.rs exercise examples of agreement.
-
-Represent each timed hold with its own active_at(now) and transition methods. Publish a small read-only snapshot of those same values for diagnostics that must age between ticks. Have absence expiry return a one-time reason for logging even with no verdict. Keep observation count, hook authority and the process-exit bypass in the actual transition. A fresh diagnostic read between ticks is legitimate.
 
 ## PAN-061 - PTY queue accounting is spread over several functions
 

@@ -533,9 +533,9 @@ impl ClientShellState {
         };
         match key.kind() {
             KeyEventKind::Press => {
-                let press = self
-                    .input_leases
-                    .prepare_press(LOCAL_INPUT_SOURCE, &key, host_keyboard_mode);
+                let press =
+                    self.input_leases
+                        .prepare_press(LOCAL_INPUT_SOURCE, &key, host_keyboard_mode);
                 let initial_context = self.input_context();
                 let target = self.route_key_press(&key, outcome);
                 let resulting_context = self.input_context();
@@ -964,7 +964,11 @@ impl ClientShellState {
     ) {
         let message = reason.message();
         outcome.repaint |= self.warn_in_master(&message)
-            || self.notices.push(NoticeCause::PasteRejected(reason), "Paste rejected", message);
+            || self.notices.push(
+                NoticeCause::PasteRejected(reason),
+                "Paste rejected",
+                message,
+            );
     }
 
     pub(in crate::shell) fn push_paste_to(
@@ -997,12 +1001,18 @@ impl ClientShellState {
 
             let error = if !charge.bytes_fit() {
                 LimitExceeded::new(
-                    Limit::new(LimitKind::InputPayloadBytes, shepr_protocol::MAX_INPUT_PAYLOAD),
+                    Limit::new(
+                        LimitKind::InputPayloadBytes,
+                        shepr_protocol::MAX_INPUT_PAYLOAD,
+                    ),
                     charge.text_bytes(),
                 )
             } else {
                 LimitExceeded::new(
-                    Limit::new(LimitKind::CollectionItems, shepr_protocol::MAX_INPUT_EVENT_BATCH),
+                    Limit::new(
+                        LimitKind::CollectionItems,
+                        shepr_protocol::MAX_INPUT_EVENT_BATCH,
+                    ),
                     charge.expanded_events(),
                 )
             };
@@ -1355,10 +1365,14 @@ master = "ctrl+v"
         )]);
         assert!(outcome.requests.is_empty());
 
-        let same_limit = shepr_protocol::NoticeKind::LimitExceeded(shepr_protocol::LimitExceeded::new(
-            shepr_protocol::Limit::new(shepr_protocol::LimitKind::InputPayloadBytes, MAX_INPUT_PAYLOAD),
-            MAX_INPUT_PAYLOAD + 1,
-        ));
+        let same_limit =
+            shepr_protocol::NoticeKind::LimitExceeded(shepr_protocol::LimitExceeded::new(
+                shepr_protocol::Limit::new(
+                    shepr_protocol::LimitKind::InputPayloadBytes,
+                    MAX_INPUT_PAYLOAD,
+                ),
+                MAX_INPUT_PAYLOAD + 1,
+            ));
         assert_eq!(state.visible_notice_title(), Some("Paste rejected"));
         assert!(!state.receive_server_notice(&same_limit));
 

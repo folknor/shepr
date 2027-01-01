@@ -1,6 +1,7 @@
 use super::*;
 use serde_json::json;
-use shepr_api::schema::master::{Action, StartProfile};
+use shepr_api::schema::drive::StartProfile;
+use shepr_api::schema::master::Action;
 use shepr_test_support::ScratchDir;
 
 impl Service {
@@ -1230,15 +1231,9 @@ async fn deploy_cards_recheck_and_consume_one_attempt() {
     let (progress, rx) = watch::channel(String::new());
     let probe = s.location.paths.attempt("probe", 1);
     assert!(
-        process::execute(
-            &s.location,
-            action.clone(),
-            &routes,
-            &progress,
-            &probe
-        )
-        .await
-        .is_err()
+        process::execute(&s.location, action.clone(), &routes, &progress, &probe)
+            .await
+            .is_err()
     );
     let version = home.join("version");
     let published = home.join("published");
@@ -1321,15 +1316,9 @@ async fn deploy_cards_recheck_and_consume_one_attempt() {
     };
     install(Step::PrintErr("Build failed".into()), 1);
     assert!(
-        process::execute(
-            &s.location,
-            action.clone(),
-            &routes,
-            &progress,
-            &probe
-        )
-        .await
-        .is_err()
+        process::execute(&s.location, action.clone(), &routes, &progress, &probe)
+            .await
+            .is_err()
     );
     fs::write(&version, "deploy 0.1.0").expect("current");
 
@@ -1410,10 +1399,7 @@ async fn deploy_cards_recheck_and_consume_one_attempt() {
             matches!(result,Event::DeployResult{text} if text.contains(expected) && !text.contains("sample"))
         );
     }
-    assert_eq!(
-        probe.tail(1024).expect("private"),
-        "sample started"
-    );
+    assert_eq!(probe.tail(1024).expect("private"), "sample started");
 }
 
 #[test]
@@ -1485,7 +1471,10 @@ async fn deploy_survives_worker_stop_and_recovery_never_launches() {
         },
     };
     original.history.record(attempt()).expect("approved");
-    let record = original.location.paths.attempt(&original.history.summary().id, 1);
+    let record = original
+        .location
+        .paths
+        .attempt(&original.history.summary().id, 1);
     let (tx, mut rx) = watch::channel(String::new());
     tokio::select! {
         result=deploy::publish(&original.location,&home,"fern","green",&tx,&record)=>panic!("early exit {:?}",result.err()),
@@ -1513,7 +1502,8 @@ async fn deploy_survives_worker_stop_and_recovery_never_launches() {
     assert!(matches!(&event,Event::DeployResult{text} if text.contains("succeeded")));
     last.finish(event).expect("record");
     assert!(
-        record.tail(1024)
+        record
+            .tail(1024)
             .expect("private")
             .contains("watering complete")
     );
@@ -1529,11 +1519,7 @@ async fn deploy_survives_worker_stop_and_recovery_never_launches() {
     );
     last.history.record(attempt()).expect("interrupted");
     let stale = last.location.paths.attempt(&last.history.summary().id, 3);
-    fs::write(
-        stale.running(),
-        std::process::id().to_string(),
-    )
-    .expect("reused pid");
+    fs::write(stale.running(), std::process::id().to_string()).expect("reused pid");
     drop(last);
     let mut restored = service(&dir);
     restored.resume_deploy();
@@ -1974,8 +1960,7 @@ fn listed_and_live_profiles_agree_and_a_changed_review_stops_launch() {
         agent: DriveAgent::Codex,
         project: root.display().to_string(),
         text: "review".into(),
-        profile: Some("light".into()),
-        expected_profile: None,
+        profile: StartProfile::Named("light".into()),
     };
     for (agent, harness, settings, extra) in [
         (DriveAgent::Codex, "claude", "", ""),
@@ -1999,16 +1984,17 @@ fn listed_and_live_profiles_agree_and_a_changed_review_stops_launch() {
     fs::write(&registry, "[profiles.light.codex]").expect("defaults");
     fs::write(&local, "").expect("no conflict");
     let Event::Approval {
-        action: Action::Start {
-            profile: StartProfile::Reviewed(review),
-            ..
-        },
+        action:
+            Action::Start {
+                profile: StartProfile::Reviewed(review),
+                ..
+            },
     } = proposal(request.agent, &Catalog::inventory(&home))
     else {
         panic!("expected a checked profile");
     };
     assert_eq!(review.sandbox.as_deref(), Some("read-only"));
-    request.expected_profile = Some(review);
+    request.profile = StartProfile::Reviewed(review);
     let live = resolve_profile(&Catalog::local(&home), &request).expect("unchanged");
     assert!(check_review(&request, Some(&live)).is_ok());
     fs::write(&registry, "[profiles.light.codex]\nmodel='new'").expect("changed");
@@ -2122,7 +2108,7 @@ PRIVATE="must stay private"
         agent,
         project,
         text,
-        profile: StartProfile::Reviewed(review),
+        profile: profile @ StartProfile::Reviewed(_),
         ..
     } = action
     else {
@@ -2136,8 +2122,7 @@ PRIVATE="must stay private"
             .display()
             .to_string(),
         text,
-        profile: Some(review.name.clone()),
-        expected_profile: Some(review),
+        profile,
     };
     let (id, args) = super::super::drive::test_arguments(&p, &catalog);
     let program = stand_in(&home, "codex", &[Step::PrintArgs]);

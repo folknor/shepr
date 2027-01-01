@@ -54,6 +54,8 @@
 use serde::{Deserialize, Serialize};
 use shepr_protocol::PublicPaneId;
 
+use super::drive::StartProfile;
+
 /// Exclusive end of the next half-open Turns request. Empty ranges are valid.
 pub fn turn_end(after: usize, before: usize) -> usize {
     after
@@ -254,18 +256,6 @@ pub enum DeployOperation {
     Status,
     Logs,
     Preview,
-}
-
-/// A proposal can name a profile. Only policy can establish that its settings
-/// match the owner's order and the target catalog. On the wire these are
-/// respectively null, a name, or the complete settings including their name.
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum StartProfile {
-    #[default]
-    Unprofiled,
-    Named(String),
-    Reviewed(super::drive::LaunchProfile),
 }
 
 // Serde passes the fields of a struct variant in declaration order.
@@ -773,7 +763,11 @@ mod tests {
             (json!(null), json!(null), json!(null)),
             (json!("light"), json!(null), json!("light")),
             (json!("light"), json!({"name":"other"}), json!("light")),
-            (json!("light"), json!({"name":"light"}), json!({"name":"light"})),
+            (
+                json!("light"),
+                json!({"name":"light"}),
+                json!({"name":"light"}),
+            ),
         ] {
             row["profile"] = name;
             row["resolved"] = review;
@@ -785,7 +779,10 @@ mod tests {
             } else {
                 assert_eq!(wire["profile"], expected);
             }
-            assert_eq!(serde_json::from_value::<Action>(wire).expect("start"), action);
+            assert_eq!(
+                serde_json::from_value::<Action>(wire).expect("start"),
+                action
+            );
         }
         row["typo"] = json!(true);
         assert!(serde_json::from_value::<Action>(row).is_err());

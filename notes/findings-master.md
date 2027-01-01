@@ -18,14 +18,6 @@ meaning, and nothing here has been verified. Accounts are the hunters' own
 words; where several describe one mechanism, each is kept. Every report has its
 own path shorthand, listed at the end.
 
-## MST-040 - Spoken-name matching and profile choices are not fully typed
-
-Launch profiles now have one resolver. What remains: Master's policy still
-reaches the spoken-name matcher through a re-export of the headless transport
-(shepr-server/src/server/headless.rs), and a start still carries its profile and
-the reviewed profile as two optional wire fields instead of one choice between
-unprofiled, named and reviewed. The valid combinations are checked at launch.
-
 ## MST-061 - Deploy observation cannot be polled by a test
 
 An unreadable deploy record now settles as unknown after a bound. What remains:
@@ -239,20 +231,6 @@ Move the private call and result vocabulary below both binaries. Reuse schema/dr
 **Hygiene hunt, master-server.**
 
 * The supervisor embeds Python import, subprocess, lock inheritance via stdin, fsync and rename semantics. /usr/bin/python3 -I, setsid, a deploy executable found on PATH from HOME, shared lock semantics and atomic rename within the data directory are deployment prerequisites. setsid cannot promise survival of a service manager killing its whole control group. os.fsync(1) failure prevents recording even a known exit. The exit file is synced before replace but the containing directory is never synced afterward. Missing result correctly stays unknown. Document these assumptions, use a small dedicated supervisor with a tested record protocol or keep an explicit Python conformance test. Inject spawn, fsync and rename failures. No live service-manager behavior was checked.
-
-## MST-062 - The master directory and attempt file names are repeated
-
-**Hygiene hunt, master-server.**
-
-* shepr-paths/src/lib.rs owns deploy_record but not the master root or suffix set. mod.rs, shepr-gui/src/master/view.rs and src/cli/stop.rs repeat data_dir().join("master"). history.rs adds conversation.jsonl. deploy.rs publish, inspect and observe and the paths and stop helpers split .running, .pending, .exit and .out naming. Put a MasterPaths and attempt paths value in shepr-paths, extend brokkr.toml profile-file-paths-come-from-shepr-paths and test a single synthetic attempt across server, GUI and stop. The detached process must keep working after replacement. Passing explicit paths as today and testing the exit format against the next reader is the right boundary.
-
-**Design hunt, client-remote.**
-
-- High confidence. P/lib.rs deploy_record belongs with layout, but deploy_running takes a lock and deploy_tail seeks and reads private output. src/cli/stop.rs deploy_notice, shepr-server/src/app/master/{mod,deploy}.rs and shepr-gui/src/master/view.rs separately know the master directory or extension conventions. Give AppPaths a master directory accessor and a record type with lock, exit and output paths. Keep generic shared-lock and bounded-tail IO in shepr-platform and interpretation of missing evidence with the deploy owner. No need for a server dependency in the GUI.
-
-**Hygiene hunt, window.**
-
-- **Private output path and cause.** master/view.rs private_tail resolves AppPaths again and joins data_dir()/master independently of shepr-server/app/master/mod.rs, then collapses every path and deploy_tail failure into "Private output unavailable." The local-machine UI check alone does not guarantee a GUI and socket-selected server use the same data root. Put the root and record path under shepr-paths and bind availability to the owning profile. Return a safe reason such as missing, unreadable or different root. Test differing roots and verify no private bytes enter diagnostics. The 32 KiB GUI cap has a necessary copy in docs/drive.md that a manual check can pin.
 
 ## MST-063 - Small leftovers in model input and process helpers
 

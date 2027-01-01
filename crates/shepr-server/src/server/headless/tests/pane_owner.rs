@@ -169,8 +169,7 @@ async fn nested_stops_cannot_claim_the_launch_or_receive_the_followup() {
     let start = drive(
         &mut server,
         Method::DriveStart(DriveStart {
-            profile: None,
-            expected_profile: None,
+            profile: Default::default(),
             agent: Default::default(),
             project: env.path().display().to_string(),
             text: "initial".into(),

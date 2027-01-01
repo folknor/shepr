@@ -126,7 +126,9 @@ mod tests {
             push_target_event(pane, scroll(1), &mut input, &mut accounting);
             input
                 .actions
-                .push(crate::shell::ClientShellAction::ClipboardWrite(Default::default()));
+                .push(crate::shell::ClientShellAction::ClipboardWrite(
+                    Default::default(),
+                ));
             let mut later = ClientShellInput::default();
             let next = if split { &mut later } else { &mut input };
             push_target_event(pane, scroll(2), next, &mut accounting);

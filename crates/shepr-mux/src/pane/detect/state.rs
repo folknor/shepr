@@ -254,7 +254,7 @@ pub(in crate::pane) struct DetectorState {
 impl DetectorState {
     pub(in crate::pane) fn new(now: Instant, purpose: LaunchKind) -> Self {
         let agent_absence_hold_until = match purpose {
-            LaunchKind::Fresh | LaunchKind::Restored => None,
+            LaunchKind::Fresh | LaunchKind::Restored | LaunchKind::Agent => None,
             LaunchKind::AgentResume => now.checked_add(AGENT_ABSENCE_STARTUP_HOLD),
         };
         Self {
@@ -440,7 +440,10 @@ mod tests {
             Some(DetectorGate::ResumeAbsenceHold)
         );
 
-        assert_eq!(diagnostics.active_gate(now + AGENT_ABSENCE_STARTUP_HOLD), None);
+        assert_eq!(
+            diagnostics.active_gate(now + AGENT_ABSENCE_STARTUP_HOLD),
+            None
+        );
 
         let mut startup = resume;
         let token = needs_probe(startup.begin(tick(now)));
@@ -452,7 +455,10 @@ mod tests {
             diagnostics.active_gate(now),
             Some(DetectorGate::StartupGrace)
         );
-        assert_eq!(diagnostics.active_gate(now + AGENT_STARTUP_GRACE_WINDOW), None);
+        assert_eq!(
+            diagnostics.active_gate(now + AGENT_STARTUP_GRACE_WINDOW),
+            None
+        );
         startup.holds.process_changed(None, now);
         assert_eq!(startup.holds.absence.advance(now), Hold::Inactive);
     }

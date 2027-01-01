@@ -481,7 +481,7 @@ impl ClientRegistry {
 
     fn remove_geometry_preferences_for(&mut self, client_id: ClientId) {
         self.geometry_preferences
-            .retain(|_, controller_id| *controller_id != client_id);
+            .retain(|_, preferred| *preferred != client_id);
     }
 }
 
@@ -538,8 +538,10 @@ enum PressPhase {
     Up,
 }
 
-/// Where `event` stands in a press, `None` when it is part of none. A press
-/// that committed text gets no release from the client, so it opens none.
+/// Where `event` stands in a press, `None` when it is part of none. Text a
+/// press committed makes no difference: a host that attaches it also reports
+/// the release, and a pane program that asked for releases is owed this one
+/// like any other.
 fn press_phase(event: &ClientPaneInputEvent) -> Option<(ClientShellPressId, PressPhase)> {
     match event {
         ClientPaneInputEvent::Key {
@@ -547,14 +549,16 @@ fn press_phase(event: &ClientPaneInputEvent) -> Option<(ClientShellPressId, Pres
             kind,
             modifiers,
             shifted_codepoint,
-            generated_text,
+            generated_text: _,
         } => {
             let phase = match kind {
-                ClientKeyKind::Press if generated_text.is_none() => PressPhase::Down(
-                    ShellRelease::Key(code.clone(), *modifiers, *shifted_codepoint),
-                ),
+                ClientKeyKind::Press => PressPhase::Down(ShellRelease::Key(
+                    code.clone(),
+                    *modifiers,
+                    *shifted_codepoint,
+                )),
                 ClientKeyKind::Release => PressPhase::Up,
-                _ => return None,
+                ClientKeyKind::Repeat => return None,
             };
             Some((ClientShellPressId::Key(code.clone()), phase))
         }
@@ -1176,24 +1180,31 @@ mod tests {
     }
 
     #[test]
-    fn semantic_text_press_does_not_create_a_server_release_lease() {
+    fn a_press_that_committed_text_is_held_until_its_release() {
         let mut client = shell_client();
-        track(
-            &mut client,
-            &shepr_protocol::PublicPaneId::new(
-                &crate::test_support::test_workspace_id("w1"),
-                shepr_protocol::PanePublicNumber::new(1).expect("nonzero literal"),
-            ),
-            shepr_mux::events::RuntimeGeneration::alloc(),
-            &[ClientPaneInputEvent::Key {
-                code: shepr_protocol::ClientKeyCode::Char('x'),
-                modifiers: shepr_protocol::WireModifiers::NONE,
-                kind: ClientKeyKind::Press,
-                shifted_codepoint: None,
-                generated_text: Some("x".into()),
-            }],
+        let target = shepr_protocol::PublicPaneId::new(
+            &crate::test_support::test_workspace_id("w1"),
+            shepr_protocol::PanePublicNumber::new(1).expect("nonzero literal"),
         );
-
+        let generation = shepr_mux::events::RuntimeGeneration::alloc();
+        let key = |kind, text: Option<&str>| ClientPaneInputEvent::Key {
+            code: shepr_protocol::ClientKeyCode::Char('x'),
+            modifiers: shepr_protocol::WireModifiers::NONE,
+            kind,
+            shifted_codepoint: None,
+            generated_text: text.map(str::to_owned),
+        };
+        let down = key(ClientKeyKind::Press, Some("x"));
+        let up = key(ClientKeyKind::Release, None);
+        track(&mut client, &target, generation, &[down]);
+        let mut sent = false;
+        client
+            .route_shell_input(target, generation, true, &up, || {
+                sent = true;
+                Ok(Admission::Sent)
+            })
+            .expect("release");
+        assert!(sent, "the program is told that the key went up");
         assert!(client.drain_shell_held_inputs().is_empty());
     }
 

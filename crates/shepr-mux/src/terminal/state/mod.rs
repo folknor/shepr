@@ -87,8 +87,8 @@ pub enum PaneStartFailure {
         program: Option<PathBuf>,
         error: std::io::Error,
     },
-    /// The launch's status channel failed while its child lived, so the
-    /// child could not be observed and was ended.
+    /// Exec was never confirmed: the launch's status channel failed while its
+    /// child lived, which ended the child, or an agent exited first.
     LaunchUnobservable { error: std::io::Error },
     /// A resume launch was unconfirmed, its status was unavailable, or its
     /// command could not be sent.
@@ -167,7 +167,7 @@ impl PaneStartFailure {
                 "Could not start the pane shell. Check the shell executable and [terminal].default_shell in server.toml. Config changes take effect at the next server launch."
             }
             Self::LaunchUnobservable { .. } => {
-                "Could not confirm that the pane shell started, so it was stopped. Close this pane and open a new one."
+                "Could not confirm that the pane's program started, and it is no longer running. Close this pane and open a new one."
             }
             Self::ResumeUnavailable { .. } | Self::ResumeFailed { .. } => {
                 "Could not resume the saved agent. Open a new pane and resume it with the agent's own resume command."

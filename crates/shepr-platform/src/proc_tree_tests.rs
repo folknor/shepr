@@ -460,7 +460,10 @@ fn process_argv_refuses_empty_and_oversized_input() {
     assert_eq!(parse_process_argv(&[]), Err(ArgvError::Unavailable));
     assert_eq!(parse_process_argv(&[0, 0]), Err(ArgvError::Unavailable));
     let oversized = vec![b'a'; PROCESS_CMDLINE_BYTE_LIMIT + 1];
-    assert_eq!(parse_process_argv(&oversized), Err(ArgvError::Oversized(vec![])));
+    assert_eq!(
+        parse_process_argv(&oversized),
+        Err(ArgvError::Oversized(vec![]))
+    );
     assert_eq!(
         parse_process_argv(&oversized[..PROCESS_CMDLINE_BYTE_LIMIT]),
         Ok(vec!["a".repeat(PROCESS_CMDLINE_BYTE_LIMIT)])
@@ -556,10 +559,14 @@ fn oversized_argv_keeps_only_whole_arguments() {
     bytes.resize(PROCESS_CMDLINE_BYTE_LIMIT + 1, b'x');
     assert_eq!(
         parse_process_argv(&bytes),
-        Err(ArgvError::Oversized(vec!["python3".into(), "-I".into(), "-c".into()]))
+        Err(ArgvError::Oversized(vec![
+            "python3".into(),
+            "-I".into(),
+            "-c".into()
+        ]))
     );
     assert_eq!(
         parse_process_argv(b"node\0bin/\xff\0"),
-        Err(ArgvError::NonUtf8)
+        Err(ArgvError::NonUtf8(vec!["node".into()]))
     );
 }

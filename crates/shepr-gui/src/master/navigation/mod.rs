@@ -199,7 +199,8 @@ impl Chat {
             self.nav.pages.pop_front();
             self.answers.get_mut().retain(|i, _| {
                 *i >= self.end - self.events.len()
-                    || self.nav
+                    || self
+                        .nav
                         .pages
                         .iter()
                         .any(|(first, p)| (*first..*first + p.events.len()).contains(i))

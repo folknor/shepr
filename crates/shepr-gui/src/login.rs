@@ -112,10 +112,11 @@ pub(super) async fn request(
                 Kind::Restart,
             )
             .await
-            .ok() == Some(RestartDecision::Restart)
+            .ok()
+                == Some(RestartDecision::Restart)
         }
         MachineAction::Retry => {
-            let title = format!("SSH login to {label} ({})",machine.ssh.as_str());
+            let title = format!("SSH login to {label} ({})", machine.ssh.as_str());
             match authenticate(config.paths(), &machine.ssh, &title, updates).await {
                 Ok(success) => success,
                 Err(error) => {

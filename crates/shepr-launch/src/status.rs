@@ -365,7 +365,7 @@ mod tests {
         let denied = ApiClientDeadlineError::Connect(io::ErrorKind::PermissionDenied.into());
         assert!(matches!(ProbeFailure::from(denied), Invalid(_)));
         let invalid = ApiClientDeadlineError::Request(ApiClientError::UnexpectedResult(
-            "invalid status result".into(),
+            "invalid status result",
         ));
         assert!(matches!(ProbeFailure::from(invalid), Invalid(_)));
         let busy = ApiClientDeadlineError::Request(ApiClientError::ErrorResponse(

@@ -4,6 +4,7 @@
 
 use super::process::{
     ProcessPriority, Runtime, identified_display_name, identify_process, process_priority, rank,
+    readable_arguments_rule_out_an_agent,
 };
 use shepr_agent::Agent;
 use shepr_platform::{
@@ -45,9 +46,15 @@ fn recognize(process: ForegroundProcess) -> Recognition {
             facts: process,
         });
     }
-    if let Err(ArgvError::Oversized(prefix)) = &process.argv
-        && inline_command(&process, prefix)
-    {
+    let ruled_out = match &process.argv {
+        Ok(_) => true,
+        Err(ArgvError::Oversized(prefix)) => inline_command(&process, prefix),
+        Err(ArgvError::NonUtf8(args)) => {
+            inline_command(&process, args) || readable_arguments_rule_out_an_agent(&process, args)
+        }
+        Err(ArgvError::Unavailable) => false,
+    };
+    if ruled_out {
         return Recognition::Other;
     }
     match process.argv {

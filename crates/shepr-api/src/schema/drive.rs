@@ -13,10 +13,10 @@ pub enum DriveAgent {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DriveStart {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_profile: Option<LaunchProfile>,
+    /// The target resolves the name again either way. Settings are a review,
+    /// and anything but an exact match with the live ones refuses the launch.
+    #[serde(default, skip_serializing_if = "StartProfile::is_unprofiled")]
+    pub profile: StartProfile,
     #[serde(default)]
     pub agent: DriveAgent,
     pub project: String,
@@ -226,6 +226,34 @@ impl LaunchProfile {
     }
 }
 
+/// The profile of a start, in Master's proposals and on the drive wire alike.
+/// Only Master's policy can establish that a proposal's settings match the
+/// owner's order and the target catalog, and only the target that they are
+/// still current. On the wire these are respectively null or nothing, a name,
+/// or the complete settings including their name.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StartProfile {
+    #[default]
+    Unprofiled,
+    Named(String),
+    Reviewed(LaunchProfile),
+}
+
+impl StartProfile {
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Self::Unprofiled => None,
+            Self::Named(name) => Some(name),
+            Self::Reviewed(review) => Some(&review.name),
+        }
+    }
+
+    pub fn is_unprofiled(&self) -> bool {
+        matches!(self, Self::Unprofiled)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,12 +272,20 @@ mod tests {
     #[test]
     fn reviewed_profile_rejects_unknown_fields() {
         let mut request = serde_json::json!({
-            "project": "/fern", "text": "review", "profile": "light",
-            "expected_profile": {"name": "light"}
+            "project": "/fern", "text": "review", "profile": {"name": "light"}
         });
-        assert!(serde_json::from_value::<DriveStart>(request.clone()).is_ok());
-        request["expected_profile"]["sandox"] = "read-only".into();
-        assert!(serde_json::from_value::<DriveStart>(request).is_err());
+        let parse = |value| serde_json::from_value::<DriveStart>(value);
+        let start = parse(request.clone()).expect("review");
+        assert!(matches!(start.profile, StartProfile::Reviewed(_)));
+        assert_eq!(start.profile.name(), Some("light"));
+        request["profile"]["sandox"] = "read-only".into();
+        assert!(parse(request.clone()).is_err());
+
+        request["profile"] = "light".into();
+        let named = parse(request.clone()).expect("name").profile;
+        assert!(named == StartProfile::Named("light".into()));
+        request["profile"] = serde_json::Value::Null;
+        assert!(parse(request).expect("null").profile.is_unprofiled());
     }
 
     #[test]

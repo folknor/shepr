@@ -9,7 +9,8 @@
 //! - an error record: the launch failed at that stage;
 //! - `ChdirOk` then EOF while the child lives: exec committed (`Launched`);
 //! - a child exit or pane ending before confirmation: unconfirmed, with the
-//!   last observation retained for the pane placeholder;
+//!   last observation, which the app shows for an agent or a resume and
+//!   drops for a shell that simply ended fast;
 //! - a status channel failure while the child lives: failed, so the caller
 //!   tears down a process it can no longer observe safely.
 //!

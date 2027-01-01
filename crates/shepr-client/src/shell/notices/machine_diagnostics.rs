@@ -69,7 +69,8 @@ impl ClientShellState {
             // sidebar preview bounded, marking the cut within its character cap.
             let mut chars = message.chars().map(|ch| if ch == '\t' { ' ' } else { ch });
             let message = if self.config.native_window {
-                let mut preview: String = chars.by_ref().take(MAX_MACHINE_DIAGNOSTIC_CHARS).collect();
+                let mut preview: String =
+                    chars.by_ref().take(MAX_MACHINE_DIAGNOSTIC_CHARS).collect();
                 if chars.next().is_some() {
                     for _ in 0..3 {
                         preview.pop();
@@ -196,7 +197,8 @@ mod tests {
         state.config.native_window = true;
         for extra in [0, 1] {
             let message = "x".repeat(MAX_MACHINE_DIAGNOSTIC_CHARS + extra);
-            state.set_machine_diagnostic(&id, &shepr_launch::EndpointFailure::unclassified(message));
+            state
+                .set_machine_diagnostic(&id, &shepr_launch::EndpointFailure::unclassified(message));
             let preview = state.machine_diagnostics.message(&id).expect("preview");
             assert_eq!(preview.chars().count(), MAX_MACHINE_DIAGNOSTIC_CHARS);
             assert_eq!(preview.ends_with("..."), extra == 1);
@@ -207,7 +209,10 @@ mod tests {
     fn the_badge_reaches_the_final_cause_beyond_the_preview() {
         let (mut state, id) = state_with_remote();
         state.set_endpoint_status(&id, EndpointFailureStatus::Attention);
-        let message = format!("{}\nfinal cause", "x".repeat(MAX_MACHINE_DIAGNOSTIC_CHARS + 1));
+        let message = format!(
+            "{}\nfinal cause",
+            "x".repeat(MAX_MACHINE_DIAGNOSTIC_CHARS + 1)
+        );
         state.set_machine_diagnostic(&id, &shepr_launch::EndpointFailure::unclassified(message));
         state.compose(120, 40).expect("badge");
         let badge = state
@@ -216,21 +221,34 @@ mod tests {
             .find(|hit| hit.location.endpoint == id)
             .expect("machine")
             .status_badge;
-        let mouse = |rect: ratatui::layout::Rect, kind| RawInputEvent::Mouse(MouseEvent {
-            kind,
-            column: rect.x,
-            row: rect.y,
-            modifiers: KeyModifiers::NONE,
-        });
+        let mouse = |rect: ratatui::layout::Rect, kind| {
+            RawInputEvent::Mouse(MouseEvent {
+                kind,
+                column: rect.x,
+                row: rect.y,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
         state.handle_raw_events(vec![mouse(badge, MouseEventKind::Down(MouseButton::Left))]);
         let first = state.compose(120, 40).expect("first page");
-        assert!(frame_rows(&first).iter().any(|line| line.contains("v more")));
+        assert!(
+            frame_rows(&first)
+                .iter()
+                .any(|line| line.contains("v more"))
+        );
         let rect = state.drawn().notification_toast();
         for _ in 0..4 {
             state.handle_raw_events(vec![mouse(rect, MouseEventKind::ScrollDown)]);
             let frame = state.compose(120, 40).expect("next page");
-            if frame_rows(&frame).iter().any(|line| line.contains("final cause")) {
-                assert!(state.handle_raw_events(vec![mouse(rect, MouseEventKind::ScrollUp)]).repaint);
+            if frame_rows(&frame)
+                .iter()
+                .any(|line| line.contains("final cause"))
+            {
+                assert!(
+                    state
+                        .handle_raw_events(vec![mouse(rect, MouseEventKind::ScrollUp)])
+                        .repaint
+                );
                 return;
             }
         }

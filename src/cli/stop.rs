@@ -235,8 +235,7 @@ mod tests {
         let master = shepr_paths::MasterPaths::new(paths.data_dir());
         assert!(!master.running_deploy().expect("missing directory"));
         std::fs::create_dir_all(master.root()).expect("master");
-        std::os::unix::fs::symlink("missing", master.attempt("test", 1).running())
-            .expect("link");
+        std::os::unix::fs::symlink("missing", master.attempt("test", 1).running()).expect("link");
         assert!(master.running_deploy().is_err());
         let mut warning = Vec::new();
         let (result, written) = with_notice(&paths, &mut warning, || 7);

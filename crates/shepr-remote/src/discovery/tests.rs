@@ -599,8 +599,8 @@ fn both_searches_keep_quoting_evidence_and_prefer_a_usable_install() {
                 DiscoveryProgress::default().advance(&mut host)
             }
         };
-        let error = search(QuotedInstall(None, Vec::new()))
-            .expect_err("the only install needs quoting");
+        let error =
+            search(QuotedInstall(None, Vec::new())).expect_err("the only install needs quoting");
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
         let message = error.to_string();
         assert!(message.contains("\"/home/a b/bin/shepr\""), "{message}");

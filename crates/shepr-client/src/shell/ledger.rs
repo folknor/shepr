@@ -9,14 +9,14 @@ use crate::shell::navigation::workspace_navigation::PendingWorkspaceHighlight;
 use crate::shell::notices::{CommandFailure, CommandKey, NoticeCause};
 use crate::shell::state::ClientShellAction;
 use crate::shell::state::{
-    ClientShellEndpointError, ClientShellInput, ClientShellState, Repaint, TypedText,
+    ClientShellEndpointError, ClientShellInput, ClientShellState, PrivateText, Repaint,
 };
 use crate::shell::{EndpointNotice, EndpointNoticeKind};
-use shepr_protocol::command::{
-    CommandKind, EndpointCommand, EndpointError, EndpointReply, PaneCopyMotionReply,
-    PaneCopySearchReply, PaneInfoReply, PaneSelectionReply,
-};
 use shepr_protocol::RequestId;
+use shepr_protocol::command::{
+    EndpointCommand, EndpointError, EndpointReply, PaneCopyMotionReply, PaneCopySearchReply,
+    PaneInfoReply, PaneSelectionReply,
+};
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -161,7 +161,7 @@ pub(in crate::shell) enum Work {
     CopySearch {
         pane_id: shepr_protocol::PublicPaneId,
         origin: shepr_protocol::command::PaneTextPoint,
-        query: TypedText,
+        query: PrivateText,
         direction: shepr_protocol::command::PaneCopySearchDirection,
         repeat: bool,
         flight: Ticket,
@@ -527,11 +527,9 @@ impl ClientShellState {
                     error.to_string(),
                 ),
             };
-            outcome.repaint |= self.notices.push(
-                NoticeCause::Command(entry.key, failure),
-                title,
-                body,
-            );
+            outcome.repaint |=
+                self.notices
+                    .push(NoticeCause::Command(entry.key, failure), title, body);
         }
         entry.work.answered(self, result, now, &mut outcome);
         outcome
@@ -547,9 +545,7 @@ impl ClientShellState {
     }
     fn dropped_entry(&mut self, entry: Entry, reason: DropReason) -> Repaint {
         let mut repaint = Repaint::Unchanged;
-        if matches!(reason, DropReason::Interrupted)
-            && entry.work.reports_interruption()
-        {
+        if matches!(reason, DropReason::Interrupted) && entry.work.reports_interruption() {
             let body = format!(
                 "{} interrupted on {}. Check its state before retrying.",
                 entry.key.command.name(),
