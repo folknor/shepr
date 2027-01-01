@@ -808,8 +808,8 @@ impl Desktop {
 // The server never puts this in an event. Render as plain text only.
 fn private_tail(id: &str, revision: usize) -> String {
     let text = shepr_paths::AppPaths::resolve().ok().and_then(|paths| {
-        let record = shepr_paths::deploy_record(&paths.data_dir().join("master"), id, revision);
-        shepr_paths::deploy_tail(&record, crate::limits::PRIVATE_OUTPUT_BYTES).ok()
+        let record = shepr_paths::MasterPaths::new(paths.data_dir()).attempt(id, revision);
+        record.tail(crate::limits::PRIVATE_OUTPUT_BYTES).ok()
     });
     match text {
         Some(mut text) => {

@@ -339,7 +339,7 @@ async fn background_surface_activation_preserves_focused_viewer_geometry() {
         .shell_target_for_client(ClientId::test_new(7))
         .expect("focused workspace");
     assert_eq!(
-        server.clients.geometry_controller(&shared_workspace_id),
+        server.clients.geometry_preference(&shared_workspace_id),
         Some(ClientId::test_new(7))
     );
 
@@ -386,7 +386,7 @@ async fn background_surface_activation_preserves_focused_viewer_geometry() {
         "surface activation must not transiently resize a focused viewer's workspace"
     );
     assert_eq!(
-        server.clients.geometry_controller(&shared_workspace_id),
+        server.clients.geometry_preference(&shared_workspace_id),
         Some(ClientId::test_new(7))
     );
 
@@ -411,7 +411,7 @@ async fn background_surface_activation_preserves_focused_viewer_geometry() {
         focused_size
     );
     assert_eq!(
-        server.clients.geometry_controller(&shared_workspace_id),
+        server.clients.geometry_preference(&shared_workspace_id),
         Some(ClientId::test_new(7))
     );
 
@@ -424,7 +424,7 @@ async fn background_surface_activation_preserves_focused_viewer_geometry() {
         focused_size
     );
     assert_eq!(
-        server.clients.geometry_controller(&shared_workspace_id),
+        server.clients.geometry_preference(&shared_workspace_id),
         Some(ClientId::test_new(7))
     );
     shutdown_test_runtimes(&mut server);
@@ -462,7 +462,7 @@ async fn focused_surface_reassertion_reclaims_workspace_geometry() {
     );
     assert_eq!(server.app.test_runtime(pane_id).current_size(), (33, 97));
     assert_eq!(
-        server.clients.geometry_controller(&shared_workspace_id),
+        server.clients.geometry_preference(&shared_workspace_id),
         Some(ClientId::test_new(8))
     );
     shutdown_test_runtimes(&mut server);

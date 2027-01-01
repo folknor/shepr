@@ -27,7 +27,9 @@ fn evidence(group: u32, rows: &[(u32, u32, u32, &str)]) -> Evidence {
             let process = ForegroundProcess {
                 instance: instance(n),
                 name: name.into(),
-                argv: (name != "?").then(|| vec![name.into()]),
+                argv: (name != "?")
+                    .then(|| vec![name.into()])
+                    .ok_or(ArgvError::Unavailable),
             };
             (
                 pid(n),
@@ -35,7 +37,7 @@ fn evidence(group: u32, rows: &[(u32, u32, u32, &str)]) -> Evidence {
                     process: instance(n),
                     parent: Pid::new(parent),
                     group: Pgid::led_by(pid(group)),
-                    value: recognize(process, &[]),
+                    value: recognize(process),
                 }),
             )
         })
@@ -218,15 +220,37 @@ fn oversized_inline_payloads_need_complete_execution_flags() {
         ("python3", vec!["/usr/bin/python3", "-I", "-c"]),
         ("bash", vec!["sh", "-lc"]),
     ] {
-        let process = ForegroundProcess {
+        let process = |args| ForegroundProcess {
             instance: instance(1),
             name: name.into(),
-            argv: None,
+            argv: Err(ArgvError::Oversized(args)),
         };
         let args = prefix.into_iter().map(String::from).collect::<Vec<_>>();
-        assert_eq!(recognize(process.clone(), &args), Recognition::Other);
-        assert_eq!(recognize(process, &args[..1]), Recognition::Unknown);
+        assert!(matches!(
+            recognize(process(args[..1].to_vec())),
+            Recognition::Unknown(ArgvError::Oversized(_))
+        ));
+        assert_eq!(recognize(process(args)), Recognition::Other);
     }
+}
+
+#[test]
+fn oversized_wrapper_can_prove_a_script_but_not_letta_interactivity() {
+    let wrapper = |script: &str| ForegroundProcess {
+        instance: instance(1),
+        name: "node".into(),
+        argv: Err(ArgvError::Oversized(vec!["node".into(), script.into()])),
+    };
+    let process = wrapper("/bin/claude");
+    let Recognition::Agent(candidate) = recognize(process.clone()) else {
+        panic!("whole script operand should identify the wrapper");
+    };
+    assert_eq!(candidate.identity.agent, Agent::Claude);
+    assert_eq!(candidate.facts, process);
+    assert!(matches!(
+        recognize(wrapper("/bin/letta")),
+        Recognition::Unknown(ArgvError::Oversized(_))
+    ));
 }
 
 #[test]
@@ -261,7 +285,7 @@ fn usage_gets_the_outer_agents_exact_facts_only_while_foreground() {
     let selected = e.foreground_candidate().expect("outer owner");
     assert_eq!(selected.identity, winner(&e));
     assert_eq!(selected.facts.instance, instance(2));
-    assert_eq!(selected.facts.argv, Some(vec!["claude".to_owned()]));
+    assert_eq!(selected.facts.argv, Ok(vec!["claude".to_owned()]));
 
     e.held = Some(selected.identity);
     e.lines.foreground = Pgid::new(1);

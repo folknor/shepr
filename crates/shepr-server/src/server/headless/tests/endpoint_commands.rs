@@ -36,7 +36,7 @@ async fn client_shell_attach_seeds_workspace() {
         Some(Rect::new(0, 0, 80, 23))
     );
     assert_eq!(
-        server.clients.geometry_controller(&created),
+        server.clients.geometry_preference(&created),
         Some(client_id)
     );
     assert_eq!(server.shell_target_for_client(client_id), Some(created));

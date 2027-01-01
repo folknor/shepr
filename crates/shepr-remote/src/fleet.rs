@@ -17,8 +17,8 @@ use shepr_api::schema::{ServerStatus, StatusOverviewJson};
 use shepr_launch::restart::StopOutcome;
 
 use crate::args::RemoteCliCommand;
-use crate::discovery::{candidate_command, installed_remote_shepr_candidates, single_json_record};
-use crate::failure::{RemoteExit, SshExit, failure_evidence, remote_compatibility_error};
+use crate::discovery::{candidate_command, first_answering, single_json_record};
+use crate::failure::{RemoteExit, SshExit, remote_compatibility_error};
 use crate::limits::FLEET_STATUS_BUDGET;
 use crate::machine::{MachineConfig, RemoteExecutable};
 use crate::server_lifecycle::stop_remote_server_with_ssh;
@@ -164,35 +164,7 @@ fn fleet_ssh(paths: &shepr_paths::AppPaths, machine: &MachineConfig) -> io::Resu
 
 /// The first installed `shepr` that reports a status, and what it reported.
 fn read_status(ssh: &RemoteSsh) -> io::Result<(RemoteExecutable, StatusOverviewJson)> {
-    let candidates = installed_remote_shepr_candidates(ssh)?;
-    first_answering(candidates, ssh.target(), |candidate| {
-        overview_of(ssh, candidate)
-    })
-}
-
-/// Asks each candidate in turn. A candidate that ran and failed, or is gone,
-/// gives way to the next; a failure that learned nothing about the host (the
-/// link, a host key) ends the search. With no candidate answering, the first
-/// candidate's failure is the reason, or, with none at all, that no `shepr` is
-/// installed.
-fn first_answering<T>(
-    candidates: Vec<RemoteExecutable>,
-    target: &impl std::fmt::Display,
-    mut ask: impl FnMut(&RemoteExecutable) -> io::Result<T>,
-) -> io::Result<(RemoteExecutable, T)> {
-    let mut first_rejection = None;
-    for candidate in candidates {
-        match ask(&candidate) {
-            Ok(answer) => return Ok((candidate, answer)),
-            Err(error) if failure_evidence(&error).rejects_candidate() => {
-                first_rejection.get_or_insert(error);
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Err(first_rejection.unwrap_or_else(|| {
-        remote_compatibility_error(format!("no shepr is installed on {target}"))
-    }))
+    first_answering(ssh, |candidate| overview_of(ssh, candidate))
 }
 
 fn overview_of(ssh: &RemoteSsh, candidate: &RemoteExecutable) -> io::Result<StatusOverviewJson> {
@@ -255,45 +227,6 @@ mod tests {
         let count = crate::limits::MAX_MACHINE_OPERATIONS * 3;
         let rows = run_batch(0..count, |index| index);
         assert_eq!(rows, (0..count).collect::<Vec<_>>());
-    }
-
-    fn executable(path: &str) -> RemoteExecutable {
-        RemoteExecutable::parse(path).expect("test path")
-    }
-
-    #[test]
-    fn the_first_candidate_that_answers_is_used_and_rejected_ones_give_way() {
-        let candidates = vec![executable("/a/shepr"), executable("/b/shepr")];
-        let (chosen, answer) = first_answering(candidates, &"host", |candidate| {
-            if candidate.shell_word() == "/a/shepr" {
-                Err(remote_compatibility_error("an old shepr"))
-            } else {
-                Ok(7)
-            }
-        })
-        .expect("the second answers");
-        assert_eq!(chosen.shell_word(), "/b/shepr");
-        assert_eq!(answer, 7);
-    }
-
-    #[test]
-    fn a_link_failure_ends_the_search_and_no_candidate_names_the_host() {
-        let mut asked = 0;
-        let error = first_answering(
-            vec![executable("/a/shepr"), executable("/b/shepr")],
-            &"host",
-            |_| -> io::Result<()> {
-                asked += 1;
-                Err(io::Error::from(io::ErrorKind::TimedOut))
-            },
-        )
-        .expect_err("the link failed");
-        assert_eq!(asked, 1);
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-
-        let error = first_answering(Vec::new(), &"build", |_| -> io::Result<()> { Ok(()) })
-            .expect_err("nothing installed");
-        assert!(error.to_string().contains("no shepr is installed on build"));
     }
 
     #[test]

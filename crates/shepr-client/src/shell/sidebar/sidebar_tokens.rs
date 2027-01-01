@@ -93,18 +93,12 @@ pub(super) fn expanded_sidebar_sections(
     )
 }
 
-pub(super) fn sidebar_section_divider_rect(
-    area: Rect,
-    split_ratio: SectionSplit,
-    needed: u16,
-) -> Rect {
-    let content = Rect::new(area.x, area.y, area.width.saturating_sub(1), area.height);
-    if content.width == 0 || !sidebar_sections_can_split(content.height) {
+/// The divider shares the first detail row when both sections can be resized.
+pub(super) fn sidebar_section_divider_rect(workspaces: Rect, detail: Rect) -> Rect {
+    if detail.is_empty() || !sidebar_sections_can_split(workspaces.height + detail.height) {
         return Rect::default();
     }
-
-    let (workspace_height, _) = sidebar_section_heights(content.height, split_ratio, needed);
-    Rect::new(content.x, content.y + workspace_height, content.width, 1)
+    Rect::new(detail.x, detail.y, detail.width, 1)
 }
 
 #[derive(Clone, Copy)]
@@ -341,6 +335,24 @@ impl SectionSplit {
 #[cfg(test)]
 mod split_tests {
     use super::SectionSplit;
+
+    #[test]
+    fn divider_starts_at_the_first_resizable_detail_row() {
+        use super::{
+            MIN_EXPANDED_SIDEBAR_SECTION_ROWS, expanded_sidebar_sections, sidebar_section_divider_rect,
+        };
+        use ratatui::layout::Rect;
+        let minimum = MIN_EXPANDED_SIDEBAR_SECTION_ROWS * 2;
+        let divider = |width, height| {
+            let area = Rect::new(3, 4, width, height);
+            let (top, bottom) = expanded_sidebar_sections(area, SectionSplit::DEFAULT, 0);
+            sidebar_section_divider_rect(top, bottom)
+        };
+        assert!(divider(1, minimum).is_empty());
+        assert!(divider(2, 0).is_empty());
+        assert!(divider(2, minimum - 1).is_empty());
+        assert_eq!(divider(2, minimum), Rect::new(3, 4 + minimum / 2, 1, 1));
+    }
 
     #[test]
     fn section_split_validates_saved_values_and_drag_bounds() {

@@ -592,7 +592,7 @@ fn client_double_click_selects_word_and_copies_only_after_release() {
             );
             let copied = word_row_reply(&mut state, &word_read_id(&actions), "bravo");
             assert!(
-                matches!(&copied[..], [ClientShellAction::ClipboardWrite(bytes)] if bytes == b"bravo")
+                matches!(&copied[..], [ClientShellAction::ClipboardWrite(text)] if text.as_str() == "bravo")
             );
             assert!(
                 state
@@ -849,8 +849,8 @@ fn double_click_drag_waits_for_latest_row_before_copying() {
             "bravo charlie\ndelta echo foxtrot\ngolf hotel",
         );
         assert!(
-            matches!(&copied[..], [ClientShellAction::ClipboardWrite(bytes)]
-            if bytes == b"bravo charlie\ndelta echo foxtrot\ngolf hotel")
+            matches!(&copied[..], [ClientShellAction::ClipboardWrite(text)]
+            if text.as_str() == "bravo charlie\ndelta echo foxtrot\ngolf hotel")
         );
     }
 }
@@ -2034,7 +2034,7 @@ fn client_mouse_selection_highlights_and_copies_through_endpoint_extraction() {
         .into_parts();
     assert!(matches!(
         &actions[..],
-        [ClientShellAction::ClipboardWrite(bytes)] if bytes == b"LIV"
+        [ClientShellAction::ClipboardWrite(text)] if text.as_str() == "LIV"
     ));
 }
 
@@ -2170,7 +2170,7 @@ fn retained_mouse_selection_survives_output_and_copies_without_terminal_input() 
             }),
         )
         .into_parts();
-    assert!(matches!(&actions[..], [ClientShellAction::ClipboardWrite(bytes)] if bytes == b"yIV"));
+    assert!(matches!(&actions[..], [ClientShellAction::ClipboardWrite(text)] if text.as_str() == "yIV"));
 }
 
 #[test]
@@ -2536,6 +2536,6 @@ fn retained_word_copies_when_the_row_arrives_before_ctrl_c() {
     let copy = state.handle_input_bytes(b"\x03");
     assert!(copy.requests.is_empty());
     let copied = word_row_reply(&mut state, &word_read_id(&copy.actions), "bravo");
-    assert!(matches!(&copied[..], [ClientShellAction::ClipboardWrite(bytes)] if bytes == b"bravo"));
+    assert!(matches!(&copied[..], [ClientShellAction::ClipboardWrite(text)] if text.as_str() == "bravo"));
     assert!(state.mouse_selection.selection.is_none());
 }

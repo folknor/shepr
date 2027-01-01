@@ -211,8 +211,7 @@ impl RenameOverlay {
             return OverlayEffect::Close;
         }
         if key
-            .generated_text
-            .as_deref()
+            .generated_text()
             .is_some_and(|text| !text.is_empty())
         {
             return self.edit(key);

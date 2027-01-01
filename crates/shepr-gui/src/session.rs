@@ -6,7 +6,7 @@ use shepr_client::{
 use shepr_core::geometry::HostGeometry;
 use shepr_launch::{guidance, restart::RestartDecision};
 use shepr_protocol::FrameData;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::{mpsc, watch};
 
@@ -49,6 +49,23 @@ pub(super) enum Verification {
     NoFrame,
 }
 
+/// One allocation per observation, even if the same boot is offered twice.
+/// The worker retains the observed server for the conditional stop.
+#[derive(Clone)]
+pub(super) struct RestartOffer(Arc<String>);
+
+impl RestartOffer {
+    pub(super) fn message(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq for RestartOffer {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 pub(super) enum Action {
     Verify(
         WindowTarget,
@@ -72,7 +89,7 @@ pub(super) enum Action {
     Reattach(HostGeometry, Panes),
     Resize(HostGeometry),
     Panes(Panes),
-    Decide(String, RestartDecision),
+    Decide(RestartOffer, RestartDecision),
     Dispatch(WindowAction),
     Machine(ClientEndpointId, MachineAction),
     Close,
@@ -83,7 +100,25 @@ pub(super) struct Surface {
     pub accent: shepr_protocol::WireColor,
     pub destination: WindowDestination,
     pub modal_paste: bool,
-    pub receipt: std::sync::Mutex<Option<WindowReceipt>>,
+    receipt: Mutex<Option<WindowReceipt>>,
+}
+
+impl Surface {
+    // Only paint consumes this exact surface's receipt. The slot has no
+    // intermediate state to repair after poison, just pending or taken.
+    pub(super) fn take_receipt(&self) -> Option<WindowReceipt> {
+        self.receipt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    fn pending(&self) -> bool {
+        self.receipt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
 }
 
 #[derive(Clone, Default)]
@@ -101,8 +136,10 @@ pub(super) struct Display {
     pub status: String,
     pub startup: String,
     pub dialog: Option<Arc<crate::login::Dialog>>,
-    pub question: Option<String>,
-    pub clipboard: Option<Arc<std::sync::Mutex<Option<String>>>>,
+    pub question: Option<RestartOffer>,
+    /// The latest pane copy wins between watch reads. Clones of a snapshot
+    /// share one delivery even when unrelated updates republish it.
+    clipboard: Option<Arc<Mutex<Option<String>>>>,
 }
 
 // Only wakeups cross the channel. Keep the bounded FIFO available to
@@ -153,9 +190,9 @@ impl Action {
                     |sum, (word, _)| sum.saturating_add(word.capacity()),
                 ),
             },
+            Self::Decide(offer, _) => offer.0.capacity(),
             Self::Speech(_, text, ..)
             | Self::Master(_, text, _)
-            | Self::Decide(text, _)
             | Self::Dispatch(WindowAction::Host(
                 _,
                 WindowInput::Commit(text) | WindowInput::Paste(text),
@@ -164,7 +201,7 @@ impl Action {
                 primary.as_ref().map_or(0, String::capacity)
             }
             Self::Dispatch(WindowAction::Host(_, WindowInput::Key(key))) => {
-                key.generated_text.as_ref().map_or(0, String::capacity)
+                key.generated_text_capacity()
             }
             _ => 0,
         }
@@ -216,7 +253,7 @@ fn same_release(new: &shepr_client::WindowInput, old: &shepr_client::WindowInput
     let released = |kind| ClientKeyKind::from_host(kind) == ClientKeyKind::Release;
     match (new, old) {
         (WindowInput::Key(new), WindowInput::Key(old)) => {
-            new.code == old.code && released(new.kind) && released(old.kind)
+            new.code == old.code && released(new.kind()) && released(old.kind())
         }
         (
             WindowInput::Mouse {
@@ -385,9 +422,7 @@ fn connect(
         config.paths(),
         |message| updates.send_modify(|d| d.status = message.to_owned()),
         Some(&mut |server| {
-            let question = guidance::local_offer(server)
-                .trim_end_matches("[y/N] ")
-                .to_owned();
+            let question = RestartOffer(Arc::new(guidance::local_question(server)));
             updates.send_modify(|d| {
                 d.question = Some(question.clone());
                 d.status = "Local server".into();
@@ -433,7 +468,12 @@ fn connect(
     // local-only retry acquires a new surface on an existing socket.
     let result = loop {
         let attempt = (|| -> Result<_, Box<dyn std::error::Error>> {
-            let mut session = WindowSession::fleet(config, grid, std::mem::take(&mut connectors))?;
+            let mut session = WindowSession::fleet(
+                config,
+                grid,
+                std::mem::take(&mut connectors),
+                crate::menus::help_rows(&config.window_keys),
+            )?;
             for update in crate::terminal::theme() {
                 session.dispatch(WindowAction::Theme(update), Instant::now())?;
             }
@@ -684,7 +724,7 @@ async fn drive(
                 let mut changed = false;
                 if let Some(bytes) = update.clipboard && let Ok(text) = String::from_utf8(bytes) {
                     changed = true;
-                    display.clipboard = Some(Arc::new(std::sync::Mutex::new(Some(text))));
+                    display.copy(text);
                 }
                 if update.redraw {
                     // Endpoint order and labels are fixed for this session. Only
@@ -727,8 +767,8 @@ async fn drive(
                     // on its first paint. Never suppress fleet or clipboard work.
                     // During Open pane Master still owns the canvas. No
                     // paint receipt can arrive for an intermediate frame.
-                    deferred = panes == Panes::Visible && !changed && display.surface.as_ref().is_some_and(|s|
-                        s.receipt.lock().is_ok_and(|slot| slot.is_some()));
+                    deferred = panes == Panes::Visible && !changed
+                        && display.surface.as_deref().is_some_and(Surface::pending);
                     if panes != Panes::Hidden && !deferred {
                         changed |= display.compose(session);
                     }
@@ -742,6 +782,18 @@ async fn drive(
 }
 
 impl Display {
+    fn copy(&mut self, text: String) {
+        self.clipboard = Some(Arc::new(Mutex::new(Some(text))));
+    }
+
+    pub(super) fn take_clipboard(&self) -> Option<String> {
+        self.clipboard
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
     fn offline(&mut self, status: String, reattach: bool) {
         *self = Self {
             nav: Arc::new(crate::sidebar::Navigation::disconnected(
@@ -784,6 +836,30 @@ mod recovery_tests {
     use super::*;
 
     #[test]
+    fn latest_copy_is_consumed_once_across_snapshots() {
+        let (updates, mut reader) = watch::channel(Display::default());
+        updates.send_modify(|d| d.copy("first".into()));
+        updates.send_modify(|d| d.copy("second".into()));
+        let snapshot = reader.borrow_and_update().clone();
+        assert_eq!(snapshot.take_clipboard().as_deref(), Some("second"));
+        assert!(reader.borrow().take_clipboard().is_none());
+    }
+
+    #[test]
+    fn delayed_consent_cannot_answer_an_identical_offer() {
+        let first = RestartOffer(Arc::new("Restart?".into()));
+        let next = RestartOffer(Arc::new("Restart?".into()));
+        let (tx, mut rx) = channel();
+        tx.send(Action::Decide(first.clone(), RestartDecision::Restart))
+            .expect("queued");
+        let Some(Action::Decide(answer, _)) = rx.blocking_recv() else {
+            panic!("missing decision");
+        };
+        assert!(answer == first);
+        assert!(answer != next);
+    }
+
+    #[test]
     fn failure_clears_reset_and_split_feedback() {
         let mut display = Display {
             codex_reset: Some(shepr_protocol::usage::CodexReset {
@@ -810,10 +886,8 @@ mod recovery_tests {
     fn oversized_input_never_takes_a_slot() {
         let (tx, mut rx) = channel();
         let huge = String::with_capacity(BYTES + 1);
-        assert!(
-            tx.send(Action::Decide(huge, RestartDecision::Keep))
-                .is_err()
-        );
+        let offer = RestartOffer(Arc::new(huge));
+        assert!(tx.send(Action::Decide(offer, RestartDecision::Keep)).is_err());
         tx.send(Action::Panes(Panes::Visible))
             .expect("still usable");
         assert!(matches!(
@@ -829,10 +903,8 @@ mod recovery_tests {
             tx.send(Action::Dispatch(WindowAction::Focus(true)))
                 .expect("room");
         }
-        assert!(
-            tx.send(Action::Decide(String::new(), RestartDecision::Keep))
-                .is_err()
-        );
+        let offer = RestartOffer(Arc::new(String::new()));
+        assert!(tx.send(Action::Decide(offer, RestartDecision::Keep)).is_err());
         assert!(tx.refused());
         // State past the limit replaces its older value and is never refused.
         for panes in [Panes::Hidden, Panes::Opening, Panes::Visible] {
@@ -904,7 +976,8 @@ mod recovery_tests {
     fn disconnected_input_sets_the_window_warning() {
         let (tx, mut rx) = channel();
         let (updates, display) = watch::channel(Display::default());
-        tx.send(Action::Decide("old".into(), RestartDecision::Keep))
+        let offer = RestartOffer(Arc::new("old".into()));
+        tx.send(Action::Decide(offer, RestartDecision::Keep))
             .expect("decision");
         tx.send(Action::Close).expect("close");
         assert!(wait_for_reattach(&mut rx, &updates).is_none());

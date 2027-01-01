@@ -13,9 +13,9 @@ impl WirePaneInput for shepr_protocol::ClientPaneInputEvent {
         Some(Self::Key {
             code: shepr_protocol::ClientKeyCode::from_host(key.code)?,
             modifiers: shepr_protocol::WireModifiers::from_host(key.modifiers),
-            kind: shepr_protocol::ClientKeyKind::from_host(key.kind),
+            kind: shepr_protocol::ClientKeyKind::from_host(key.kind()),
             shifted_codepoint: key.shifted_codepoint,
-            generated_text: key.generated_text,
+            generated_text: key.into_generated_text(),
         })
     }
 }

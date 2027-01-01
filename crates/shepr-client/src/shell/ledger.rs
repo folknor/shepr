@@ -6,7 +6,7 @@ use crate::shell::copy::keys::drop_copy_flight;
 use crate::shell::input::scroll_lanes::ScrollLanes;
 use crate::shell::input::selection::MouseSelection;
 use crate::shell::navigation::workspace_navigation::PendingWorkspaceHighlight;
-use crate::shell::notices::{ClientEndpointNoticeKind, NoticeCode};
+use crate::shell::notices::{CommandFailure, CommandKey, NoticeCause};
 use crate::shell::state::ClientShellAction;
 use crate::shell::state::{
     ClientShellEndpointError, ClientShellInput, ClientShellState, Repaint, TypedText,
@@ -16,7 +16,7 @@ use shepr_protocol::command::{
     CommandKind, EndpointCommand, EndpointError, EndpointReply, PaneCopyMotionReply,
     PaneCopySearchReply, PaneInfoReply, PaneSelectionReply,
 };
-use shepr_protocol::{BootId, RequestId};
+use shepr_protocol::RequestId;
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -66,8 +66,9 @@ impl Default for Ledger {
     }
 }
 pub(in crate::shell) struct Entry {
-    pub(in crate::shell) boot_id: BootId,
-    pub(in crate::shell) command: CommandKind,
+    // A drop can follow a change of presentation. Report the machine
+    // that received the request, even if another now occupies its place.
+    key: CommandKey,
     bytes: usize,
     screen_generation: Option<u64>,
     pub(in crate::shell) work: Work,
@@ -102,8 +103,7 @@ impl Ledger {
 
     fn open(
         &mut self,
-        boot_id: BootId,
-        command: CommandKind,
+        key: CommandKey,
         screen_generation: Option<u64>,
         work: Work,
         bytes: usize,
@@ -114,8 +114,7 @@ impl Ledger {
             id.clone(),
             Entry {
                 bytes,
-                boot_id,
-                command,
+                key,
                 screen_generation,
                 work,
             },
@@ -321,15 +320,14 @@ impl Work {
                 Ok(PaneSelectionReply { text, .. }) if !text.is_empty() => {
                     outcome
                         .actions
-                        .push(ClientShellAction::ClipboardWrite(text.into_bytes()));
+                        .push(ClientShellAction::ClipboardWrite(text.into()));
                     // Only the writer knows whether a helper accepted the text
                     // or OSC 52 was needed. It reports the second case itself.
                     Repaint::Unchanged
                 }
                 Ok(PaneSelectionReply { .. }) => {
-                    if shell.push_endpoint_notice(
-                        ClientEndpointNoticeKind::Rejected,
-                        NoticeCode::SelectionEmpty,
+                    if shell.notices.push(
+                        NoticeCause::SelectionEmpty,
                         "Nothing copied",
                         "The selection contained no text.",
                     ) {
@@ -411,10 +409,8 @@ impl ClientShellState {
             return Submitted::Refused;
         };
         let Some(bytes) = self.ledger.admission_bytes(&command, &work) else {
-            outcome.repaint |= self.push_endpoint_notice_at_boot(
-                Some(snapshot.boot_id.clone()),
-                ClientEndpointNoticeKind::Rejected,
-                NoticeCode::SizeLimit,
+            outcome.repaint |= self.notices.push(
+                NoticeCause::PendingLimit,
                 "Action not sent",
                 "The pending command limit was reached.",
             );
@@ -431,8 +427,11 @@ impl ClientShellState {
             _ => None,
         };
         let request_id = self.ledger.open(
-            snapshot.boot_id.clone(),
-            command_kind,
+            CommandKey {
+                endpoint: self.endpoints.presented().clone(),
+                boot: snapshot.boot_id.clone(),
+                command: command_kind,
+            },
             screen_generation,
             work,
             bytes,
@@ -467,7 +466,7 @@ impl ClientShellState {
         let Some(entry) = self.ledger.take(request_id) else {
             return outcome;
         };
-        if entry.boot_id != *boot_id
+        if entry.key.boot != *boot_id
             || self
                 .endpoints
                 .active
@@ -491,7 +490,7 @@ impl ClientShellState {
                 } => Some(*screen_generation),
                 _ => None,
             };
-            if entry.command.accepts_reply(&reply)
+            if entry.key.command.accepts_reply(&reply)
                 && entry.screen_generation == generation
                 && entry.work.accepts_reply(&reply)
             {
@@ -499,39 +498,40 @@ impl ClientShellState {
             } else {
                 Err(EndpointError::Internal(format!(
                     "endpoint returned an unexpected result for {}",
-                    entry.command.name()
+                    entry.key.command.name()
                 ))
                 .into())
             }
         });
         if result.is_ok() {
-            self.notices
-                .command_succeeded(&entry.boot_id, entry.command);
+            self.notices.command_succeeded(&entry.key);
         }
         if let Err(error) = &result {
-            let message = error.to_string();
-            let (kind, code, title, body) = match error {
+            let (failure, title, body) = match error {
                 ClientShellEndpointError::Timeout => (
-                    ClientEndpointNoticeKind::Timeout,
-                    NoticeCode::Command(entry.command),
+                    CommandFailure::Timeout,
                     "Server timed out",
-                    format!("This server did not respond to {}.", entry.command.name()),
+                    format!(
+                        "{} did not respond to {}.",
+                        entry.key.endpoint.display_label(&self.config.local_label),
+                        entry.key.command.name()
+                    ),
                 ),
-                ClientShellEndpointError::Server(EndpointError::ShuttingDown) => (
-                    ClientEndpointNoticeKind::Unavailable,
-                    NoticeCode::Server,
-                    "Server unavailable",
-                    message,
-                ),
-                ClientShellEndpointError::Server(_) => (
-                    ClientEndpointNoticeKind::Rejected,
-                    NoticeCode::Command(entry.command),
-                    "Action rejected",
-                    message,
+                ClientShellEndpointError::Server(error) => (
+                    CommandFailure::Server(error.clone()),
+                    if matches!(error, EndpointError::ShuttingDown) {
+                        "Server unavailable"
+                    } else {
+                        "Action rejected"
+                    },
+                    error.to_string(),
                 ),
             };
-            outcome.repaint |=
-                self.push_endpoint_notice_at_boot(Some(entry.boot_id), kind, code, title, body);
+            outcome.repaint |= self.notices.push(
+                NoticeCause::Command(entry.key, failure),
+                title,
+                body,
+            );
         }
         entry.work.answered(self, result, now, &mut outcome);
         outcome
@@ -549,15 +549,19 @@ impl ClientShellState {
         let mut repaint = Repaint::Unchanged;
         if matches!(reason, DropReason::Interrupted)
             && entry.work.reports_interruption()
-            && self.push_endpoint_notice_at_boot(
-                Some(entry.boot_id),
-                ClientEndpointNoticeKind::Unavailable,
-                NoticeCode::Cancelled,
-                "Action interrupted",
-                "This server action was interrupted. Check its state before retrying.",
-            )
         {
-            repaint |= Repaint::Needed;
+            let body = format!(
+                "{} interrupted on {}. Check its state before retrying.",
+                entry.key.command.name(),
+                entry.key.endpoint.display_label(&self.config.local_label)
+            );
+            if self.notices.push(
+                NoticeCause::Command(entry.key, CommandFailure::Interrupted),
+                "Action interrupted",
+                body,
+            ) {
+                repaint |= Repaint::Needed;
+            }
         }
         repaint |= entry.work.dropped(&mut self.rollback());
         repaint

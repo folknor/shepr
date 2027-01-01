@@ -19,7 +19,7 @@
 
 use std::ffi::c_char;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::process::ExitStatus;
 
 use crate::command::{LaunchSpec, PtyCommand};
@@ -121,16 +121,13 @@ impl PaneChild {
         std::sync::Arc::clone(&self.handle)
     }
 
-    /// Reap through the child's pidfd after readiness was observed.
-    pub fn wait_pidfd(&mut self) -> io::Result<ExitStatus> {
-        use std::os::fd::AsFd;
-        if let Some(status) = self.status {
-            return Ok(status);
-        }
-        let pidfd = self.handle.try_clone_pidfd()?;
-        let status = shepr_platform::reap_pidfd(pidfd.as_fd())?;
-        self.status = Some(status);
-        Ok(status)
+    /// Duplicate once for readiness registration. The exclusive borrow
+    /// ties the descriptor to this child's status until registration ends.
+    pub fn watch_pidfd(&mut self) -> io::Result<ChildPidfd<'_>> {
+        Ok(ChildPidfd {
+            fd: self.handle.try_clone_pidfd()?,
+            status: &mut self.status,
+        })
     }
 
     fn wait_with(&mut self, flags: libc::c_int) -> io::Result<Option<ExitStatus>> {
@@ -146,6 +143,31 @@ impl PaneChild {
     /// than falling back to a blocking wait on a possible event-loop caller.
     pub fn reap_detached(mut self, on_wait: impl FnOnce(io::Result<ExitStatus>) + Send + 'static) {
         detach_reaper(self.process_id(), move || on_wait(self.wait()));
+    }
+}
+
+/// Registration owns its descriptor and can only reap into the matching
+/// child. It needs no access to the process handle after registration.
+pub struct ChildPidfd<'a> {
+    fd: OwnedFd,
+    status: &'a mut Option<ExitStatus>,
+}
+
+impl AsRawFd for ChildPidfd<'_> {
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+}
+
+impl ChildPidfd<'_> {
+    /// Call after readability. Only the status changes while registered.
+    pub fn reap(&mut self) -> io::Result<ExitStatus> {
+        if let Some(status) = *self.status {
+            return Ok(status);
+        }
+        let status = shepr_platform::reap_pidfd(self.fd.as_fd())?;
+        *self.status = Some(status);
+        Ok(status)
     }
 }
 
@@ -792,6 +814,25 @@ mod tests {
 
     fn parent_pty_fd_count() -> usize {
         parent_pty_fd_targets().len()
+    }
+
+    #[test]
+    fn registered_pidfd_reaps_into_the_child_without_reopening() {
+        let _env = shepr_test_support::IsolatedEnv::new();
+        let _guard = crate::locks::lock_auxiliary(pty_fd_test_lock());
+        let (mut spawned, _) = spawn_and_read_status(&fixture_command(&[Step::Exit(7)]));
+        let leader = spawned.child.handle();
+        let mut watch = spawned.child.watch_pidfd().expect("duplicate for registration");
+        let fd = watch.as_raw_fd();
+        assert!(shepr_platform::wait_for_process_exits(
+            &[&leader],
+            std::time::Duration::from_secs(10),
+        ));
+        let status = watch.reap().expect("reap readable pidfd");
+        assert_eq!(watch.as_raw_fd(), fd);
+        drop(watch);
+        assert_eq!(status.code(), Some(7));
+        assert_eq!(spawned.child.try_wait().expect("cached status"), Some(status));
     }
 
     #[test]

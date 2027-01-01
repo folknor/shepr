@@ -1,43 +1,156 @@
 //! A setup owns its callback, input stream and lease. A candidate cannot
 //! replace the current setup or its preferences until the stream is ready.
 use super::*;
-use crate::input::commands::{LOCAL, TRANSCRIPT};
+use crate::input::commands::{Interrupt, LOCAL, TRANSCRIPT};
 use shepr_platform::ipc::{FlockLock, LockWait, acquire_flock_lock};
 use shepr_voice::{
-    Command, Event, Listening, Phrase, PhraseSet, Probability, Scope, ThresholdSource, Voice, Wake,
+    Command, Event, Listening, Phrase, PhraseId, PhraseSet, Probability, Scope, ThresholdSource,
+    Voice, Wake,
 };
 use std::{io, path::Path, sync::mpsc, thread};
 use tokio::sync::mpsc as queue;
 
 use crate::limits;
 
-pub(super) const WHEN: [&str; 3] = [
-    "Always",
-    "While something can be stopped",
-    "While dictating",
-];
-pub(super) fn actions() -> impl Iterator<Item = (&'static str, &'static str)> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SpokenAction {
+    Cancel,
+    Send,
+    Local(WindowKey),
+    Transcript(WindowKey),
+}
+
+impl SpokenAction {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Cancel => "cancel",
+            Self::Send => "send",
+            Self::Local(key) | Self::Transcript(key) => key.name(),
+        }
+    }
+
+    fn interrupt(self) -> Option<Interrupt> {
+        match self {
+            Self::Local(key) => Interrupt::from_key(key),
+            Self::Cancel | Self::Send | Self::Transcript(_) => None,
+        }
+    }
+}
+
+pub(super) fn actions() -> impl Iterator<Item = (SpokenAction, &'static str)> {
     [
-        ("cancel", "Cancel this dictation"),
-        ("send", "Stop and send this dictation"),
+        (SpokenAction::Cancel, "Cancel this dictation"),
+        (SpokenAction::Send, "Stop and send this dictation"),
     ]
     .into_iter()
     .chain(
         LOCAL
             .iter()
-            .chain(TRANSCRIPT)
             .filter(|c| c.2)
-            .map(|c| (c.0.name(), c.1)),
+            .map(|c| (SpokenAction::Local(c.0), c.1)),
+    )
+    .chain(
+        TRANSCRIPT
+            .iter()
+            .filter(|c| c.2)
+            .map(|c| (SpokenAction::Transcript(c.0), c.1)),
     )
 }
-pub(super) type Row = (u64, String, usize, String);
+
+// Only speech.json uses numeric conditions. A menu reorder cannot change
+// the meaning of an existing row.
+type SavedRow = (u64, String, usize, String);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Row {
+    pub id: PhraseId,
+    pub text: String,
+    pub scope: Scope,
+    pub action: SpokenAction,
+}
+
+impl Row {
+    fn read((id, text, when, name): SavedRow) -> Result<Self, &'static str> {
+        let scope = match when {
+            0 => Scope::Always,
+            1 => Scope::Busy,
+            2 => Scope::Dictating,
+            _ => return Err("Unknown condition"),
+        };
+        let (action, _) = actions()
+            .find(|(a, _)| a.name() == name)
+            .ok_or("Unknown action")?;
+        Ok(Self {
+            id: PhraseId(id),
+            text,
+            scope,
+            action,
+        })
+    }
+
+    fn saved(&self) -> SavedRow {
+        let when = match self.scope {
+            Scope::Always => 0,
+            Scope::Busy => 1,
+            Scope::Dictating => 2,
+        };
+        (self.id.0, self.text.clone(), when, self.action.name().into())
+    }
+
+    fn phrase(&self) -> Result<Phrase, String> {
+        let mut phrase = Phrase::new(self.id, self.scope, &self.text).map_err(|e| e.to_string())?;
+        if self.action.interrupt().is_some() {
+            phrase.bind_to_work();
+        }
+        Ok(phrase)
+    }
+}
+
+// Publish edits as a unit. Trials and listener setup take the same validated
+// detector vocabulary, which knows only identities and capture constraints.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Rows {
+    entries: Vec<Row>,
+    detector: Arc<PhraseSet>,
+}
+
+impl std::ops::Deref for Rows {
+    type Target = [Row];
+
+    fn deref(&self) -> &[Row] {
+        &self.entries
+    }
+}
+
+impl Rows {
+    pub(super) fn detector(&self) -> Arc<PhraseSet> {
+        Arc::clone(&self.detector)
+    }
+
+    pub(super) fn new(entries: Vec<Row>) -> Result<Self, String> {
+        let mut rows = Self::default();
+        for row in entries {
+            rows.push(row)?;
+        }
+        Ok(rows)
+    }
+
+    fn push(&mut self, row: Row) -> Result<(), String> {
+        Arc::make_mut(&mut self.detector)
+            .insert(row.phrase()?)
+            .map_err(|e| e.to_string())?;
+        self.entries.push(row);
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Choices {
     pub model: String,
     pub word: String,
     pub cutoff: u8,
     pub pane: bool,
-    pub rows: Vec<Row>,
+    pub rows: Rows,
     pub device: Device,
     pub english: bool,
 }
@@ -64,7 +177,7 @@ impl Choices {
             word: String::new(),
             cutoff: 50,
             pane: false,
-            rows: vec![],
+            rows: Rows::default(),
             device,
             english,
         };
@@ -73,22 +186,24 @@ impl Choices {
         // still clash. Name it, since the next save writes the list without.
         let mut ignored = Vec::new();
         if let Some((model, word, cutoff, pane, rows)) = store.read(Key::Speech, |b| {
-            let mut data: (String, String, u8, bool, Vec<Row>) = serde_json::from_slice(b).ok()?;
+            let data: (String, String, u8, bool, Vec<SavedRow>) = serde_json::from_slice(b).ok()?;
             if !filename(&data.0, ".bin")
                 || !(data.1.is_empty() || filename(&data.1, ".onnx"))
                 || !(1..=100).contains(&data.2)
             {
                 return None;
             }
-            for row in std::mem::take(&mut data.4) {
-                data.4.push(row);
-                if let Err(why) = phrases(&data.4)
-                    && let Some((_, text, ..)) = data.4.pop()
+            let mut rows = Rows::default();
+            for saved in data.4 {
+                let text = saved.1.clone();
+                if let Err(why) = Row::read(saved)
+                    .map_err(String::from)
+                    .and_then(|row| rows.push(row))
                 {
                     ignored.push(format!("Ignored the saved phrase {text:?}. {why}"));
                 }
             }
-            Some(data)
+            Some((data.0, data.1, data.2, data.3, rows))
         }) {
             (c.model, c.word, c.cutoff, c.pane, c.rows) = (model, word, cutoff, pane, rows);
         } else if let Some(previous) = fallback {
@@ -127,7 +242,7 @@ impl Choices {
                 current.word,
                 current.cutoff,
                 current.pane,
-                current.rows,
+                current.rows.iter().map(Row::saved).collect::<Vec<_>>(),
             ))?,
         )
     }
@@ -138,23 +253,6 @@ impl Choices {
             Language::NORWEGIAN
         }
     }
-}
-pub(super) fn phrases(rows: &[Row]) -> Result<PhraseSet, String> {
-    let mut result = Vec::<Phrase>::new();
-    for (id, text, when, action) in rows {
-        let scope = *[Scope::Always, Scope::Busy, Scope::Dictating]
-            .get(*when)
-            .ok_or("Unknown condition")?;
-        if !actions().any(|a| a.0 == action) {
-            return Err("Unknown action".into());
-        }
-        let mut p = Phrase::new(*id, scope, text).map_err(|e| e.to_string())?;
-        if action.starts_with("interrupt") {
-            p.bind_to_work();
-        }
-        result.push(p);
-    }
-    PhraseSet::new(result).map_err(|e| e.to_string())
 }
 fn manifest(bytes: &[u8]) -> io::Result<Option<Probability>> {
     let value: serde_json::Value = serde_json::from_slice(bytes)?;
@@ -312,13 +410,31 @@ struct Work {
     agent: Option<(shepr_client::WindowTarget, shepr_protocol::ClientShellAgent)>,
     in_master: bool,
 }
+enum InterruptTarget {
+    Master(String, usize),
+    Agent(shepr_client::WindowTarget, shepr_protocol::ClientShellAgent),
+}
+
 impl Work {
-    fn available(&self, action: &str) -> bool {
-        match action {
-            "interrupt_master" => self.master.is_some(),
-            "interrupt" if self.in_master => self.master.is_some(),
-            "interrupt_agent" | "interrupt" => self.agent.is_some(),
-            _ => self.master.is_some() || self.agent.is_some(),
+    fn busy(&self) -> bool {
+        self.master.is_some() || self.agent.is_some()
+    }
+
+    // Focused means the visible view alone. Never fall back to hidden work.
+    fn resolve(self, selector: Interrupt) -> Result<InterruptTarget, &'static str> {
+        let master = match selector {
+            Interrupt::Focused => self.in_master,
+            Interrupt::Master => true,
+            Interrupt::Agent => false,
+        };
+        if master {
+            self.master
+                .map(|(id, revision)| InterruptTarget::Master(id, revision))
+                .ok_or("No interruptible Master turn")
+        } else {
+            self.agent
+                .map(|(target, agent)| InterruptTarget::Agent(target, agent))
+                .ok_or("No working agent in the focused pane")
         }
     }
 }
@@ -331,7 +447,7 @@ pub(super) struct Listener {
     /// ended, and must not read as another window meanwhile.
     lease: std::sync::Weak<FlockLock>,
     events: Option<queue::UnboundedSender<Message>>,
-    busy: Work,
+    work: Work,
     pub error: String,
     pub enabled: bool,
     root: std::path::PathBuf,
@@ -407,9 +523,6 @@ impl Listener {
             run.update(Command::WakePrompt(prompt));
         }
     }
-    fn busy(&self) -> bool {
-        self.busy.available("")
-    }
 }
 fn lock(root: &Path) -> Result<Arc<FlockLock>, String> {
     std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
@@ -441,46 +554,50 @@ impl Desktop {
             in_master: self.master.open,
         }
     }
-    pub(crate) fn interrupt_work(&mut self, name: &str, cx: &mut Context<'_, Self>) {
-        let work = self.work();
-        if name == "interrupt_master" || (name == "interrupt" && work.in_master) {
-            if !work
-                .master
-                .is_some_and(|(id, revision)| self.master.interrupt(id, revision))
-            {
-                self.voice
-                    .notify_briefly("No interruptible Master turn", cx);
+    pub(crate) fn interrupt_work(&mut self, selector: Interrupt, cx: &mut Context<'_, Self>) {
+        self.dispatch_interrupt(self.work().resolve(selector), cx);
+    }
+
+    fn dispatch_interrupt(
+        &mut self,
+        target: Result<InterruptTarget, &'static str>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match target {
+            Err(reason) => self.voice.notify_briefly(reason, cx),
+            Ok(InterruptTarget::Master(id, revision)) => {
+                if !self.master.interrupt(id, revision) {
+                    self.voice.notify_briefly("No interruptible Master turn", cx);
+                }
             }
-        } else if let Some((target, agent)) = work.agent {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            let id = self.voice.request_id();
-            let queued = self
-                .actions
-                .send(Action::Interrupt(target, agent, id, tx))
-                .is_ok();
-            cx.spawn(async move |this, cx| {
-                let answer = tokio::select! {
-                    r=rx=>r.ok(),
-                    _=cx.background_executor().timer(crate::limits::VOICE_REPLY_WAIT)=>None,
-                };
-                let _updated = this.update(cx, |d, cx| {
-                    use shepr_protocol::command::InterruptOutcome;
-                    let message = match answer {
-                        Some(InterruptOutcome::Queued) => "Agent interrupt queued".into(),
-                        Some(InterruptOutcome::Refused(reason)) => {
-                            format!("Agent interrupt refused. {reason}")
-                        }
-                        None if !queued => "Agent interrupt not sent".into(),
-                        None => "Agent interrupt delivery unknown".to_string(),
+            Ok(InterruptTarget::Agent(target, agent)) => {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let id = self.voice.request_id();
+                let queued = self
+                    .actions
+                    .send(Action::Interrupt(target, agent, id, tx))
+                    .is_ok();
+                cx.spawn(async move |this, cx| {
+                    let answer = tokio::select! {
+                        r=rx=>r.ok(),
+                        _=cx.background_executor().timer(crate::limits::VOICE_REPLY_WAIT)=>None,
                     };
-                    d.voice.notify_briefly(message, cx);
-                    cx.notify();
-                });
-            })
-            .detach();
-        } else {
-            self.voice
-                .notify_briefly("No working agent in the focused pane", cx);
+                    let _updated = this.update(cx, |d, cx| {
+                        use shepr_protocol::command::InterruptOutcome;
+                        let message = match answer {
+                            Some(InterruptOutcome::Queued) => "Agent interrupt queued".into(),
+                            Some(InterruptOutcome::Refused(reason)) => {
+                                format!("Agent interrupt refused. {reason}")
+                            }
+                            None if !queued => "Agent interrupt not sent".into(),
+                            None => "Agent interrupt delivery unknown".to_string(),
+                        };
+                        d.voice.notify_briefly(message, cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
         }
         cx.notify();
     }
@@ -511,11 +628,11 @@ impl Desktop {
         // A later vocabulary refresh alone keeps that revision valid.
         self.sync_prompt(cx);
         self.sync_room();
-        let busy = self.work();
+        let work = self.work();
         let l = &mut self.voice.listener;
-        if l.busy != busy {
-            l.busy = busy;
-            let busy = l.busy();
+        if l.work != work {
+            l.work = work;
+            let busy = l.work.busy();
             for r in l.run.iter_mut().chain(&mut l.pending) {
                 r.update(Command::Busy(busy));
             }
@@ -551,7 +668,7 @@ impl Desktop {
         let v = &mut self.voice;
         let l = &mut v.listener;
         if !l.open() {
-            l.busy = work;
+            l.work = work;
         }
         if l.loading() || v.recording.is_some() || !v.finishing.is_empty() {
             l.error = "Wait for the current operation to finish.".into();
@@ -578,7 +695,7 @@ impl Desktop {
         let life = Arc::new(Control::default());
         let lifetime = Arc::clone(&life);
         let c = choices.clone();
-        let busy = l.busy();
+        let busy = l.work.busy();
         let engine = v.worker.prepare(c.model.clone());
         // The thread owns the lease through decoder and phrase worker joins.
         // Dropping the GUI handle revokes its id without waiting for IO.
@@ -644,7 +761,7 @@ impl Desktop {
                     _ => None,
                 });
                 let listener =
-                    Listening::new(voice.clone(), c.language(), wake, phrases(&c.rows)?, busy)
+                    Listening::new(voice.clone(), c.language(), wake, c.rows.detector(), busy)
                         .map_err(|e| {
                             worker::failure(device, "prepare listener", &format!("{e:#}"));
                             "Cannot prepare speech detection."
@@ -965,12 +1082,12 @@ impl Desktop {
                     return;
                 }
                 let covered = covered || v.picker.is_some();
-                let Some((_, _, scope, action)) = v.choices.rows.iter().find(|r| r.0 == id) else {
+                let Some(row) = v.choices.rows.iter().find(|r| r.id == id) else {
                     return;
                 };
-                let (scope, action) = (*scope, action.clone());
+                let (scope, action) = (row.scope, row.action);
                 let dictating = recording.is_some();
-                match v.phrase_action(recording.as_ref(), &action) {
+                match v.phrase_action(recording.as_ref(), action) {
                     PhraseAction::Ignore => return,
                     PhraseAction::Cancelled => {
                         cx.notify();
@@ -978,34 +1095,33 @@ impl Desktop {
                     }
                     PhraseAction::Dispatch => {}
                 }
-                if covered || (scope == 2 && !dictating) {
+                if covered {
                     return;
                 }
-                let interrupt = action.starts_with("interrupt");
-                if (scope == 1 || interrupt)
+                let interrupt = action.interrupt();
+                let stale = (scope == Scope::Busy || interrupt.is_some())
                     && (v.listener.run.as_ref().is_none_or(|r| r.busy_pending > 0)
-                        || v.listener.busy != work
-                        || (scope == 1 && !work.available(&action)))
-                {
-                    if interrupt {
+                        || v.listener.work != work);
+                if stale || !scope.active(work.busy(), dictating) {
+                    if interrupt.is_some() {
                         v.notify_briefly("Interrupt skipped. Work changed or unavailable.", cx);
                         cx.notify();
                     }
                     return;
                 }
-                match action.as_str() {
-                    "send" => self.finish_voice(),
-                    name if TRANSCRIPT.iter().any(|c| c.0.name() == name && c.2)
-                        && self.master.open =>
-                    {
-                        self.master.navigate_transcript(name, cx);
+                if let Some(selector) = interrupt {
+                    self.dispatch_interrupt(work.resolve(selector), cx);
+                    return;
+                }
+                match action {
+                    SpokenAction::Cancel => return,
+                    SpokenAction::Send => self.finish_voice(),
+                    SpokenAction::Transcript(key) => {
+                        if self.master.open {
+                            self.master.navigate_transcript(key.name(), cx);
+                        }
                     }
-                    name => {
-                        let Some(command) = LOCAL.iter().find(|c| c.0.name() == name && c.2) else {
-                            return;
-                        };
-                        self.local_command(command.0, w, cx);
-                    }
+                    SpokenAction::Local(key) => self.local_command(key, w, cx),
                 }
             }
             Event::WakeRefused => v.notify_briefly("Listener busy. Say the wake word again.", cx),
@@ -1028,9 +1144,15 @@ impl Dictation {
     // are eligible for the usual scope and work checks. After release only
     // Cancel can still affect the original recording. A late command must
     // never act on a newer hold or on the view behind it.
-    fn phrase_action(&mut self, control: Option<&Arc<Control>>, action: &str) -> PhraseAction {
+    fn phrase_action(
+        &mut self,
+        control: Option<&Arc<Control>>,
+        action: SpokenAction,
+    ) -> PhraseAction {
         let Some(control) = control else {
-            return if self.recording.is_none() && !matches!(action, "cancel" | "send") {
+            return if self.recording.is_none()
+                && !matches!(action, SpokenAction::Cancel | SpokenAction::Send)
+            {
                 PhraseAction::Dispatch
             } else {
                 PhraseAction::Ignore
@@ -1046,7 +1168,7 @@ impl Dictation {
         };
         if control.cancelled() {
             PhraseAction::Ignore
-        } else if action == "cancel" {
+        } else if action == SpokenAction::Cancel {
             // An open dialog or a change of work must not release words
             // the owner cancelled.
             r.stop(true);
@@ -1076,7 +1198,12 @@ mod tests {
         for another in [false, true] {
             let mut voice = Dictation::test_new();
             let first = voice.test_wake();
-            let commands = ["send", "interrupt", "next_machine", "master_next"];
+            let commands = [
+                SpokenAction::Send,
+                SpokenAction::Local(WindowKey::Interrupt),
+                SpokenAction::Local(WindowKey::NextMachine),
+                SpokenAction::Transcript(WindowKey::MasterNext),
+            ];
             for action in commands {
                 assert_eq!(
                     voice.phrase_action(Some(&first), action),
@@ -1092,14 +1219,14 @@ mod tests {
                 );
             }
             assert_eq!(
-                voice.phrase_action(Some(&first), "cancel"),
+                voice.phrase_action(Some(&first), SpokenAction::Cancel),
                 PhraseAction::Cancelled
             );
             assert!(first.cancelled());
             if let Some(next) = next {
                 assert!(!next.cancelled());
                 assert_eq!(
-                    voice.phrase_action(Some(&next), "send"),
+                    voice.phrase_action(Some(&next), SpokenAction::Send),
                     PhraseAction::Dispatch
                 );
             }
@@ -1164,30 +1291,48 @@ mod tests {
     }
 
     #[test]
-    fn no_implicit_actions_or_ambiguous_words() {
-        let mut rows = vec![(1, "Stopp!".to_string(), 2, "cancel".to_string())];
-        assert!(phrases(&rows).is_ok());
-        rows.push((2, "stopp stopp".into(), 1, "send".into()));
-        assert!(phrases(&rows).is_err());
-        rows[1].1 = "stopp nå".into();
-        assert!(phrases(&rows).is_ok());
-        for unsafe_action in ["paste", "close_pane", "approve", "restart", "future"] {
-            rows[1].3 = unsafe_action.into();
-            assert!(phrases(&rows).is_err());
+    fn only_explicit_spoken_actions_round_trip() {
+        use WindowKey as W;
+        let expected = [
+            W::Commands, W::Interrupt, W::InterruptMaster, W::InterruptAgent, W::Master,
+            W::NextMachine, W::Attention, W::Copy, W::Builds, W::Limits, W::Settings,
+            W::Language, W::Microphone, W::MasterPrevious, W::MasterNext, W::MasterStart,
+            W::MasterEnd,
+        ];
+        let mut names = vec!["cancel", "send"];
+        names.extend(expected.map(WindowKey::name));
+        let mut offered: Vec<_> = actions().map(|(a, _)| a.name()).collect();
+        names.sort_unstable();
+        offered.sort_unstable();
+        assert_eq!(offered, names);
+        for name in names {
+            for scope in 0..=2 {
+                let saved = (7, "Stopp!".into(), scope, name.into());
+                let row = Row::read(saved.clone()).expect("allowed action");
+                assert_eq!(row.saved(), saved);
+            }
         }
+        for name in ["paste", "close_pane", "approve", "restart", "interrupt_future"] {
+            assert!(Row::read((2, "go".into(), 1, name.into())).is_err());
+        }
+        assert!(Row::read((2, "go".into(), 3, "cancel".into())).is_err());
     }
 
     #[test]
     fn combined_interrupt_does_not_fall_back_to_hidden_master() {
-        let mut w = Work {
+        let work = |in_master| Work {
             master: Some(("chat".to_owned(), 7)),
+            in_master,
             ..Default::default()
         };
-        assert!(!w.available("interrupt"));
-        assert!(w.available("interrupt_master"));
-        w.in_master = true;
-        assert!(w.available("interrupt"));
-        assert!(!w.available("interrupt_agent"));
+        assert!(work(false).busy());
+        assert!(work(false).resolve(Interrupt::Focused).is_err());
+        assert!(work(false).resolve(Interrupt::Master).is_ok());
+        assert!(matches!(
+            work(true).resolve(Interrupt::Focused),
+            Ok(InterruptTarget::Master(id, 7)) if id == "chat"
+        ));
+        assert!(work(true).resolve(Interrupt::Agent).is_err());
     }
 
     #[test]
@@ -1283,7 +1428,7 @@ mod tests {
         let mut c = Choices::load(&mut store);
         assert!(c.rows.is_empty() && !c.pane && c.word.is_empty());
         let original = c.clone();
-        c.rows.push((7, "stopp".into(), 2, "cancel".into()));
+        c.rows = Rows::new(vec![Row::read((7, "stopp".into(), 2, "cancel".into()))?])?;
         c.save(&original, &mut store).map_err(|e| e.to_string())?;
         assert_eq!(Choices::load(&mut store).rows, c.rows);
         let mut other = original.clone();
@@ -1305,7 +1450,7 @@ mod tests {
             (kept.word.as_str(), kept.cutoff, kept.pane),
             ("w.onnx", 70, true)
         );
-        assert_eq!(kept.rows.iter().map(|r| r.0).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(kept.rows.iter().map(|r| r.id.0).collect::<Vec<_>>(), [1, 3]);
         assert_eq!(store.problems.len(), 1);
         assert!(store.problems[0].1.contains("go go go"));
         store.problems.clear();

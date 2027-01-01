@@ -3,6 +3,7 @@
 use crate::{Desktop, session::Display};
 use gpui::{Context, Div, div, prelude::*, px, rgb};
 use shepr_client::{ClientEndpointId, MachineAction, WindowAction};
+use shepr_launch::restart::RestartDecision;
 use std::io::{self, Read as _, Write as _};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -46,37 +47,46 @@ pub(super) fn helper() -> Option<io::Result<()>> {
     })())
 }
 
-#[derive(Clone, Copy, PartialEq)]
+type Reply<T> = Mutex<Option<oneshot::Sender<T>>>;
+
 enum Kind {
-    Waiting,
-    Secret,
-    Trust,
-    Restart,
-    Error,
+    Waiting(Reply<()>),
+    Secret(Reply<Option<String>>),
+    Trust(Reply<bool>),
+    Restart(Reply<RestartDecision>),
+    Error(Reply<()>),
+}
+
+fn respond<T>(reply: &Reply<T>, answer: impl FnOnce() -> T) {
+    let sender = reply
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(sender) = sender {
+        let _result = sender.send(answer());
+    }
 }
 
 pub(super) struct Dialog {
     title: String,
     message: String,
     kind: Kind,
-    reply: Mutex<Option<oneshot::Sender<Option<String>>>>,
 }
 
 type Updates = watch::Sender<Display>;
 
-fn ask(
+fn ask<T>(
     updates: &Updates,
     title: &str,
     message: String,
-    kind: Kind,
-) -> oneshot::Receiver<Option<String>> {
+    kind: fn(Reply<T>) -> Kind,
+) -> oneshot::Receiver<T> {
     let (tx, rx) = oneshot::channel();
     updates.send_modify(|d| {
         d.dialog = Some(Arc::new(Dialog {
             title: title.to_owned(),
             message,
-            kind,
-            reply: Mutex::new(Some(tx)),
+            kind: kind(Mutex::new(Some(tx))),
         }));
     });
     rx
@@ -93,9 +103,17 @@ pub(super) async fn request(
     };
     let machine = config.machines().iter().find(|m| m.label == *label)?;
     let approved = match action {
-        MachineAction::Restart(_) => ask(updates, &format!("Restart shepr on {label}?"),
-            "This server runs another build. Restarting stops its panes and their processes, then starts the installed build.".into(),
-            Kind::Restart).await.ok().flatten().is_some(),
+        MachineAction::Restart(_) => {
+            // Keep the captured action, including its expected boot, through consent.
+            ask(
+                updates,
+                &format!("Restart shepr on {label}?"),
+                shepr_launch::guidance::remote_question(),
+                Kind::Restart,
+            )
+            .await
+            .ok() == Some(RestartDecision::Restart)
+        }
         MachineAction::Retry => {
             let title = format!("SSH login to {label} ({})",machine.ssh.as_str());
             match authenticate(config.paths(), &machine.ssh, &title, updates).await {
@@ -126,11 +144,15 @@ impl Drop for Socket {
     }
 }
 
-fn question(prompt: &str) -> Kind {
+// Only the askpass boundary translates explicit trust to OpenSSH's "yes".
+async fn ssh_answer(updates: &Updates, title: &str, prompt: String) -> Option<String> {
     if prompt.contains("(yes/no") {
-        Kind::Trust
+        ask(updates, title, prompt, Kind::Trust)
+            .await
+            .ok()?
+            .then(|| "yes".to_owned())
     } else {
-        Kind::Secret
+        ask(updates, title, prompt, Kind::Secret).await.ok()?
     }
 }
 
@@ -191,11 +213,10 @@ async fn run_login(
                 None => return owner.await?,
             },
         };
-        let kind = question(&prompt);
-        let answer = ask(updates, title, prompt, kind);
+        let answer = ssh_answer(updates, title, prompt);
         tokio::select! {
             result = &mut owner => return result?,
-            answer = answer => match answer.ok().flatten() {
+            answer = answer => match answer {
                 Some(text) => {let _result = reply.send(text);}
                 None => return Ok(false),
             },
@@ -279,7 +300,7 @@ impl Dialog {
     fn key(&self, key: &str, held: bool) -> Option<bool> {
         match key {
             "escape" if !held => Some(false),
-            "enter" | "return" if self.kind == Kind::Secret && !held => Some(true),
+            "enter" | "return" if matches!(self.kind, Kind::Secret(_)) && !held => Some(true),
             _ => None,
         }
     }
@@ -304,17 +325,17 @@ impl Dialog {
         if !current.is_some_and(|d| std::ptr::eq(self, d.as_ref())) {
             return;
         }
-        if let Ok(mut reply) = self.reply.lock()
-            && let Some(tx) = reply.take()
-        {
-            let text = std::mem::take(secret);
-            let _result = tx.send(accept.then(|| {
-                if self.kind == Kind::Secret {
-                    text
+        match &self.kind {
+            Kind::Secret(reply) => respond(reply, || accept.then_some(std::mem::take(secret))),
+            Kind::Trust(reply) => respond(reply, || accept),
+            Kind::Restart(reply) => respond(reply, || {
+                if accept {
+                    RestartDecision::Restart
                 } else {
-                    "yes".to_owned()
+                    RestartDecision::Keep
                 }
-            }));
+            }),
+            Kind::Waiting(reply) | Kind::Error(reply) => respond(reply, || ()),
         }
     }
 }
@@ -325,7 +346,7 @@ impl Desktop {
     }
 
     pub(super) fn dialog(&self, dialog: &Arc<Dialog>, cx: &Context<'_, Self>) -> Div {
-        let secret = dialog.kind == Kind::Secret;
+        let secret = matches!(dialog.kind, Kind::Secret(_));
         let prompt = Arc::clone(dialog);
         let root = div()
             .size_full()
@@ -405,15 +426,15 @@ impl Desktop {
             );
         }
         let accept = match dialog.kind {
-            Kind::Trust => Some("Trust key"),
-            Kind::Secret => Some("Submit"),
-            Kind::Restart => Some("Restart"),
-            _ => None,
+            Kind::Trust(_) => Some("Trust key"),
+            Kind::Secret(_) => Some("Submit"),
+            Kind::Restart(_) => Some("Restart"),
+            Kind::Waiting(_) | Kind::Error(_) => None,
         };
         let mut row = div().flex().gap_3();
         for (label, yes) in [
             (
-                Some(if dialog.kind == Kind::Error {
+                Some(if matches!(dialog.kind, Kind::Error(_)) {
                     "Dismiss"
                 } else {
                     "Cancel"
@@ -475,20 +496,50 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn only_ssh_trust_translates_acceptance_to_yes() {
+        let (tx, _rx) = watch::channel(Display::default());
+        for (message, expected) in [
+            ("Continue (yes/no/[fingerprint])?", "yes"),
+            ("Password: ", "fiction"),
+        ] {
+            let (answer, ()) = tokio::join!(
+                biased;
+                ssh_answer(&tx, "SSH", message.into()),
+                async {
+                    let prompt = tx.borrow().dialog.clone().expect("prompt");
+                    prompt.answer(Some(&prompt), &mut "fiction".into(), true);
+                }
+            );
+            assert_eq!(answer.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn restart_consent_belongs_to_one_dialog_even_when_text_repeats() {
+        let (tx, _rx) = watch::channel(Display::default());
+        let mut old = ask(&tx, "Restart?", String::new(), Kind::Restart);
+        let first = tx.borrow().dialog.clone().expect("first");
+        let mut answer = ask(&tx, "Restart?", String::new(), Kind::Restart);
+        let current = tx.borrow().dialog.clone().expect("current");
+        let mut secret = String::new();
+        first.answer(Some(&current), &mut secret, true);
+        assert!(old.try_recv().is_err());
+        assert!(answer.try_recv().is_err());
+        current.answer(Some(&current), &mut secret, false);
+        current.answer(Some(&current), &mut secret, true);
+        assert_eq!(answer.try_recv().expect("decision"), RestartDecision::Keep);
+    }
+
     #[test]
     fn only_the_current_prompt_can_take_one_answer() {
         let (tx, _rx) = watch::channel(Display::default());
         let mut secret = String::from("fiction");
-        let mut approval = ask(
-            &tx,
-            "SSH",
-            String::new(),
-            question("Continue (yes/no/[fingerprint])?"),
-        );
+        let mut approval = ask(&tx, "SSH", String::new(), Kind::Trust);
         let trust = tx.borrow().dialog.clone().expect("trust");
         assert_eq!(trust.key("enter", false), None);
         assert_eq!(trust.key("return", true), None);
-        let mut password = ask(&tx, "SSH", String::new(), question("Password: "));
+        let mut password = ask(&tx, "SSH", String::new(), Kind::Secret);
         let prompt = tx.borrow().dialog.clone().expect("password");
         trust.answer(Some(&prompt), &mut secret, true);
         assert!(approval.try_recv().is_err());
@@ -504,7 +555,7 @@ mod tests {
         );
         let cancel = trust.key("escape", false).expect("cancel");
         trust.answer(Some(&trust), &mut secret, cancel);
-        assert_eq!(approval.try_recv().expect("cancelled"), None);
+        assert!(!approval.try_recv().expect("cancelled"));
     }
 
     #[test]

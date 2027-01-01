@@ -64,8 +64,9 @@ A release server also needs its installed Codex session hook to name that
 thread as the one in the pane. Without the hook there is no offer, for
 example with Codex hooks disabled or not yet trusted. A development server
 installs no hooks and withdraws the offer once another thread completes a
-turn. Until then a follow-up can queue to the original thread after you
-switched away from it.
+turn. That leaves the latest submission and its receipt intact. Before
+that turn a follow-up can queue to the original thread after you switched
+away from it.
 This uses recent Codex (tested with 0.180.0) and /usr/bin/python3.
 Drive runs without the shared daemon and replaces notify for this
 invocation. Prompts and replies can appear in process arguments.
@@ -258,6 +259,9 @@ Hover over a time for the date and seconds. Missing times stay blank and
 dates outside the display range appear as Unix seconds.
 
 Details expands the drive reports. Scroll up to read earlier messages.
+A failed history read shows its cause on that row. You can keep scrolling
+or choose Retry history. The turn rail says when the reply preview is
+not loaded. Jump to the turn and scroll to read the full exchange.
 Use Latest to return to the end. You can send an order while reading
 history once the chat is current. Sending takes you back to the end.
 To answer a proposal, first review its final page in the window.
@@ -592,6 +596,12 @@ to `~/.local/state`. Debug builds use `shepr-dev-client` instead.
   That process can still confirm it after another agent takes over. The
   pane's `agent`, reply and offer describe the current agent. A late receipt
   from a previous owner leaves them alone. A new send replaces the receipt.
+- For a failed start, read the pane to see the latest submission's
+  `transport`. A child report names `launch_setup`, `launch_directory`
+  or `launch_exec` with the Linux errno when available, for example
+  `{"launch_exec":{"errno":2}}`. If launch could not be confirmed,
+  `transport` is `launch_unconfirmed`. The pane stays open with the
+  observed cause. A missing handshake cannot identify the failed step.
 - For a follow-up, `transport` describes only the latest submission.
   Read again if it is `pending`. Claude can report `written`, `hook_closed`,
   `hook_read_failed`, `write_failed` or `write_timeout`. Codex can report
@@ -606,7 +616,8 @@ to `~/.local/state`. Debug builds use `shepr-dev-client` instead.
   submission or a server restart can all leave the result unknown.
 - Start and prompt report failed only for a definite refusal before
   handoff or a confirmed launch failure (`launch_refused` is true).
-  Losing the launch status while the child lives leaves delivery unknown.
+  Losing the launch status or seeing the child exit before confirmation
+  leaves delivery unknown, even if the pane reports a failed launch.
   A failed read says nothing about a send.
   Wait reports failed only for a matching failed launch. Losing contact
   or losing the requested submission gives unknown with an error. Expiry

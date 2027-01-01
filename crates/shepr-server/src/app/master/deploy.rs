@@ -11,6 +11,7 @@
 use shepr_api::schema::master::{Action, DeployOperation, Event};
 use shepr_config::projects::{Catalog, Deployment};
 use shepr_core::env::{EnvVar, read_path};
+use shepr_paths::DeployPaths;
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
     io,
@@ -477,7 +478,7 @@ async fn service_logs(
     loc: &Location,
     project: &str,
     home: &Path,
-    record: &Path,
+    record: &DeployPaths,
 ) -> io::Result<Option<i32>> {
     let (reader, writer) = std::io::pipe()?;
     let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into())?;
@@ -489,7 +490,7 @@ async fn service_logs(
         .spawn()?;
     let (status, (bytes, _)) = tokio::try_join!(task.wait(), drain(reader))?;
     use std::io::Write;
-    let mut private = shepr_platform::create_private_file(&record.with_extension("out"))?;
+    let mut private = shepr_platform::create_private_file(&record.output())?;
     private.write_all(&bytes)?;
     Ok(status.code())
 }
@@ -507,7 +508,7 @@ pub(super) async fn inspect(
     operation: DeployOperation,
     project: &str,
     target: &str,
-    record: &Path,
+    record: &DeployPaths,
 ) -> io::Result<Event> {
     let (entry, path) = Catalog::deployment(home, project).map_err(problem)?;
     let Some(destination) = entry.target() else {
@@ -607,20 +608,20 @@ pub(super) async fn publish(
     project: &str,
     target: &str,
     progress: &tokio::sync::watch::Sender<String>,
-    record: &Path,
+    record: &DeployPaths,
 ) -> io::Result<Event> {
-    let lease = shepr_platform::create_private_file(&record.with_extension("running"))?;
+    let lease = shepr_platform::create_private_file(&record.running())?;
     lease
         .try_lock()
         .map_err(|_| problem("Cannot lock deploy record"))?;
-    let output = shepr_platform::create_private_file(&record.with_extension("out"))?;
+    let output = shepr_platform::create_private_file(&record.output())?;
     let mut command = child(loc, "/usr/bin/python3");
     command
         .kill_on_drop(false)
         .current_dir(home)
         .args(["-I", "-c", SUPERVISOR, project])
-        .arg(record.with_extension("pending"))
-        .arg(record.with_extension("exit"))
+        .arg(record.pending())
+        .arg(record.exit())
         .stdin(lease)
         .stderr(output.try_clone()?)
         .stdout(output);
@@ -638,10 +639,10 @@ pub(super) async fn publish(
     Ok(observe(record, project, target, progress).await)
 }
 
-fn observation_error(phase: &'static str, record: &Path, error: &io::Error) {
+fn observation_error(phase: &'static str, record: &DeployPaths, error: &io::Error) {
     shepr_platform::structured_log!(
         WARN, event = persist.master, outcome = Error,
-        phase = phase, path = %record.display(), error_kind = ?error.kind(),
+        phase = phase, path = %record.stem().display(), error_kind = ?error.kind(),
         "Cannot observe Master deploy"
     );
 }
@@ -654,9 +655,9 @@ enum Observation {
     Unreadable(&'static str, io::ErrorKind),
 }
 
-fn inspect_record(record: &Path) -> Observation {
+fn inspect_record(record: &DeployPaths) -> Observation {
     use std::io::Read;
-    match shepr_paths::deploy_running(&record.with_extension("running")) {
+    match shepr_paths::deploy_running(&record.running()) {
         Ok(true) => return Observation::Running,
         Ok(false) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -664,7 +665,7 @@ fn inspect_record(record: &Path) -> Observation {
     }
     // Python writes a signed process status and a newline.
     let mut bytes = Vec::new();
-    let read = std::fs::File::open(record.with_extension("exit")).and_then(|file| {
+    let read = std::fs::File::open(record.exit()).and_then(|file| {
         file.take(DEPLOY_EXIT_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
     });
@@ -686,7 +687,7 @@ fn inspect_record(record: &Path) -> Observation {
 /// Master must not stay busy for good over evidence that may never come, and
 /// an unknown outcome tells the owner to check before any further order.
 pub(super) async fn observe(
-    record: &Path,
+    record: &DeployPaths,
     project: &str,
     target: &str,
     progress: &tokio::sync::watch::Sender<String>,
@@ -695,7 +696,7 @@ pub(super) async fn observe(
 }
 
 async fn observe_within(
-    record: &Path,
+    record: &DeployPaths,
     project: &str,
     target: &str,
     progress: &tokio::sync::watch::Sender<String>,
@@ -920,11 +921,43 @@ mod tests {
         assert!(status_summary("fern (rust) on green\n", heading).is_none());
     }
 
+    fn attempt(dir: &shepr_test_support::ScratchDir) -> DeployPaths {
+        let paths = shepr_paths::MasterPaths::new(dir.path());
+        std::fs::create_dir(paths.root()).expect("master");
+        paths.attempt("fern", 7)
+    }
+
+    #[test]
+    fn one_attempt_survives_replacement_for_stop_master_and_the_window() {
+        let dir = shepr_test_support::ScratchDir::new("master-layout");
+        let record = attempt(&dir);
+        let lease = shepr_platform::create_private_file(&record.running()).expect("lease");
+        lease.try_lock().expect("supervisor");
+        std::fs::write(record.output(), "private log").expect("output");
+        std::fs::write(record.pending(), "-9\n").expect("status");
+
+        let paths = shepr_paths::MasterPaths::new(dir.path());
+        assert_eq!(paths.conversation(), dir.join("master/conversation.jsonl"));
+        for suffix in ["running", "pending", "out"] {
+            let file = dir.join(format!("master/deploy-fern-7.{suffix}"));
+            assert!(file.try_exists().expect("stat"));
+        }
+        let next = paths.attempt("fern", 7);
+        assert!(paths.running_deploy().expect("stop"));
+        assert_eq!(inspect_record(&next), Observation::Running);
+        assert_eq!(next.tail(3).expect("window"), "log");
+        std::fs::rename(record.pending(), record.exit()).expect("publish status");
+        assert!(dir.join("master/deploy-fern-7.exit").try_exists().expect("stat"));
+        drop(lease);
+        assert!(!paths.running_deploy().expect("stop"));
+        assert_eq!(inspect_record(&next), Observation::Completed(-9));
+    }
+
     #[test]
     fn exit_record_is_bounded_and_can_recover() {
         let dir = shepr_test_support::ScratchDir::new("deploy-observation");
-        let record = dir.path().join("attempt");
-        let exit = record.with_extension("exit");
+        let record = attempt(&dir);
+        let exit = record.exit();
         assert_eq!(inspect_record(&record), Observation::Absent);
         for value in ["private-marker", "0                 "] {
             std::fs::write(&exit, value).expect("exit");
@@ -933,8 +966,8 @@ mod tests {
                 Observation::Unreadable("exit", io::ErrorKind::InvalidData)
             );
         }
-        let lock = record.with_extension("running");
-        std::os::unix::fs::symlink("attempt.running", &lock).expect("loop");
+        let lock = record.running();
+        std::os::unix::fs::symlink(&lock, &lock).expect("loop");
         std::fs::write(&exit, "0\n").expect("exit");
         assert!(matches!(
             inspect_record(&record),
@@ -947,8 +980,8 @@ mod tests {
     #[tokio::test]
     async fn a_record_that_stays_unreadable_settles_as_unknown() {
         let dir = shepr_test_support::ScratchDir::new("deploy-unreadable");
-        let record = dir.path().join("attempt");
-        std::fs::write(record.with_extension("exit"), "private-marker").expect("exit");
+        let record = attempt(&dir);
+        std::fs::write(record.exit(), "private-marker").expect("exit");
         let (tx, _) = tokio::sync::watch::channel(String::new());
         let Event::DeployResult { text } =
             observe_within(&record, "fern", "green", &tx, Duration::ZERO).await
@@ -962,12 +995,12 @@ mod tests {
     #[tokio::test]
     async fn private_tail_cannot_supply_completion_or_progress() {
         let dir = shepr_test_support::ScratchDir::new("deploy-tail");
-        let record = dir.path().join("attempt");
+        let record = attempt(&dir);
         let (tx, _) = tokio::sync::watch::channel(String::new());
-        std::fs::write(record.with_extension("exit"), "1").expect("exit");
+        std::fs::write(record.exit(), "1").expect("exit");
         let noise = "x".repeat(MASTER_OUTPUT + 1);
         std::fs::write(
-            record.with_extension("out"),
+            record.output(),
             format!("Connection lost\n{noise}\nBuild failed\nnot ready\nnot running\nno deploy.lock is held"),
         )
         .expect("output");

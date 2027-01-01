@@ -272,6 +272,7 @@ pub(super) fn resolve_frame(state: &ClientShellState, cols: u16, rows: u16) -> R
         .visible()
         .filter(|_| !state.config.native_window)
         .map(|notice| NoticeCard {
+            revision: state.notices.revision,
             rect: cards::notice_card_rect(layout.pane_surface, notice, notice_offset),
         });
 

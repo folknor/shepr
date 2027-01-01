@@ -35,20 +35,15 @@ use crate::limits::{
 pub struct ForegroundProcess {
     pub instance: ProcessInstance,
     pub name: String,
-    pub argv: Option<Vec<String>>,
+    pub argv: Result<Vec<String>, ArgvError>,
 }
 
-impl ProcessInstance {
-    /// Blocking. Resolve through the target's cwd only while the same
-    /// incarnation owns it. Neither this nor a stat recheck excludes exec.
-    pub fn resolve_relative_path(self, path: &Path) -> Option<PathBuf> {
-        if path.is_absolute() || !self.is_live() {
-            return None;
-        }
-        let cwd = PathBuf::from(format!("/proc/{}/cwd", self.pid));
-        let resolved = std::fs::canonicalize(cwd.join(path)).ok()?;
-        self.is_live().then_some(resolved)
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArgvError {
+    Unavailable,
+    NonUtf8,
+    /// Only NUL-terminated arguments entirely inside the read budget.
+    Oversized(Vec<String>),
 }
 
 /// The current facts of one process (comm, state-gated argv and start time),
@@ -113,16 +108,16 @@ impl ProcGroupMember {
     fn facts_from(
         self,
         group: Pgid,
-        read_argv: impl FnOnce(Pid) -> Option<Vec<String>>,
+        read_argv: impl FnOnce(Pid) -> Result<Vec<String>, ArgvError>,
         reread: impl FnOnce(Pid) -> Option<ProcStat>,
     ) -> Option<ForegroundProcess> {
         let pid = self.instance.pid;
         // cmdline can block in access_remote_vm for an uninterruptible task.
-        let argv = self
-            .state
-            .allows_remote_memory_read()
-            .then(|| read_argv(pid))
-            .flatten();
+        let argv = if self.state.allows_remote_memory_read() {
+            read_argv(pid)
+        } else {
+            Err(ArgvError::Unavailable)
+        };
         let after = reread(pid)?;
         if after.state.is_finished()
             || after.start_ticks != self.instance.start_ticks
@@ -414,7 +409,8 @@ fn foreground_leader_comm_from(
         return None;
     }
     // Keep the same incarnation, group and comm checks as a full probe.
-    Some(leader.facts_from(group, |_| None, stat)?.name)
+    let facts = leader.facts_from(group, |_| Err(ArgvError::Unavailable), stat)?;
+    Some(facts.name)
 }
 
 pub fn foreground_process_group_id(child_pid: Pid) -> Option<Pgid> {
@@ -437,14 +433,9 @@ fn live_process_fields(stat: ProcStat) -> Option<(Pgid, ProcGroupMember)> {
     Some((stat.process_group, member))
 }
 
-/// The argv of `pid`, or `None` when it is empty, unreadable or longer than
-/// `PROCESS_CMDLINE_BYTE_LIMIT`. One byte past the limit is read so an
-/// oversized argv is refused instead of identified from a truncated prefix.
-/// The read grows a heap buffer only as far as the argv actually goes: this
-/// runs per foreground process per detector probe, and a typical argv is far
-/// below the limit.
-fn process_argv(pid: Pid) -> Option<Vec<String>> {
-    parse_process_argv(&cmdline_bytes(pid)?)
+/// One byte past the cap distinguishes an exact fit from a prefix.
+fn process_argv(pid: Pid) -> Result<Vec<String>, ArgvError> {
+    parse_process_argv(&cmdline_bytes(pid).ok_or(ArgvError::Unavailable)?)
 }
 
 fn cmdline_bytes(pid: Pid) -> Option<Vec<u8>> {
@@ -457,18 +448,36 @@ fn cmdline_bytes(pid: Pid) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn parse_process_argv(bytes: &[u8]) -> Option<Vec<String>> {
-    if bytes.len() > PROCESS_CMDLINE_BYTE_LIMIT || bytes.iter().all(|&byte| byte == 0) {
-        return None;
+fn parse_process_argv(bytes: &[u8]) -> Result<Vec<String>, ArgvError> {
+    let oversized = bytes.len() > PROCESS_CMDLINE_BYTE_LIMIT;
+    let record = if oversized {
+        let prefix = &bytes[..PROCESS_CMDLINE_BYTE_LIMIT];
+        let end = prefix.iter().rposition(|&b| b == 0);
+        end.map_or(&prefix[..0], |i| &prefix[..=i])
+    } else {
+        if bytes.iter().all(|&byte| byte == 0) {
+            return Err(ArgvError::Unavailable);
+        }
+        bytes
+    };
+
+    // Lossy conversion could send realpath to a different file. Keep every
+    // empty argument in place and never use a token after invalid bytes.
+    let mut parts = Vec::new();
+    if !record.is_empty() {
+        for part in record.strip_suffix(&[0]).unwrap_or(record).split(|&b| b == 0) {
+            match std::str::from_utf8(part) {
+                Ok(text) => parts.push(text.to_owned()),
+                Err(_) if oversized => break,
+                Err(_) => return Err(ArgvError::NonUtf8),
+            }
+        }
     }
-    // Only the last NUL terminates the record. Empty arguments occupy slots.
-    let parts = bytes
-        .strip_suffix(&[0])
-        .unwrap_or(bytes)
-        .split(|&b| b == 0)
-        .map(|part| String::from_utf8_lossy(part).into_owned())
-        .collect();
-    Some(parts)
+    if oversized {
+        Err(ArgvError::Oversized(parts))
+    } else {
+        Ok(parts)
+    }
 }
 
 /// Get the current working directory of a process.

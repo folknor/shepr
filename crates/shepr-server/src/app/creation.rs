@@ -23,6 +23,36 @@ pub(crate) fn resolve_new_terminal_cwd(
     }
 }
 
+#[derive(Debug)]
+pub(super) enum CreationFailure {
+    NoId,
+    Launch(std::io::Error),
+    Commit,
+}
+
+impl From<CreationFailure> for std::io::Error {
+    fn from(failure: CreationFailure) -> Self {
+        match failure {
+            CreationFailure::NoId => Self::other("workspace ID space exhausted"),
+            CreationFailure::Launch(error) => error,
+            CreationFailure::Commit => Self::other("the new workspace was refused by the session"),
+        }
+    }
+}
+
+// Only allocation failure rules out a fork. Even a launch error can follow
+// process handle acquisition or PTY actor startup after the child ran.
+fn launch_and_commit<P, R, O>(
+    prepared: Option<P>,
+    launch: impl FnOnce(&P) -> std::io::Result<R>,
+    commit: impl FnOnce(P) -> Option<O>,
+) -> Result<(O, R), CreationFailure> {
+    let prepared = prepared.ok_or(CreationFailure::NoId)?;
+    let runtime = launch(&prepared).map_err(CreationFailure::Launch)?;
+    let outcome = commit(prepared).ok_or(CreationFailure::Commit)?;
+    Ok((outcome, runtime))
+}
+
 impl App {
     pub(super) fn seed_cwd_from_workspace(
         &self,
@@ -116,6 +146,7 @@ impl App {
         geometry: SpawnGeometry,
     ) -> std::io::Result<super::actions::WorkspaceCreationOutcome> {
         self.create_workspace_with_agent(initial_cwd, geometry, None)
+            .map_err(Into::into)
     }
 
     pub(super) fn create_workspace_with_agent(
@@ -123,34 +154,31 @@ impl App {
         initial_cwd: &AbsolutePath,
         geometry: SpawnGeometry,
         agent: Option<(&str, Vec<String>)>,
-    ) -> std::io::Result<super::actions::WorkspaceCreationOutcome> {
+    ) -> Result<super::actions::WorkspaceCreationOutcome, CreationFailure> {
         let chrome = self.state.settings().chrome_in(geometry.area);
-        let prepared = self
-            .state
-            .prepare_workspace(initial_cwd)
-            .ok_or_else(|| std::io::Error::other("workspace ID space exhausted"))?;
-        let public_id = prepared.root_public_id();
-        let request = shepr_mux::pane::PaneLaunchRequest {
-            pane_id: prepared.root_pane(),
-            public_id,
-            geometry: chrome.sole_pane_spawn_geometry(geometry.cell),
-            cwd: initial_cwd,
-            kind: shepr_mux::pane::LaunchKind::Fresh,
-            presentation: shepr_mux::pane::LaunchPresentation::Live {
-                theme: self.state.host_terminal_theme(),
-                appearance: self.state.host_terminal_appearance(),
+        let presentation = shepr_mux::pane::LaunchPresentation::Live {
+            theme: self.state.host_terminal_theme(),
+            appearance: self.state.host_terminal_appearance(),
+        };
+        let (outcome, (runtime, public_id)) = launch_and_commit(
+            self.state.prepare_workspace(initial_cwd),
+            |prepared| {
+                let request = shepr_mux::pane::PaneLaunchRequest {
+                    pane_id: prepared.root_pane(),
+                    public_id: prepared.root_public_id(),
+                    geometry: chrome.sole_pane_spawn_geometry(geometry.cell),
+                    cwd: initial_cwd,
+                    kind: shepr_mux::pane::LaunchKind::Fresh,
+                    presentation,
+                };
+                let runtime = match agent {
+                    Some((program, args)) => self.pane_launcher.launch_agent(request, program, args),
+                    None => self.pane_launcher.launch(request),
+                }?;
+                Ok((runtime, request.public_id))
             },
-        };
-        let runtime = match agent {
-            Some((program, args)) => self.pane_launcher.launch_agent(request, program, args),
-            None => self.pane_launcher.launch(request),
-        }?;
-        let Some(outcome) = self.state.commit_workspace_creation(prepared, geometry) else {
-            drop(runtime);
-            return Err(std::io::Error::other(
-                "the new workspace was refused by the session",
-            ));
-        };
+            |prepared| self.state.commit_workspace_creation(prepared, geometry),
+        )?;
         self.install_runtime(outcome.root_pane, runtime);
         crate::logging::workspace_created(&outcome.workspace_id, public_id);
         Ok(outcome)
@@ -196,5 +224,34 @@ impl App {
             pane_count: ws.tree().len(),
             agent_status: agg_state,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creation_failure_tracks_whether_launch_was_attempted() {
+        let calls = std::cell::Cell::new(0);
+        let launch = |_: &()| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        };
+        assert!(matches!(
+            launch_and_commit(None, launch, |_| Some(())),
+            Err(CreationFailure::NoId)
+        ));
+        assert_eq!(calls.get(), 0);
+        assert!(matches!(
+            launch_and_commit(Some(()), launch, |_| None::<()>),
+            Err(CreationFailure::Commit)
+        ));
+        assert_eq!(calls.get(), 1);
+        let failed = |_: &()| Err::<(), _>(std::io::Error::other("launch"));
+        assert!(matches!(
+            launch_and_commit(Some(()), failed, |_| -> Option<()> { panic!("commit") }),
+            Err(CreationFailure::Launch(_))
+        ));
     }
 }

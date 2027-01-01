@@ -7,19 +7,22 @@ use crate::limits::{
     AGENT_PENDING_IDLE_CAP, AGENT_PENDING_IDLE_CONFIRMATIONS, STABLE_VISIBLE_SIGNAL_REFRESH,
 };
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub(super) struct PendingIdleConfirmation {
     started_at: Option<std::time::Instant>,
     matching_observations: u8,
 }
 
 impl PendingIdleConfirmation {
-    pub(super) fn active(&self) -> bool {
+    /// Keep scheduling rechecks until a verdict consumes the pending
+    /// observation, even if the cap elapsed between ticks.
+    pub(super) fn pending(&self) -> bool {
         self.started_at.is_some()
     }
 
-    pub(super) fn started_at(&self) -> Option<std::time::Instant> {
+    pub(super) fn active_at(&self, now: std::time::Instant) -> bool {
         self.started_at
+            .is_some_and(|start| now.saturating_duration_since(start) < AGENT_PENDING_IDLE_CAP)
     }
 
     pub(super) fn clear(&mut self) {
@@ -45,17 +48,9 @@ impl PendingIdleConfirmation {
             return false;
         }
 
-        let Some(started_at) = self.started_at else {
+        if !self.pending() {
             self.started_at = Some(now);
-            self.matching_observations = 1;
-            if self.matching_observations >= AGENT_PENDING_IDLE_CONFIRMATIONS {
-                self.clear();
-                return false;
-            }
-            return true;
-        };
-
-        if now.duration_since(started_at) >= AGENT_PENDING_IDLE_CAP {
+        } else if !self.active_at(now) {
             self.clear();
             return false;
         }
@@ -193,27 +188,6 @@ pub(super) fn decide_screen_detection_publish(
     }
 }
 
-/// Whether this tick's "no agent" report is held back. A resumed pane's detector
-/// starts out believing nothing runs, and its first screen read would report
-/// that (a differing state always publishes). For a fresh pane that report
-/// changes nothing. During resume the saved identity is a seed only.
-/// Delay the initial absence diagnostic while the command starts up.
-/// Expiry does not establish whether the agent accepted the session.
-pub(super) fn withhold_agent_absence(
-    agent: Option<Agent>,
-    hold_until: &mut Option<std::time::Instant>,
-    now: std::time::Instant,
-) -> bool {
-    let Some(until) = *hold_until else {
-        return false;
-    };
-    if agent.is_some() || now >= until {
-        *hold_until = None;
-        return false;
-    }
-    true
-}
-
 pub(super) fn detection_update_for_publish_with_osc(
     agent: Option<Agent>,
     content: &str,
@@ -230,7 +204,7 @@ pub(super) fn detection_update_for_publish_with_osc(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::limits::{AGENT_ABSENCE_STARTUP_HOLD, AGENT_PENDING_IDLE_RECHECK};
+    use crate::limits::AGENT_PENDING_IDLE_RECHECK;
 
     fn publish_state(state: AgentState) -> Detection {
         Detection::new(state, false)
@@ -266,38 +240,6 @@ mod tests {
             current_detection_content_seq: Some(DetectionSeq::for_test(current_seq)),
             last_screen_scan_detection_content_seq: Some(DetectionSeq::for_test(10)),
         }
-    }
-
-    #[test]
-    fn agent_absence_is_held_until_the_hold_expires() {
-        let now = std::time::Instant::now();
-        let mut hold = Some(now + AGENT_ABSENCE_STARTUP_HOLD);
-
-        assert!(withhold_agent_absence(None, &mut hold, now));
-        assert!(withhold_agent_absence(
-            None,
-            &mut hold,
-            now + AGENT_ABSENCE_STARTUP_HOLD - std::time::Duration::from_millis(1)
-        ));
-        assert!(!withhold_agent_absence(
-            None,
-            &mut hold,
-            now + AGENT_ABSENCE_STARTUP_HOLD
-        ));
-        assert_eq!(hold, None);
-        // Expired for good: a later absence is reported at once.
-        assert!(!withhold_agent_absence(None, &mut hold, now));
-    }
-
-    #[test]
-    fn identifying_an_agent_ends_the_absence_hold() {
-        let now = std::time::Instant::now();
-        let mut hold = Some(now + AGENT_ABSENCE_STARTUP_HOLD);
-
-        assert!(!withhold_agent_absence(Some(Agent::Codex), &mut hold, now));
-        assert_eq!(hold, None);
-        // The agent leaving again inside the original window is reported.
-        assert!(!withhold_agent_absence(None, &mut hold, now));
     }
 
     #[test]

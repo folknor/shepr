@@ -217,12 +217,6 @@ pub(crate) fn surface_grid_size(width: u16, height: u16) -> Option<usize> {
         .map(shepr_core::geometry::BoundedGridSize::cell_count)
 }
 
-/// Client geometry tests use this alias. CellPx enforces the limit.
-///
-/// The cap accepts unusually large display cells while rejecting geometry
-/// claims that would make pixel calculations unreasonable.
-pub const MAX_CELL_SIZE_PX: u32 = shepr_core::geometry::CellPx::MAX_DIMENSION;
-
 /// Default maximum nesting depth accepted by the positional codec.
 ///
 /// The depth leaves ample room for ordinary config and protocol values while

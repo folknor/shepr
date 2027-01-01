@@ -1122,7 +1122,7 @@ fn is_paste_resume_key(data: &[u8]) -> bool {
         .is_some_and(|key| {
             matches!(key.code, KeyCode::Char('c' | 'C'))
                 && key.modifiers.contains(KeyModifiers::CONTROL)
-                && key.kind == KeyEventKind::Press
+                && key.kind() == KeyEventKind::Press
         })
 }
 
@@ -2011,7 +2011,7 @@ mod tests {
         assert_eq!(consumed, 13);
         assert_eq!(key.code, KeyCode::Char('l'));
         assert_eq!(key.modifiers, KeyModifiers::SHIFT);
-        assert_eq!(key.kind, KeyEventKind::Release);
+        assert_eq!(key.kind(), KeyEventKind::Release);
         assert_eq!(key.shifted_codepoint, Some('L'));
     }
 
@@ -2492,7 +2492,7 @@ mod tests {
         assert_eq!(consumed, 8);
         assert_eq!(key.code, KeyCode::PageUp);
         assert_eq!(key.modifiers, KeyModifiers::empty());
-        assert_eq!(key.kind, KeyEventKind::Press);
+        assert_eq!(key.kind(), KeyEventKind::Press);
     }
 
     #[test]
@@ -2505,7 +2505,7 @@ mod tests {
         assert_eq!(consumed, 8);
         assert_eq!(key.code, KeyCode::PageDown);
         assert_eq!(key.modifiers, KeyModifiers::empty());
-        assert_eq!(key.kind, KeyEventKind::Release);
+        assert_eq!(key.kind(), KeyEventKind::Release);
     }
 
     #[test]
@@ -3953,7 +3953,7 @@ mod tests {
             panic!("expected a key");
         };
         assert_eq!(
-            key.generated_text.as_deref(),
+            key.generated_text(),
             Some("a".repeat(101).as_str())
         );
     }

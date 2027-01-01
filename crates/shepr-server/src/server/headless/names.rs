@@ -16,8 +16,6 @@ pub(super) struct Service {
 
 mod common;
 mod matching;
-mod profile;
-pub(crate) use profile::named_profile;
 use shepr_config::projects::Profiles;
 use shepr_protocol::names::*;
 #[derive(Hash, PartialEq, Eq, Clone)]

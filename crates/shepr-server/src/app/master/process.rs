@@ -3,7 +3,7 @@ use std::io;
 use std::process::Stdio;
 
 use serde_json::{Value, json};
-use shepr_api::schema::master::{Action, AgentLink, Event, LayoutTool};
+use shepr_api::schema::master::{Action, AgentLink, Event, LayoutTool, StartProfile};
 use shepr_core::env::{ChildEnv, EnvVar};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -187,7 +187,7 @@ Quiet preview is not proof of equal revisions. Never sync.
 "#;
 
 pub(super) fn child(location: &Location, program: impl AsRef<std::ffi::OsStr>) -> Command {
-    let mut command = Command::from(shepr_platform::child_command(program, &location.directory));
+    let mut command = Command::from(shepr_platform::child_command(program, location.paths.root()));
     command
         .kill_on_drop(true)
         .stdin(Stdio::null())
@@ -687,8 +687,8 @@ async fn response(
     ))
 }
 
-fn args(action: &Action) -> Vec<String> {
-    match action {
+fn args(action: &Action) -> io::Result<Vec<String>> {
+    Ok(match action {
         Action::Bz { .. }
         | Action::Deployment { .. }
         | Action::Publish { .. }
@@ -716,7 +716,6 @@ fn args(action: &Action) -> Vec<String> {
         ],
         Action::Start {
             profile,
-            resolved,
             agent,
             machine,
             project,
@@ -732,11 +731,16 @@ fn args(action: &Action) -> Vec<String> {
                 }
                 .into(),
             ];
-            if let Some(name) = profile {
-                args.push(format!("--profile={name}"));
+            if !valid_project_name(project) {
+                return Err(io::Error::other("Invalid project or unchecked profile"));
             }
-            if let Some(check) = resolved {
-                args.push(format!("--expected-profile={}", json!(check)));
+            match profile {
+                StartProfile::Unprofiled => {}
+                StartProfile::Reviewed(check) if !check.name.contains('/') => {
+                    args.push(format!("--profile={}", check.name));
+                    args.push(format!("--expected-profile={}", json!(check)));
+                }
+                _ => return Err(io::Error::other("Invalid project or unchecked profile")),
             }
             args.extend([machine.clone(), project.clone(), text.clone()]);
             args
@@ -754,7 +758,7 @@ fn args(action: &Action) -> Vec<String> {
             offer.clone(),
             text.clone(),
         ],
-    }
+    })
 }
 
 // Keep execution separate from the provider. Future non-drive actions
@@ -764,7 +768,7 @@ pub(super) async fn execute(
     mut action: Action,
     routes: &super::routes::Routes,
     progress: &watch::Sender<String>,
-    record: &std::path::Path,
+    record: &shepr_paths::DeployPaths,
 ) -> io::Result<Event> {
     const NOTICE: &str = "Plan changed. Review again. ";
     // Compare the survey without the previous card's notice.
@@ -866,21 +870,8 @@ async fn drive(
     action: Action,
     routes: &super::routes::Routes,
 ) -> io::Result<Event> {
-    if let Action::Start {
-        project,
-        profile,
-        resolved,
-        ..
-    } = &action
-        && (!valid_project_name(project)
-            || profile
-                .as_ref()
-                .is_some_and(|n| n.contains('/') || resolved.is_none()))
-    {
-        return Err(io::Error::other("Invalid project or unchecked profile"));
-    }
+    let mut request = args(&action)?;
     let executable = (location.drive)(location)?;
-    let mut request = args(&action);
     request.insert(
         if matches!(action, Action::Start { .. }) {
             request.len() - 3
@@ -980,6 +971,25 @@ async fn layout(location: &Location, tool: &LayoutTool) -> io::Result<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_flags_come_from_one_review() {
+        let mut row = json!({
+            "drive": "start", "machine": "desk", "project": "fern", "text": "review"
+        });
+        let flags = |row| args(&serde_json::from_value(row).expect("proposal"));
+        let plain = flags(row.clone()).expect("plain");
+        assert!(plain.iter().all(|arg| !arg.contains("profile=")));
+        row["profile"] = json!("light");
+        assert!(flags(row.clone()).is_err());
+        row["profile"] = json!({"name":"light","model":"selected"});
+        let reviewed = flags(row).expect("reviewed");
+        assert_eq!(reviewed[3], "--profile=light");
+        let settings = reviewed[4].strip_prefix("--expected-profile=").expect("review");
+        let settings: Value = serde_json::from_str(settings).expect("settings");
+        assert_eq!(settings["name"], "light");
+        assert_eq!(settings["model"], "selected");
+    }
 
     #[tokio::test]
     async fn interrupt_reaps_the_model_child_and_accepts_a_racing_exit() {

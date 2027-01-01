@@ -110,21 +110,27 @@ impl PendingPaneResizes {
     }
 }
 
+/// Layout can move ahead of the runtimes during a gesture. Flushing that
+/// wait can change only the cell pitch, leaving both area and grid intact.
+#[derive(Default)]
+pub(crate) struct GeometryChange {
+    pub(crate) recorded: bool,
+    pub(crate) panes: bool,
+}
+
 impl App {
     /// Records `geometry` as the area the workspace is laid out in and sizes
     /// its visible panes for it, now or once it has settled (`timing`). A
     /// workspace with no recorded geometry yet is always sized now, so a first
-    /// layout (spawn, restore, a first client) is never held back. Returns
-    /// whether the recorded geometry changed; false too when the workspace is
-    /// gone.
+    /// layout (spawn, restore, a first client) is never held back.
     pub(crate) fn apply_workspace_geometry(
         &mut self,
         workspace_id: &WorkspaceId,
         geometry: SpawnGeometry,
         timing: PaneResizeTiming,
-    ) -> bool {
+    ) -> GeometryChange {
         let Some(workspace) = self.state.workspace(workspace_id) else {
-            return false;
+            return GeometryChange::default();
         };
         let previous = workspace.spawn_geometry();
         self.state.record_workspace_geometry(workspace_id, geometry);
@@ -133,11 +139,12 @@ impl App {
             && let Some(pending) = self.pending_pane_resizes.workspaces.get(workspace_id)
             && pending.target == self.laid_out_pane_sizes(workspace_id)
         {
-            return false;
+            return GeometryChange::default();
         }
-        if timing != PaneResizeTiming::Settled || previous.is_none() {
-            self.resize_workspace_panes(workspace_id);
+        let panes = if timing != PaneResizeTiming::Settled || previous.is_none() {
+            let resized = self.resize_workspace_panes(workspace_id);
             self.pending_pane_resizes.settle(workspace_id);
+            resized
         } else {
             let target = self.laid_out_pane_sizes(workspace_id);
             if self.panes_out_of_size(&target) {
@@ -147,8 +154,12 @@ impl App {
                 // Back to the size the panes already have: nothing is owed.
                 self.pending_pane_resizes.settle(workspace_id);
             }
+            false
+        };
+        GeometryChange {
+            recorded: previous != Some(geometry),
+            panes,
         }
-        previous != Some(geometry)
     }
 
     /// When the earliest deferred pane resize comes due.

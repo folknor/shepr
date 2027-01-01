@@ -95,7 +95,7 @@ impl super::HeadlessServer {
             let (outcome, effects) = self.app.drive_start(params, profile, geometry);
             changed |= outcome.view_changed;
             if effects.workspace_membership_changed {
-                self.settle_workspace_creation();
+                self.settle_workspace_creation(None);
                 changed = true;
             }
             outcome.response

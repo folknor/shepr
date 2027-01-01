@@ -43,7 +43,6 @@ use shepr_protocol::{FrameData, ServerMessage};
 mod api_dispatcher;
 mod master;
 mod names;
-pub(crate) use names::named_profile;
 
 type Lane = Arc<tokio::sync::Mutex<()>>;
 
@@ -1377,12 +1376,10 @@ impl HeadlessServer {
                     self.clients.promote_to_foreground(client_id);
                     self.sync_host_theme_from_foreground();
                 }
-                // A second surface takes only workspaces nobody else
-                // views: a workspace with a controller keeps it, and one an
-                // earlier surface merely sized for itself, without viewing
-                // it, has no controller and goes to the newcomer that views
-                // it. Geometry queues recomputes for affected viewers; this
-                // new connection already owes its initial surface.
+                // Connect fills a vacant preference. A sole presenter can
+                // size a hidden workspace without reserving it. An existing
+                // preference survives connect even if its viewer moved away.
+                // The new connection already owes its initial surface.
                 self.claim_client_geometry(client_id, client_views::GeometryClaimReason::Connect);
             }
             ServerEvent::PasteRejected { client_id, size } => {

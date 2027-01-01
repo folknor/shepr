@@ -75,6 +75,41 @@ struct Thumb {
     max: Pixels,
 }
 
+fn preview(text: &str) -> String {
+    text.chars()
+        .take(crate::limits::MASTER_PREVIEW_CHARS)
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+impl super::Chat {
+    // The final reply can be arbitrarily far from the question. Stop at
+    // the first gap from the end: an earlier answer could be superseded.
+    // Hover never walks the whole turn over the connection.
+    fn reply_preview(&self, rows: std::ops::Range<usize>) -> String {
+        use super::Event;
+        for row in rows.rev() {
+            match self.event(row) {
+                Some(Event::Answer { text }) => {
+                    return self
+                        .answers
+                        .borrow_mut()
+                        .entry(row)
+                        .or_insert_with(|| super::super::markdown::parse(text))
+                        .preview();
+                }
+                Some(Event::Notice { text } | Event::DeployResult { text }) => return preview(text),
+                Some(_) => {}
+                None if self.nav.failed.contains_key(&row) => return self.nav.missing(row),
+                None => return "Reply preview not loaded".into(),
+            }
+        }
+        String::new()
+    }
+}
+
 impl Navigation {
     pub(super) fn preview_row(&self) -> Option<usize> {
         self.turns.get(self.rail.hover?).copied()
@@ -348,36 +383,13 @@ impl Navigation {
             let date = chat
                 .time(row)
                 .map_or_else(|| format!("Message {}", i + 1), |when| chat.zone.full(when));
-            let preview = |text: &str| {
-                text.chars()
-                    .take(crate::limits::MASTER_PREVIEW_CHARS)
-                    .collect::<String>()
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            };
             let question = if let Some(super::Event::Owner { text }) = chat.event(row) {
                 preview(text)
             } else {
-                "Loading...".to_owned()
+                self.missing(row)
             };
             let end = self.turns.get(i + 1).copied().unwrap_or(chat.end);
-            let reply = (row + 1..end.min(row + 32))
-                .rev()
-                .find_map(|r| match chat.event(r) {
-                    Some(super::Event::Answer { text }) => Some(
-                        chat.answers
-                            .borrow_mut()
-                            .entry(r)
-                            .or_insert_with(|| super::super::markdown::parse(text))
-                            .preview(),
-                    ),
-                    Some(super::Event::Notice { text } | super::Event::DeployResult { text }) => {
-                        Some(preview(text))
-                    }
-                    _ => None,
-                })
-                .unwrap_or_default();
+            let reply = chat.reply_preview(row + 1..end);
             let bounds = self.list.viewport_bounds();
             let top =
                 (scale.y(i) - bounds.top() - px(40.)).clamp(px(0.), bounds.size.height - px(96.));
@@ -410,6 +422,21 @@ impl Navigation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn long_turn_uses_the_tail_and_never_skips_a_gap() {
+        use super::super::{Chat, Event};
+        let mut chat = Chat {
+            end: 100,
+            events: vec![Event::Notice { text: "done".into() }],
+            ..Chat::default()
+        };
+        assert_eq!(chat.reply_preview(1..100), "done");
+        assert_eq!(chat.reply_preview(1..99), "Reply preview not loaded");
+        chat.events = vec![Event::Continued];
+        assert_eq!(chat.reply_preview(99..100), "");
+        assert_eq!(chat.reply_preview(1..100), "Reply preview not loaded");
+    }
+
     #[test]
     fn dense_turns_share_ticks_but_keep_their_positions() {
         let bounds = Bounds::new(point(px(100.), px(22.)), size(px(1000.), px(564.)));

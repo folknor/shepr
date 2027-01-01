@@ -7,10 +7,10 @@
 //! listener leaves a server nobody can reach. A peer whose first byte is
 //! already there goes straight to its kind's admission. A silent one takes a
 //! slot of a separate, small classification admission and waits for its byte
-//! on its own thread. Over that, it goes to the refuser, which waits a short
-//! bound for the byte and then tries the kind's admission once, so saturated
-//! classification never refuses a peer whose own kind has room. Refusals are
-//! spoken in the kind's language and name the limit that was reached.
+//! on its own thread. It holds that slot until admitted or done refusing.
+//! Overflow goes to the refuser, which waits a short bound for the byte and
+//! tries admission once. If the queue is full, only a known API peer gets a
+//! best-effort refusal. The listener never waits for a peer to read it.
 
 use std::io;
 use std::os::fd::AsRawFd;
@@ -25,7 +25,7 @@ use shepr_platform::ipc::{
 };
 use tracing::debug;
 
-use super::api_service::{handle_connection, reject_busy_connection, send_busy_refusal};
+use super::api_service::{handle_connection, reject_busy_connection, try_send_busy_refusal};
 use super::client_protocol::{
     ClientGate, ClientProtocolHandler, ConnectionAdmission, ConnectionSlot, refuse_client,
 };
@@ -143,9 +143,14 @@ impl Dispatch {
 
     fn classify_and_serve(&self, stream: LocalStream, accepted: Instant, slot: ConnectionSlot) {
         let first = peek_first_byte(&stream, accepted + INITIAL_REQUEST_TIMEOUT);
-        drop(slot);
         if let Ok(FirstByte::Byte(byte)) = first {
-            self.serve(stream, accepted, self.admit(kind(byte)));
+            let service = self.admit(kind(byte));
+            // Only an admitted service owns a replacement slot. Keep counting
+            // this worker through an inline refusal, including its reads and writes.
+            if matches!(service, Service::Api(_) | Service::Client(..)) {
+                drop(slot);
+            }
+            self.serve(stream, accepted, service);
         }
     }
 
@@ -216,7 +221,7 @@ fn hand_off(
         None => pending,
     };
     if matches!(pending.kind, Some(Kind::Api)) {
-        send_busy_refusal(pending.stream, None, api_admission);
+        try_send_busy_refusal(pending.stream, api_admission);
     }
 }
 
@@ -609,6 +614,29 @@ mod tests {
         let (_peer, stream) = LocalStream::pair().expect("pair");
         dispatch.classify_and_serve(stream, Instant::now() - INITIAL_REQUEST_TIMEOUT, slot);
         assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_delayed_client_keeps_its_classifier_until_refusal_finishes() {
+        let dispatch = dispatch();
+        let _received = open_gate(&dispatch);
+        let _full = hold(&dispatch.client, MAX_ACTIVE_CLIENT_CONNECTIONS);
+        let classifiers = connection_admission(1);
+        let slot = classifiers.try_acquire().expect("classifier");
+        let (mut peer, stream) = LocalStream::pair().expect("pair");
+        let worker = std::thread::spawn(move || {
+            dispatch.classify_and_serve(stream, Instant::now(), slot);
+        });
+        peer.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("deadline");
+        peer.write_all(&local_preamble()).expect("delayed preamble");
+        // The server has classified this connection and is waiting for hello.
+        read_preamble(&mut peer).expect("server identity");
+        assert_eq!(classifiers.active_count(), 1);
+        assert!(classifiers.try_acquire().is_err());
+        drop(peer);
+        worker.join().expect("refusal");
+        assert_eq!(classifiers.active_count(), 0);
     }
 
     #[test]

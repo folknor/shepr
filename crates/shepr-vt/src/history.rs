@@ -42,12 +42,7 @@ impl HistoryCapacity {
         if lines == self.lines {
             return;
         }
-        let queued_events = effects.queued_len();
-        term.set_options(term_config(lines.get()));
-        // `set_options` synchronously announces the current title. No child
-        // event can arrive during this exclusive terminal mutation, so remove
-        // only the synthetic tail event before updating the shared limit.
-        effects.truncate_queue(queued_events);
+        effects.preserve_title(|| term.set_options(term_config(lines.get())));
         self.lines = lines;
     }
 

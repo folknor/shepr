@@ -322,6 +322,15 @@ impl<'a> PaneProgram<'a> {
 }
 
 impl PaneLauncher {
+    /// Expose only the fixed setup stage to drive. The backend can fail
+    /// acquiring the process handle after fork even at the pty_spawn stage.
+    pub fn failure_stage(error: &std::io::Error) -> &'static str {
+        error
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<PtySetupFailure>())
+            .map_or("pane_launch", |failure| failure.stage)
+    }
+
     pub fn new(
         handles: PaneSpawnHandles,
         shell: PaneShellConfig<'_>,
@@ -431,6 +440,8 @@ impl PaneLauncher {
         // and a later `resize` to the same size is a no-op.
         let rows = geometry.rows();
         let cols = geometry.cols();
+        // The prepared command selects the direct agent or its launcher.
+        // The inherited command still names the shell. Never log arguments.
         crate::pane::logging::pane_spawn_started(
             pane_id,
             rows,
@@ -559,6 +570,17 @@ impl PaneLauncher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launcher_diagnostics_keep_only_the_stage_and_kind_for_drive() {
+        let error = PtySetupFailure {
+            stage: "pty_actor_spawn",
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "private"),
+        }
+        .into_io_error();
+        assert_eq!(PaneLauncher::failure_stage(&error), "pty_actor_spawn");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    }
 
     #[test]
     fn only_the_fresh_shell_can_leave_the_requested_directory() {

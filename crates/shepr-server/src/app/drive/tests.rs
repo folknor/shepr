@@ -252,6 +252,43 @@ async fn codex_binds_only_on_exact_launch_from_original_process_and_thread() {
 }
 
 #[tokio::test]
+async fn another_dev_thread_retires_the_offer_but_wait_keeps_the_exact_receipt() {
+    let _env = IsolatedEnv::new();
+    let mut app = App::new(&shepr_config::ServerConfig::default());
+    let workspace = shepr_mux::workspace::Workspace::test_new("drive");
+    let pane = workspace.tree().root();
+    app.state.test_set_workspaces(vec![workspace]);
+    let public = app.state.pane(pane).expect("pane").public_id().to_string();
+    let runtime = shepr_mux::pane::PaneRuntime::test_with_screen_bytes(80, 24, b"");
+    let (mut record, mut evidence, mut view) = launch(Agent::Codex);
+    record.runtime = runtime.generation();
+    evidence.observation.runtime = record.runtime;
+    view.owner = Some(evidence.observation);
+    app.insert_test_runtime(pane, runtime);
+    let id = record.launch.as_ref().expect("launch").origin.clone();
+    record
+        .observe(turn(Agent::Codex, 1, pending(&record)), &evidence, &view)
+        .expect("bind");
+    assert!(
+        record
+            .current(&view)
+            .and_then(|c| c.available(&view))
+            .is_some()
+    );
+    let mut other = turn(Agent::Codex, 2, None);
+    other.session = OTHER.into();
+    assert!(record.observe(other, &evidence, &view).is_err());
+    assert!(record.current(&view).is_none());
+    app.drive.0.insert(pane, record);
+    let ResponseResult::Drive(status) = app.drive_read(&public).expect("read") else {
+        panic!("drive")
+    };
+    assert!(status.origin.is_none() && status.offer.is_none());
+    assert_eq!(status.submission, Some(id));
+    assert_eq!(status.acceptance, Acceptance::Accepted);
+}
+
+#[tokio::test]
 async fn a_return_does_not_revive_an_offer_or_admit_a_delayed_older_turn() {
     let (mut r, e, mut view) = launch(Agent::Claude);
     let first = turn(Agent::Claude, 10, None);
@@ -398,24 +435,50 @@ async fn drive_observe_needs_attribution_even_for_an_exact_launch_receipt() {
 
 #[test]
 fn failed_launch_keeps_the_submission_for_wait() {
-    let mut app = App::new(&shepr_config::ServerConfig::default());
-    let workspace = shepr_mux::workspace::Workspace::test_new("drive");
-    let pane = workspace.tree().root();
-    app.state.test_set_workspaces(vec![workspace]);
-    let public = app.state.pane(pane).expect("pane").public_id().to_string();
-    let (record, _, _) = launch(Agent::Claude);
-    app.drive.0.insert(pane, record);
-    app.state.record_pane_start_failure(
-        pane,
-        shepr_mux::terminal::PaneStartFailure::launch_unobservable(&std::io::Error::other(
-            "launch",
-        )),
-    );
-    let ResponseResult::Drive(status) = app.drive_read(&public).expect("read") else {
-        panic!("drive")
-    };
-    assert_eq!(status.launch, DriveLaunch::Failed);
-    assert!(status.submission.is_some() && status.submission == status.origin);
+    use shepr_mux::pane::{LaunchKind, LaunchOutcome, LaunchSettlement};
+    let cause = std::io::Error::from(std::io::ErrorKind::NotFound);
+    for (outcome, transport, refused) in [
+        (
+            LaunchOutcome::Unconfirmed(std::io::Error::other("missing handshake")),
+            DriveTransport::LaunchUnconfirmed,
+            false,
+        ),
+        (
+            LaunchOutcome::Failed(PaneStartFailure::shell_start_failed(&cause)),
+            DriveTransport::LaunchExec { errno: None },
+            true,
+        ),
+        (
+            LaunchOutcome::Failed(PaneStartFailure::directory_unreadable("/".into(), &cause)),
+            DriveTransport::LaunchDirectory { errno: None },
+            true,
+        ),
+    ] {
+        let mut app = App::new(&shepr_config::ServerConfig::default());
+        let workspace = shepr_mux::workspace::Workspace::test_new("drive");
+        let pane = workspace.tree().root();
+        app.state.test_set_workspaces(vec![workspace]);
+        let public = app.state.pane(pane).expect("pane").public_id().to_string();
+        app.insert_idle_test_runtime(pane);
+        let (mut record, _, _) = launch(Agent::Claude);
+        record.runtime = app.test_runtime(pane).generation();
+        app.drive.0.insert(pane, record);
+        assert!(app.handle_pane_launch_settled(
+            pane,
+            LaunchSettlement {
+                kind: LaunchKind::Fresh,
+                outcome,
+            },
+        ));
+        let ResponseResult::Drive(status) = app.drive_read(&public).expect("read") else {
+            panic!("drive")
+        };
+        assert_eq!(status.launch, DriveLaunch::Failed);
+        assert!(status.submission.is_some() && status.submission == status.origin);
+        assert_eq!(status.transport, Some(transport));
+        assert_eq!(status.launch_refused, refused);
+        assert_eq!(status.acceptance, Acceptance::Unknown);
+    }
     assert!(Prompt::new(" ").is_err());
     assert!(Prompt::new("nul\0").is_err());
 }

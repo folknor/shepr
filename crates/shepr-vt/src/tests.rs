@@ -1960,6 +1960,24 @@ fn a_long_title_is_dropped_before_alacritty_keeps_or_stacks_it() {
 }
 
 #[test]
+fn repeated_title_restores_survive_replay_and_resize() {
+    let mut terminal = Terminal::new(
+        shepr_core::geometry::PaneGeometry::cells_only(20, 3),
+        shepr_core::scrollback::ScrollbackBudget::new(100),
+    );
+    let title = "x".repeat(MAX_TITLE_BYTES);
+    terminal.write(format!("\x1b]2;{title}\x07\x1b[?2026h").as_bytes());
+    drop(terminal.take_effects());
+    terminal.write(&b"\x1b[22t\x1b[23t".repeat(1024));
+    terminal.write(b"\x1b[?2026l");
+    terminal.resize(shepr_core::geometry::PaneGeometry::cells_only(30, 5));
+    assert_eq!(
+        terminal.take_effects().title_update,
+        Some(TitleUpdate::Set(title))
+    );
+}
+
+#[test]
 fn titles_follow_the_parser_title_stack_and_ris() {
     let mut terminal = Terminal::new(
         shepr_core::geometry::PaneGeometry::cells_only(20, 3),

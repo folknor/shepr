@@ -435,7 +435,7 @@ async fn pane_focus_replaces_a_diverged_client_shell_projection() {
     // the controller.
     let _ = server.claim_shell_workspace_geometry(ClientId::test_new(9));
     assert_eq!(
-        server.clients.geometry_controller(&second_workspace_id),
+        server.clients.geometry_preference(&second_workspace_id),
         Some(ClientId::test_new(9))
     );
     server.render_now();
@@ -595,7 +595,7 @@ async fn pane_death_reconciles_each_client_view_and_focus() {
         "focus gain was duplicated"
     );
     assert_eq!(
-        server.clients.geometry_controller(&second_workspace_id),
+        server.clients.geometry_preference(&second_workspace_id),
         Some(ClientId::test_new(71))
     );
     let before_resize = server.app.test_runtime(second_pane).current_size();

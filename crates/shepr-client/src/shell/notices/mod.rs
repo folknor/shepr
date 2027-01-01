@@ -2,34 +2,66 @@
 
 use crate::endpoint::ClientEndpointId;
 use crate::limits::{ENDPOINT_NOTICE_TIMEOUT, MAX_AUTOMATIC_NOTICE_BODY_ROWS};
-use shepr_protocol::command::CommandKind;
+use shepr_protocol::BootId;
+use shepr_protocol::command::{CommandKind, EndpointError};
 use std::collections::{HashSet, VecDeque};
 
 pub(in crate::shell) mod cards;
 pub(in crate::shell) mod machine_diagnostics;
 pub(in crate::shell) mod transient_error;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(in crate::shell) enum ClientEndpointNoticeKind {
-    Rejected,
-    Timeout,
-    Unavailable,
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(in crate::shell) struct CommandKey {
+    pub(in crate::shell) endpoint: ClientEndpointId,
+    pub(in crate::shell) boot: BootId,
+    pub(in crate::shell) command: CommandKind,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(in crate::shell) enum NoticeCode {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::shell) enum CommandFailure {
+    Timeout,
+    Interrupted,
+    Server(EndpointError),
+}
+
+/// Local editor and reader refusals have no protocol payload measurement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::shell) enum TextRefusal {
+    Stalled,
+    TooLarge,
+    SearchLimit,
+    EditorFull { max: usize },
+    EditorRoom { bytes: usize, used: usize, max: usize },
+}
+
+impl TextRefusal {
+    pub(in crate::shell) fn message(self) -> String {
+        match self {
+            Self::Stalled => "A paste has not finished. It and all input after it are dropped. \
+                Press Ctrl+C to type again, or paste again.".to_owned(),
+            Self::TooLarge => "The paste is over shepr's 16 MiB limit. Nothing was pasted.".to_owned(),
+            Self::SearchLimit => "Search exceeds the text limit".to_owned(),
+            Self::EditorFull { max } => format!("The text exceeds the {max} byte limit"),
+            Self::EditorRoom { bytes, used, max } => format!(
+                "{bytes} bytes do not fit here. The limit is {max} bytes, and {used} are in use"
+            ),
+        }
+    }
+}
+
+/// Equality compares causes, never the wording chosen for the card. Free text
+/// belongs here only where the source itself supplies variable detail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::shell) enum NoticeCause {
+    Boot(ClientEndpointId, BootId, BootNoticeCode),
+    Command(CommandKey, CommandFailure),
+    Diagnostic(ClientEndpointId),
+    Endpoint(cards::EndpointNotice),
+    Server(ClientEndpointId, shepr_protocol::NoticeKind),
     SelectionEmpty,
-    CopyUnassisted,
-    PasteRejected,
-    Server,
-    Cancelled,
-    Command(CommandKind),
-    Boot(BootNoticeCode),
-    PaneInputDropped,
-    OversizedSurface,
-    SizeLimit,
-    MachineDiagnostic,
-    EndpointUnavailable,
+    CopyUnassisted(String),
+    PasteRejected(TextRefusal),
+    PendingLimit,
 }
 
 /// The cards an endpoint's snapshot carries for its whole server boot. Only these queue
@@ -45,52 +77,49 @@ pub(in crate::shell) enum BootNoticeCode {
     SessionSavesBlockedOnBackup,
 }
 
-#[derive(Clone, Copy)]
-enum Deduplication {
-    None,
-    VisibleBody,
-    UntilSuccess,
-}
+impl NoticeCause {
+    fn automatic_body_row_limit(&self) -> Option<usize> {
+        (!matches!(self, Self::Diagnostic(_))).then_some(MAX_AUTOMATIC_NOTICE_BODY_ROWS)
+    }
 
-impl NoticeCode {
-    fn deduplication(self, kind: ClientEndpointNoticeKind) -> Deduplication {
-        match (self, kind) {
-            (Self::Command(_), ClientEndpointNoticeKind::Timeout) => Deduplication::UntilSuccess,
-            (_, ClientEndpointNoticeKind::Rejected | ClientEndpointNoticeKind::Unavailable) => {
-                Deduplication::VisibleBody
-            }
-            _ => Deduplication::None,
+    fn warning(&self) -> bool {
+        matches!(
+            self,
+            Self::Diagnostic(_)
+                | Self::Endpoint(_)
+                | Self::CopyUnassisted(_)
+                | Self::Command(
+                    _,
+                    CommandFailure::Timeout
+                        | CommandFailure::Interrupted
+                        | CommandFailure::Server(EndpointError::ShuttingDown)
+                )
+        )
+    }
+
+    #[cfg(test)]
+    pub(in crate::shell) fn boot_id(&self) -> Option<BootId> {
+        match self {
+            Self::Boot(_, boot, _) => Some(boot.clone()),
+            Self::Command(key, _) => Some(key.boot.clone()),
+            _ => None,
         }
     }
-
-    fn automatic_body_row_limit(self) -> Option<usize> {
-        (self != Self::MachineDiagnostic).then_some(MAX_AUTOMATIC_NOTICE_BODY_ROWS)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(in crate::shell) struct ClientEndpointNoticeKey {
-    /// Machine notices can share a boot id and code across hosts, so endpoint
-    /// identity is kept as a typed part of the key.
-    endpoint_id: Option<ClientEndpointId>,
-    /// The server boot the notice is about; `None` for a notice no server
-    /// boot raised (no snapshot yet, or a configured machine's diagnostic).
-    pub(in crate::shell) boot_id: Option<shepr_protocol::BootId>,
-    pub(in crate::shell) kind: ClientEndpointNoticeKind,
-    pub(in crate::shell) code: NoticeCode,
 }
 
 pub(in crate::shell) struct ClientVisibleEndpointNotice {
-    pub(in crate::shell) key: ClientEndpointNoticeKey,
+    pub(in crate::shell) key: NoticeCause,
     pub(in crate::shell) title: String,
     pub(in crate::shell) body: String,
+    // Byte offset at a grapheme boundary. A resize keeps this text in view.
+    scroll: usize,
 }
 
 #[derive(Default)]
 pub(in crate::shell) struct Notices {
-    timeout_seen: HashSet<ClientEndpointNoticeKey>,
+    timeout_seen: HashSet<CommandKey>,
     visible: Option<ClientVisibleEndpointNotice>,
-    boot_seen: HashSet<ClientEndpointNoticeKey>,
+    boot_seen: HashSet<(ClientEndpointId, BootId, BootNoticeCode)>,
     boot_queue: VecDeque<ClientVisibleEndpointNotice>,
     pub(in crate::shell) revision: u64,
     drawn_until: Option<std::time::Instant>,
@@ -100,80 +129,59 @@ impl Notices {
     pub(in crate::shell) fn visible(&self) -> Option<&ClientVisibleEndpointNotice> {
         self.visible.as_ref()
     }
-    pub(in crate::shell) fn command_succeeded(
-        &mut self,
-        boot_id: &shepr_protocol::BootId,
-        command: CommandKind,
-    ) {
-        self.timeout_seen.remove(&ClientEndpointNoticeKey {
-            endpoint_id: None,
-            boot_id: Some(boot_id.clone()),
-            kind: ClientEndpointNoticeKind::Timeout,
-            code: NoticeCode::Command(command),
-        });
+    pub(in crate::shell) fn command_succeeded(&mut self, key: &CommandKey) {
+        self.timeout_seen.remove(key);
     }
+
+    fn showing_boot(&self) -> bool {
+        matches!(self.visible().map(|card| &card.key), Some(NoticeCause::Boot(..)))
+    }
+
     pub(in crate::shell) fn reset_endpoint(&mut self) {
         self.timeout_seen.clear();
-        if !self
-            .visible
-            .as_ref()
-            .is_some_and(|notice| self.boot_seen.contains(&notice.key))
-        {
+        if !self.showing_boot() {
             self.advance();
         }
     }
-    fn open_diagnostic(&mut self, notice: ClientVisibleEndpointNotice) -> bool {
-        if self.visible.as_ref().is_none_or(|current| {
-            current.key.endpoint_id == notice.key.endpoint_id && current.key.code == notice.key.code
-        }) {
-            self.revision = self.revision.wrapping_add(1);
-            self.drawn_until = None;
-            self.visible = Some(notice);
-            true
-        } else {
-            false
-        }
-    }
+
     pub(in crate::shell) fn push(
         &mut self,
-        boot_id: Option<shepr_protocol::BootId>,
-        kind: ClientEndpointNoticeKind,
-        code: NoticeCode,
+        key: NoticeCause,
         title: impl Into<String>,
         body: impl Into<String>,
     ) -> bool {
-        let key = ClientEndpointNoticeKey {
-            endpoint_id: None,
-            boot_id,
-            kind,
-            code,
-        };
-        let body = body.into();
-        // Code selects the duplicate policy; a repeated visible notice never extends its
-        // lifetime, while a timeout stays suppressed until that command later succeeds.
-        match code.deduplication(kind) {
-            Deduplication::VisibleBody => {
-                if self
-                    .visible
-                    .as_ref()
-                    .is_some_and(|notice| notice.key == key && notice.body == body)
-                {
+        let current = self.visible().map(|card| &card.key);
+        match &key {
+            NoticeCause::Diagnostic(_) => {
+                // An explicit click can reopen this machine's diagnostic.
+                if current.is_some_and(|shown| shown != &key) {
                     return false;
                 }
             }
-            Deduplication::UntilSuccess => {
-                if !self.timeout_seen.insert(key.clone()) {
+            NoticeCause::Command(command, CommandFailure::Timeout) => {
+                if !self.timeout_seen.insert(command.clone()) {
                     return false;
                 }
             }
-            Deduplication::None => {}
+            NoticeCause::Boot(endpoint, boot, code) => {
+                if !self.boot_seen.insert((endpoint.clone(), boot.clone(), *code)) {
+                    return false;
+                }
+                self.boot_queue.push_back(ClientVisibleEndpointNotice {
+                    key,
+                    title: title.into(),
+                    body: body.into(),
+                    scroll: 0,
+                });
+                if self.visible.is_none() {
+                    self.advance();
+                }
+                return true;
+            }
+            _ if current == Some(&key) => return false,
+            _ => {}
         }
-        // A matching notice can return after the previous card was dismissed. Its next draw
-        // starts a fresh lifetime instead of inheriting the hidden card's deadline.
-        if self
-            .visible
-            .as_ref()
-            .is_some_and(|notice| self.boot_seen.contains(&notice.key))
+        if self.showing_boot()
             && let Some(notice) = self.visible.take()
         {
             self.boot_queue.push_front(notice);
@@ -183,10 +191,12 @@ impl Notices {
         self.visible = Some(ClientVisibleEndpointNotice {
             key,
             title: title.into(),
-            body,
+            body: body.into(),
+            scroll: 0,
         });
         true
     }
+
     /// Queues `endpoint_id`'s boot card, titled after `label`, the name the
     /// client shows for that endpoint.
     pub(in crate::shell) fn queue_boot(
@@ -198,25 +208,65 @@ impl Notices {
         title: &str,
         body: String,
     ) -> bool {
-        let key = ClientEndpointNoticeKey {
-            endpoint_id: Some(endpoint_id.clone()),
-            boot_id: Some(boot_id.clone()),
-            kind: ClientEndpointNoticeKind::Rejected,
-            code: NoticeCode::Boot(code),
-        };
-        if !self.boot_seen.insert(key.clone()) {
+        self.push(
+            NoticeCause::Boot(endpoint_id.clone(), boot_id.clone(), code),
+            format!("{label}: {title}"),
+            body,
+        )
+    }
+
+    pub(in crate::shell) fn dismiss_if_current(&mut self, revision: u64) -> bool {
+        if revision != self.revision || self.visible.is_none() {
             return false;
         }
-        self.boot_queue.push_back(ClientVisibleEndpointNotice {
-            key,
-            title: format!("{label}: {title}"),
-            body,
-        });
-        if self.visible.is_none() {
-            self.advance();
-        }
+        self.advance();
         true
     }
+
+    /// Page from the displayed card only. A scroll buys reading time.
+    pub(in crate::shell) fn scroll(
+        &mut self,
+        revision: u64,
+        rect: ratatui::layout::Rect,
+        down: bool,
+    ) -> bool {
+        if self.revision != revision {
+            return false;
+        }
+        let Some(card) = self.visible.as_mut() else {
+            return false;
+        };
+        let rows = usize::from(rect.height.saturating_sub(3));
+        if rows == 0 || rect.width < cards::READABLE_WIDTH {
+            return false;
+        }
+        // Keep one row for context where there is room. Only move down
+        // if at least one row is still hidden below the displayed page.
+        let step = (rows - 1).max(1);
+        let next = if down {
+            let body = &card.body[card.scroll..];
+            let mut lines = cards::body_rows(body, rect.width);
+            let bytes = lines.by_ref().take(step).map(str::len).sum::<usize>();
+            if lines.nth(rows - step).is_none() {
+                return false;
+            }
+            card.scroll + bytes
+        } else {
+            let before = &card.body[..card.scroll];
+            let count = cards::body_rows(before, rect.width).count();
+            cards::body_rows(before, rect.width)
+                .take(count.saturating_sub(step))
+                .map(str::len)
+                .sum()
+        };
+        if next == card.scroll {
+            return false;
+        }
+        card.scroll = next;
+        self.drawn_until = None;
+        true
+    }
+
     /// Starts the lifetime of the endpoint notice card, once per distinct notice, when a
     /// compose first draws it.
     pub(in crate::shell) fn drawn(&mut self, now: std::time::Instant) {
@@ -239,7 +289,7 @@ impl Notices {
     }
 
     /// Retire the visible card and show the next queued boot card, if any.
-    pub(in crate::shell) fn advance(&mut self) {
+    fn advance(&mut self) {
         self.visible = self.boot_queue.pop_front();
         self.revision = self.revision.wrapping_add(1);
         self.drawn_until = None;
@@ -250,10 +300,8 @@ impl Notices {
         self.drawn_until
     }
     #[cfg(test)]
-    pub(in crate::shell) fn timeout_suppressed(&self, code: NoticeCode) -> bool {
-        self.timeout_seen
-            .iter()
-            .any(|key| key.kind == ClientEndpointNoticeKind::Timeout && key.code == code)
+    pub(in crate::shell) fn timeout_suppressed(&self, command: CommandKind) -> bool {
+        self.timeout_seen.iter().any(|key| key.command == command)
     }
     #[cfg(test)]
     pub(in crate::shell) fn queued(&self) -> usize {
@@ -284,19 +332,26 @@ mod tests {
 
     fn push_rejected(notices: &mut Notices, title: &str, body: &str) -> bool {
         notices.push(
-            Some(boot("boot")),
-            ClientEndpointNoticeKind::Rejected,
-            NoticeCode::Server,
+            NoticeCause::Endpoint(cards::EndpointNotice::new(
+                ClientEndpointId::Local,
+                cards::EndpointNoticeKind::StatusFailure(body.to_owned()),
+            )),
             title,
             body,
         )
     }
 
+    fn command_key(boot_id: &str, command: CommandKind) -> CommandKey {
+        CommandKey {
+            endpoint: ClientEndpointId::Local,
+            boot: boot(boot_id),
+            command,
+        }
+    }
+
     fn push_timeout(notices: &mut Notices, boot_id: &str, command: CommandKind) -> bool {
         notices.push(
-            Some(boot(boot_id)),
-            ClientEndpointNoticeKind::Timeout,
-            NoticeCode::Command(command),
+            NoticeCause::Command(command_key(boot_id, command), CommandFailure::Timeout),
             "Server timed out",
             "no answer",
         )
@@ -330,17 +385,10 @@ mod tests {
     }
 
     #[test]
-    fn a_notice_without_a_duplicate_policy_shows_every_time() {
+    fn wording_does_not_change_a_notices_identity() {
         let mut notices = Notices::default();
-        for _ in 0..2 {
-            assert!(notices.push(
-                None,
-                ClientEndpointNoticeKind::Timeout,
-                NoticeCode::Server,
-                "Server timed out",
-                "no answer",
-            ));
-        }
+        assert!(notices.push(NoticeCause::SelectionEmpty, "title", "first"));
+        assert!(!notices.push(NoticeCause::SelectionEmpty, "changed", "second"));
     }
 
     #[test]
@@ -351,7 +399,7 @@ mod tests {
         notices.advance();
         // Suppressed even with no card on screen.
         assert!(!push_timeout(&mut notices, "boot", rename));
-        assert!(notices.timeout_suppressed(NoticeCode::Command(rename)));
+        assert!(notices.timeout_suppressed(rename));
         // Another command, or the same one on another boot, is a different notice.
         assert!(push_timeout(
             &mut notices,
@@ -360,9 +408,9 @@ mod tests {
         ));
         assert!(push_timeout(&mut notices, "other-boot", rename));
         // Success on another boot leaves this boot's suppression in place.
-        notices.command_succeeded(&boot("other-boot"), rename);
+        notices.command_succeeded(&command_key("other-boot", rename));
         assert!(!push_timeout(&mut notices, "boot", rename));
-        notices.command_succeeded(&boot("boot"), rename);
+        notices.command_succeeded(&command_key("boot", rename));
         assert!(push_timeout(&mut notices, "boot", rename));
     }
 
@@ -373,7 +421,7 @@ mod tests {
         assert!(push_timeout(&mut notices, "boot", rename));
         notices.reset_endpoint();
         assert!(notices.visible().is_none());
-        assert!(!notices.timeout_suppressed(NoticeCode::Command(rename)));
+        assert!(!notices.timeout_suppressed(rename));
         assert!(push_timeout(&mut notices, "boot", rename));
 
         // A boot card belongs to its server boot, not to the presentation: it stays.

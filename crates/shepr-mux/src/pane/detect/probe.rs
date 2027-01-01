@@ -1,6 +1,5 @@
 use super::schedule::{ProbeFinding, ProbeScheduleDecision};
 use super::state::{DetectorState, TickContext};
-use crate::limits::AGENT_STARTUP_GRACE_WINDOW;
 use crate::pane::{OwnerObservation, owner::ProbeResult};
 use shepr_agent::Agent;
 use shepr_detect::Detection;
@@ -40,11 +39,9 @@ impl DetectorState {
         }
         self.tenure = observation.tenure;
         self.agent = agent;
-        self.pending_idle.clear();
+        self.holds.process_changed(agent, tick.now);
         self.last_screen_scan_detection_content_seq = None;
         self.last_screen_detection = None;
-        self.agent_absence_hold_until = None;
-        self.agent_startup_grace_until = agent.map(|_| tick.now + AGENT_STARTUP_GRACE_WINDOW);
         self.last_published = self.last_published.map(|_| Detection::Unknown);
         self.last_visible_signal_refresh = None;
         Some(AgentProcessChange {

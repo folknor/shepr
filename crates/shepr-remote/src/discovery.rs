@@ -190,7 +190,13 @@ impl DiscoveryProgress {
         &mut self,
         steps: &mut impl DiscoverySteps,
     ) -> io::Result<RemoteExecutable> {
-        let result = self.run_remaining(steps);
+        let result = self
+            .select(
+                steps,
+                |steps, candidate| Ok(steps.matches(candidate)?.then_some(())),
+                shepr_launch::guidance::remote_install_not_ready,
+            )
+            .map(|(candidate, ())| candidate);
         if let Err(error) = &result
             && !failure_evidence(error).preserves_discovery()
         {
@@ -199,16 +205,24 @@ impl DiscoveryProgress {
         result
     }
 
-    fn run_remaining(&mut self, steps: &mut impl DiscoverySteps) -> io::Result<RemoteExecutable> {
+    /// A successful probe carries its answer so fleet status never has to
+    /// ask twice. Both callers prefer the first probe failure over a rejected
+    /// path, and both stop immediately on a link or target trust failure.
+    fn select<S: DiscoverySteps, T>(
+        &mut self,
+        steps: &mut S,
+        mut probe: impl FnMut(&mut S, &RemoteExecutable) -> io::Result<Option<T>>,
+        exhausted: impl FnOnce(&SshTarget, &str) -> String,
+    ) -> io::Result<(RemoteExecutable, T)> {
         self.enumerate(steps)?;
         while let Some(candidate) = self.candidates.get(self.probed) {
-            match steps.matches(candidate) {
-                Ok(true) => return Ok(candidate.clone()),
-                Ok(false) => {}
+            match probe(steps, candidate) {
+                Ok(Some(answer)) => return Ok((candidate.clone(), answer)),
+                Ok(None) => {}
                 // A wrong build or a failing probe at one path does not rule out a
                 // later candidate, such as the real binary behind a PATH shim. A
                 // failure before any remote result says nothing about this
-                // candidate, so it ends the pass with progress kept.
+                // candidate, so it ends the pass. The caller owns resumption.
                 Err(error) if failure_evidence(&error).rejects_candidate() => {
                     if self.first_candidate_rejection.is_none() {
                         self.first_candidate_rejection = Some(error);
@@ -230,9 +244,10 @@ impl DiscoveryProgress {
                     candidate.path, candidate.reason
                 )
             });
-        Err(remote_compatibility_error(
-            shepr_launch::guidance::remote_install_not_ready(steps.target(), &rejection),
-        ))
+        Err(remote_compatibility_error(exhausted(
+            steps.target(),
+            &rejection,
+        )))
     }
 
     fn enumerate(&mut self, steps: &mut impl DiscoverySteps) -> io::Result<()> {
@@ -287,20 +302,36 @@ pub(crate) fn resume_installed_remote_shepr_discovery(
     })
 }
 
-/// Every `shepr` installed on the host, whatever its build, in discovery's
-/// order: the account shell's PATH first, then the known install directories.
-/// Discovery itself keeps only a candidate of this build; the CLI's `--all`
-/// talks to whichever build is there.
-pub(crate) fn installed_remote_shepr_candidates(
+/// Fleet commands accept any build that answers the overview probe. Each
+/// invocation starts a fresh search and keeps the answer with its executable.
+pub(crate) fn first_answering<T>(
     ssh: &RemoteSsh,
-) -> io::Result<Vec<RemoteExecutable>> {
-    let mut steps = SshDiscovery {
-        ssh,
-        rejected_candidate: None,
-    };
-    let mut progress = DiscoveryProgress::default();
-    progress.enumerate(&mut steps)?;
-    Ok(progress.candidates)
+    ask: impl FnMut(&RemoteExecutable) -> io::Result<T>,
+) -> io::Result<(RemoteExecutable, T)> {
+    fleet_search(
+        &mut SshDiscovery {
+            ssh,
+            rejected_candidate: None,
+        },
+        ask,
+    )
+}
+
+fn fleet_search<T>(
+    steps: &mut impl DiscoverySteps,
+    mut ask: impl FnMut(&RemoteExecutable) -> io::Result<T>,
+) -> io::Result<(RemoteExecutable, T)> {
+    DiscoveryProgress::default().select(
+        steps,
+        |_, candidate| ask(candidate).map(Some),
+        |target, rejection| {
+            if rejection.is_empty() {
+                format!("no shepr is installed on {target}")
+            } else {
+                format!("no usable shepr on {target}{rejection}")
+            }
+        },
+    )
 }
 
 /// Cargo's bin directory follows the default destination used by `brokkr install`;

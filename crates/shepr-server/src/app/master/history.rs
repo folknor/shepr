@@ -1,7 +1,6 @@
 //! One writer under the server data lease. Index offsets, not whole transcripts.
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::path::Path;
 
 use shepr_api::schema::master::{Account, Conversation, Event, Page, State};
 
@@ -312,14 +311,15 @@ fn scan(reader: &mut (impl BufRead + Seek), line: &mut Vec<u8>, limit: usize) ->
 }
 
 impl History {
-    pub(super) fn open(directory: &Path) -> io::Result<Self> {
+    pub(super) fn open(paths: &shepr_paths::MasterPaths) -> io::Result<Self> {
+        let directory = paths.root();
         shepr_platform::create_private_directory_all(directory)?;
         if let Some(parent) = directory.parent().filter(|p| !p.as_os_str().is_empty()) {
             shepr_platform::sync_directory(parent)?;
         }
         shepr_platform::require_private_directory(directory)
             .map_err(|_| io::Error::other("master directory must be private"))?;
-        let path = directory.join("conversation.jsonl");
+        let path = paths.conversation();
         match shepr_platform::create_private_file(&path) {
             Ok(_) => shepr_platform::sync_directory(directory)?,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}

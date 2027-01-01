@@ -83,15 +83,23 @@ pub struct WindowButton {
 
 #[derive(Clone, PartialEq, Eq)]
 enum Choice {
+    Shortcut(usize),
     Key(KeyCode, KeyModifiers),
     Item(ContextMenuAction),
     Go(Location, Option<super::endpoints::EndpointPin>),
 }
 
 impl WindowButton {
+    pub fn help_id(&self) -> Option<usize> {
+        match self.choice {
+            Choice::Shortcut(id) => Some(id),
+            _ => None,
+        }
+    }
+
     pub fn accessible_name(&self) -> String {
-        if matches!(self.choice, Choice::Go(..)) && !self.detail.is_empty() {
-            // The navigator can list several panes with the same title.
+        if matches!(self.choice, Choice::Go(..) | Choice::Shortcut(_)) && !self.detail.is_empty() {
+            // Navigator titles can repeat and Help puts shortcuts in the detail.
             format!("{} {}", self.label.trim(), self.detail)
         } else {
             self.label.clone()
@@ -300,40 +308,30 @@ impl ClientShellState {
                 panel
             }
             Overlay::Help(help) => {
-                let keys = &self.config.keybinds;
                 let mut panel = WindowPanel::new("Keybindings", &Subject::Help);
-                let mut groups =
-                    shepr_termio::input::keybind_help_groups(&keys.keybinds, keys.prefix);
-                // The GUI lists local shortcuts (including speech) in Commands.
-                // The shared help table always adds a prefix row, even when
-                // this window has no prefix.
-                if keys.prefix.code == KeyCode::Null {
-                    for (_, rows) in &mut groups {
-                        rows.retain(|row| !row.keys.is_empty());
-                    }
-                }
-                let groups =
-                    shepr_termio::input::filter_keybind_help_groups(groups, help.query().as_str());
-                panel.body =
-                    "/ Search by command or shortcut. See Commands for window shortcuts.".into();
+                panel.body = "/ Search by command or shortcut".into();
                 if help.search_focused() {
                     let (text, cursor) = help.query().viewport(48);
                     panel.editor = Some((text.into(), cursor));
                 } else {
                     panel.key(&Subject::Help, "Search", KeyCode::Char('/'));
                 }
-                for (group, rows) in groups {
-                    for row in rows {
-                        panel.rows.push(WindowButton {
-                            label: format!("{group}    {}", row.label),
-                            detail: row.keys,
-                            disabled_reason: Some("Shortcut reference"),
-                            subject: Subject::Help,
-                            choice: Choice::Key(KeyCode::Esc, KeyModifiers::NONE),
-                        });
-                    }
+                let window = help.window.as_ref()?;
+                for &id in &window.matches {
+                    let (label, keys) = &window.rows[id];
+                    panel.rows.push(WindowButton {
+                        label: label.clone(),
+                        detail: keys.clone(),
+                        disabled_reason: Some("Shortcut reference"),
+                        subject: Subject::Help,
+                        choice: Choice::Shortcut(id),
+                    });
                 }
-                panel.selected = Some(help.scroll().min(panel.rows.len().saturating_sub(1)));
+                if panel.rows.is_empty() {
+                    panel.body.push_str("    No matches");
+                } else {
+                    panel.selected = Some(window.selected);
+                }
                 panel
             }
             Overlay::GlobalMenu(_) => return None,
@@ -834,10 +832,7 @@ impl ClientShellState {
             vec![crate::events::ParsedHostInput {
                 event,
                 pixel_mouse,
-                keyboard_mode: shepr_termio::input::HostKeyboardInputMode {
-                    reports_event_types: true,
-                    reports_all_keys: true,
-                },
+                keyboard_mode: shepr_termio::input::HostKeyboardInputMode::ReportAll,
             }],
             self.now,
         );
@@ -903,7 +898,7 @@ impl ClientShellState {
                 // that was on screen when the window queued it.
                 let release = matches!(
                     &event,
-                    WindowInput::Key(key) if key.kind == crossterm::event::KeyEventKind::Release
+                    WindowInput::Key(key) if key.kind() == crossterm::event::KeyEventKind::Release
                 );
                 if !release {
                     let drawn = destination.panel.as_deref();
@@ -915,7 +910,7 @@ impl ClientShellState {
                     {
                         let button = match panel.subject {
                             Subject::Question(_) => {
-                                if key.kind != crossterm::event::KeyEventKind::Press {
+                                if key.kind() != crossterm::event::KeyEventKind::Press {
                                     return None;
                                 }
                                 panel.buttons.iter().find(|button| {
@@ -958,11 +953,8 @@ impl ClientShellState {
                 self.open_workspace_context_menu(id, 0, 0);
                 outcome.repaint = true;
             }
-            WindowAction::DismissNotice(target, revision)
-                if shown(&target) && self.notices.revision == revision =>
-            {
-                self.notices.advance();
-                outcome.repaint = true;
+            WindowAction::DismissNotice(target, revision) if shown(&target) => {
+                outcome.repaint |= self.notices.dismiss_if_current(revision);
             }
             WindowAction::NewWorkspace(target) if shown(&target) && self.overlay.is_none() => {
                 self.open_new_workspace_overlay();
@@ -1087,7 +1079,7 @@ mod tests {
     fn native_menu_keeps_confirmation_and_rejects_late_and_disabled_clicks() {
         let config = shepr_config::ValidatedClientConfig::test_default();
         let mut shell_config = crate::shell::ClientShellConfig::from_validated_config(&config);
-        shell_config.set_window_bindings(config.window_keys.shell());
+        shell_config.set_window_bindings(config.window_keys.shell(), Vec::new());
         let mut shell = ClientShellState::new(shell_config);
         let id = ClientEndpointId::Local;
         shell.endpoint_connected(&id, test_generation(1));
@@ -1202,6 +1194,52 @@ mod tests {
         assert!(shell.window_action(zoom.press(dest.clone())).is_none());
         assert!(shell.window_action(dialog.buttons[1].press(dest)).is_none());
         assert!(shell.ledger.is_empty());
+    }
+
+    #[test]
+    fn native_help_moves_by_filtered_item_even_without_a_terminal_view() {
+        use shepr_term::key::TerminalKey;
+        let config = shepr_config::ValidatedClientConfig::test_default();
+        let mut settings = crate::shell::ClientShellConfig::from_validated_config(&config);
+        settings.set_window_bindings(
+            config.window_keys.shell(),
+            vec![
+                ("Other".into(), "f1".into()),
+                ("Speak here".into(), "alt".into()),
+                ("Speak to Master".into(), "alt+shift".into()),
+            ],
+        );
+        let mut shell = ClientShellState::new(settings);
+        shell.record_binding(&KeybindAction::Help, &mut ClientShellInput::default());
+        let ctx = crate::shell::view::resolve::overlay_context(&shell);
+        let overlay = shell.overlay.as_ref().expect("help");
+        assert!(
+            overlay
+                .layout(ratatui::layout::Rect::new(0, 0, 100, 40), &ctx)
+                .is_none()
+        );
+        let press = |shell: &mut ClientShellState, code| {
+            shell.route_overlay_key(
+                &TerminalKey::new(code, KeyModifiers::NONE),
+                &mut ClientShellInput::default(),
+            );
+        };
+        press(&mut shell, KeyCode::End);
+        assert_eq!(shell.window_panel().expect("end").selected, Some(2));
+        press(&mut shell, KeyCode::Char('/'));
+        assert!(shell.insert_overlay_text("SPEAK"));
+        let panel = shell.window_panel().expect("filtered");
+        assert_eq!(panel.selected, Some(0));
+        assert_eq!(panel.rows.len(), 2);
+        assert_eq!(panel.rows[0].help_id(), Some(1));
+        press(&mut shell, KeyCode::PageDown);
+        assert_eq!(shell.window_panel().expect("last match").selected, Some(1));
+        press(&mut shell, KeyCode::Up);
+        assert_eq!(shell.window_panel().expect("first match").selected, Some(0));
+        assert!(shell.insert_overlay_text("zzz"));
+        assert_eq!(shell.window_panel().expect("empty").selected, None);
+        press(&mut shell, KeyCode::Esc);
+        assert_eq!(shell.window_panel().expect("reset").rows.len(), 3);
     }
 
     #[test]

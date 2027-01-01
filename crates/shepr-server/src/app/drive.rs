@@ -19,6 +19,7 @@ use shepr_platform::unpredictable_token;
 use tokio::sync::oneshot;
 
 use super::api::EndpointEffects;
+use super::creation::CreationFailure;
 use super::{App, Outcome};
 
 mod record;
@@ -114,6 +115,43 @@ fn uuid() -> std::io::Result<String> {
     ))
 }
 
+fn creation_error(failure: CreationFailure) -> ApiError {
+    let code = ApiErrorCode::ServerUnavailable;
+    match failure {
+        CreationFailure::NoId => ApiError::new(code, "workspace ID space exhausted").refused(),
+        CreationFailure::Launch(error) => {
+            let stage = shepr_mux::pane::PaneLauncher::failure_stage(&error);
+            ApiError::new(
+                code,
+                format!("agent pane {stage} failed ({:?})", error.kind()),
+            )
+        }
+        CreationFailure::Commit => ApiError::new(code, "workspace commit refused after pane launch"),
+    }
+}
+
+fn launch_failure(failure: &PaneStartFailure) -> Option<DriveTransport> {
+    use PaneStartFailure as Failure;
+    Some(match failure {
+        Failure::DirectoryUnavailable { error, .. }
+        | Failure::DirectoryUnreadable { error, .. } => DriveTransport::LaunchDirectory {
+            errno: error.raw_os_error(),
+        },
+        Failure::ShellStartFailed { error, .. } => {
+            match shepr_pty::launch::child_setup_cause(error) {
+                Some(cause) => DriveTransport::LaunchSetup {
+                    errno: cause.raw_os_error(),
+                },
+                None => DriveTransport::LaunchExec {
+                    errno: error.raw_os_error(),
+                },
+            }
+        }
+        Failure::LaunchUnobservable { .. } => DriveTransport::LaunchUnconfirmed,
+        Failure::ResumeFailed { .. } | Failure::ResumeUnavailable { .. } => return None,
+    })
+}
+
 impl App {
     pub(super) fn drive_list(&self) -> ResponseResult {
         use shepr_api::schema::{DrivePane, DriveWorkspace};
@@ -198,13 +236,9 @@ impl App {
                 .map_err(|error| {
                     ApiError::new(ApiErrorCode::LauncherUnavailable, error).refused()
                 })?;
-        // Creation can fail committing the workspace after launch. From
-        // here even a status lookup error leaves the send unconfirmed.
         let outcome = self
             .create_workspace_with_agent(&cwd, geometry, Some((&program, args)))
-            .map_err(|_| {
-                ApiError::new(ApiErrorCode::ServerUnavailable, "cannot create agent pane")
-            })?;
+            .map_err(creation_error)?;
         let pane = outcome.root_pane;
         let runtime = self.pane_runtime(pane).expect("just installed runtime");
         let record = Record::started(
@@ -263,16 +297,14 @@ impl App {
             .and_then(|r| r.launch.as_ref())
             .filter(|l| agent.is_none_or(|a| a == l.agent) && l.visible(&view));
         let live = record.and_then(|r| r.current(&view));
-        let submission = record.and_then(|r| r.latest.as_ref()).map(|s| &s.prompt);
+        // A different dev thread displaces the launch and retires the
+        // offer. Wait still reads the exact receipt from this runtime's
+        // latest submission, independently of both visibility checks.
+        let latest = record.and_then(|r| r.latest.as_ref());
+        let submission = latest.map(|s| &s.prompt);
+        let failure = terminal.start_failure().and_then(launch_failure);
         Ok(ResponseResult::Drive(DriveStatus {
-            launch_refused: matches!(
-                terminal.start_failure(),
-                Some(
-                    PaneStartFailure::DirectoryUnavailable { .. }
-                        | PaneStartFailure::DirectoryUnreadable { .. }
-                        | PaneStartFailure::ShellStartFailed { .. }
-                )
-            ),
+            launch_refused: failure.is_some_and(DriveTransport::never_started),
             profile: launch.and_then(|s| s.profile.clone()),
             agent: launch.map(|s| s.agent).or(agent),
             directory: self
@@ -297,7 +329,10 @@ impl App {
                 })
                 .and_then(|s| s.available(&view))
                 .cloned(),
-            transport: submission.and_then(Prompt::transport),
+            transport: latest.and_then(|s| match &s.target {
+                record::Target::Launch => failure,
+                record::Target::Followup(..) => s.prompt.transport(),
+            }),
             submission_agent: record.and_then(Record::submission_agent),
             submission: submission.map(|s| s.id.clone()),
             acceptance: if submission.is_some_and(|s| s.expected.is_none()) {
@@ -647,6 +682,21 @@ mod refusal_tests {
             error.to_string(),
             "Unknown profile for Claude. Available: read."
         );
+    }
+
+    #[test]
+    fn creation_errors_keep_the_stage_without_echoing_launcher_details() {
+        use shepr_api::error::FailureStage;
+        let allocation = creation_error(CreationFailure::NoId).into_body();
+        assert_eq!(allocation.stage, FailureStage::Refused);
+        let error = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "private");
+        let launch = creation_error(CreationFailure::Launch(error)).into_body();
+        assert_eq!(launch.stage, FailureStage::Unconfirmed);
+        assert!(launch.message.contains("PermissionDenied"));
+        assert!(!launch.message.contains("private"));
+        let commit = creation_error(CreationFailure::Commit).into_body();
+        assert_eq!(commit.stage, FailureStage::Unconfirmed);
+        assert!(commit.message.contains("commit"));
     }
 
     #[test]

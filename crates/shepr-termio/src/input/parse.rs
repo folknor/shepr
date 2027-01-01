@@ -354,7 +354,7 @@ mod tests {
     ) {
         assert_eq!(actual.code, code);
         assert_eq!(actual.modifiers, modifiers);
-        assert_eq!(actual.kind, kind);
+        assert_eq!(actual.kind(), kind);
         assert_eq!(actual.shifted_codepoint, shifted_codepoint);
     }
 
@@ -612,7 +612,7 @@ mod tests {
         let key = parse_terminal_key_sequence("\x1b[49:33;2:1u").expect("test precondition");
         assert_eq!(key.code, KeyCode::Char('1'));
         assert_eq!(key.modifiers, KeyModifiers::SHIFT);
-        assert_eq!(key.kind, crossterm::event::KeyEventKind::Press);
+        assert_eq!(key.kind(), crossterm::event::KeyEventKind::Press);
         assert_eq!(key.shifted_codepoint, Some('!'));
         assert_eq!(
             key.canonical_key(),
@@ -639,7 +639,7 @@ mod tests {
         let key = parse_terminal_key_sequence("\x1b[108:76;2:3u").expect("test precondition");
         assert_eq!(key.code, KeyCode::Char('l'));
         assert_eq!(key.modifiers, KeyModifiers::SHIFT);
-        assert_eq!(key.kind, crossterm::event::KeyEventKind::Release);
+        assert_eq!(key.kind(), crossterm::event::KeyEventKind::Release);
         assert_eq!(key.shifted_codepoint, Some('L'));
     }
 
@@ -653,7 +653,7 @@ mod tests {
             let key = parse_terminal_key_sequence(sequence).expect("test precondition");
             assert_eq!(key.code, KeyCode::Char('r'));
             assert_eq!(key.modifiers, KeyModifiers::SHIFT);
-            assert_eq!(key.kind, kind);
+            assert_eq!(key.kind(), kind);
             assert_eq!(key.shifted_codepoint, Some('R'));
         }
     }
@@ -678,7 +678,7 @@ mod tests {
             let key = parse_terminal_key_sequence(sequence).expect("test precondition");
             assert_eq!(key.code, KeyCode::Char(base));
             assert_eq!(key.modifiers, KeyModifiers::SHIFT);
-            assert_eq!(key.kind, crossterm::event::KeyEventKind::Press);
+            assert_eq!(key.kind(), crossterm::event::KeyEventKind::Press);
             assert_eq!(key.shifted_codepoint, Some(shifted));
         }
     }
@@ -693,7 +693,7 @@ mod tests {
             crossterm::event::KeyEventKind::Press,
             None,
         );
-        assert_eq!(key.generated_text.as_deref(), Some("\u{1F600}"));
+        assert_eq!(key.generated_text(), Some("\u{1F600}"));
     }
 
     #[test]
@@ -702,8 +702,8 @@ mod tests {
 
         assert_eq!(key.code, KeyCode::Char(' '));
         assert_eq!(key.modifiers, KeyModifiers::empty());
-        assert_eq!(key.kind, crossterm::event::KeyEventKind::Press);
-        assert_eq!(key.generated_text.as_deref(), Some("你好"));
+        assert_eq!(key.kind(), crossterm::event::KeyEventKind::Press);
+        assert_eq!(key.generated_text(), Some("你好"));
     }
 
     #[test]
@@ -743,8 +743,8 @@ mod tests {
             let key = parse_terminal_key_sequence(sequence).expect("captured key should parse");
             assert_eq!(key.code, expected_code);
             assert_eq!(key.modifiers, KeyModifiers::empty());
-            assert_eq!(key.kind, expected_kind);
-            assert_eq!(key.generated_text, None);
+            assert_eq!(key.kind(), expected_kind);
+            assert_eq!(key.generated_text(), None);
         }
     }
 
@@ -768,7 +768,7 @@ mod tests {
         let key = parse_terminal_key_sequence("\x1b[127;3u").expect("test precondition");
         assert_eq!(key.code, KeyCode::Backspace);
         assert_eq!(key.modifiers, KeyModifiers::ALT);
-        assert_eq!(key.kind, crossterm::event::KeyEventKind::Press);
+        assert_eq!(key.kind(), crossterm::event::KeyEventKind::Press);
         assert_eq!(key.shifted_codepoint, None);
     }
 
@@ -777,7 +777,7 @@ mod tests {
         let key = parse_terminal_key_sequence("\x1b[27;6;108~").expect("test precondition");
         assert_eq!(key.code, KeyCode::Char('l'));
         assert_eq!(key.modifiers, KeyModifiers::CONTROL | KeyModifiers::SHIFT);
-        assert_eq!(key.kind, crossterm::event::KeyEventKind::Press);
+        assert_eq!(key.kind(), crossterm::event::KeyEventKind::Press);
         assert_eq!(key.shifted_codepoint, None);
     }
 
@@ -807,7 +807,7 @@ mod tests {
         let key = parse_terminal_key_sequence("\x1b[57441;2:1u").expect("test precondition");
         assert_eq!(key.code, KeyCode::Modifier(ModifierKeyCode::LeftShift));
         assert_eq!(key.modifiers, KeyModifiers::SHIFT);
-        assert_eq!(key.kind, crossterm::event::KeyEventKind::Press);
+        assert_eq!(key.kind(), crossterm::event::KeyEventKind::Press);
     }
 
     #[test]
@@ -884,7 +884,7 @@ mod tests {
         let key = parse_terminal_key_sequence("\x1b[1;1:1A").expect("test precondition");
         assert_eq!(key.code, KeyCode::Up);
         assert_eq!(key.modifiers, KeyModifiers::empty());
-        assert_eq!(key.kind, crossterm::event::KeyEventKind::Press);
+        assert_eq!(key.kind(), crossterm::event::KeyEventKind::Press);
     }
 
     #[test]
@@ -892,7 +892,7 @@ mod tests {
         let key = parse_terminal_key_sequence("\x1b[1;1:3A").expect("test precondition");
         assert_eq!(key.code, KeyCode::Up);
         assert_eq!(key.modifiers, KeyModifiers::empty());
-        assert_eq!(key.kind, crossterm::event::KeyEventKind::Release);
+        assert_eq!(key.kind(), crossterm::event::KeyEventKind::Release);
     }
 
     #[test]
@@ -900,7 +900,7 @@ mod tests {
         let key = parse_terminal_key_sequence("\x1b[5;1:1~").expect("test precondition");
         assert_eq!(key.code, KeyCode::PageUp);
         assert_eq!(key.modifiers, KeyModifiers::empty());
-        assert_eq!(key.kind, crossterm::event::KeyEventKind::Press);
+        assert_eq!(key.kind(), crossterm::event::KeyEventKind::Press);
     }
 
     #[test]
@@ -908,7 +908,7 @@ mod tests {
         let key = parse_terminal_key_sequence("\x1b[6;1:3~").expect("test precondition");
         assert_eq!(key.code, KeyCode::PageDown);
         assert_eq!(key.modifiers, KeyModifiers::empty());
-        assert_eq!(key.kind, crossterm::event::KeyEventKind::Release);
+        assert_eq!(key.kind(), crossterm::event::KeyEventKind::Release);
     }
 
     #[test]
@@ -916,7 +916,7 @@ mod tests {
         let key = parse_terminal_key_sequence("\x1b[3;1:2~").expect("test precondition");
         assert_eq!(key.code, KeyCode::Delete);
         assert_eq!(key.modifiers, KeyModifiers::empty());
-        assert_eq!(key.kind, crossterm::event::KeyEventKind::Repeat);
+        assert_eq!(key.kind(), crossterm::event::KeyEventKind::Repeat);
     }
 
     #[test]
@@ -942,8 +942,8 @@ mod tests {
             let key = parse_terminal_key_sequence(sequence).expect("test precondition");
             assert_eq!(key.code, expected_code);
             assert_eq!(key.modifiers, KeyModifiers::empty());
-            assert_eq!(key.kind, crossterm::event::KeyEventKind::Press);
-            assert_eq!(key.generated_text, None);
+            assert_eq!(key.kind(), crossterm::event::KeyEventKind::Press);
+            assert_eq!(key.generated_text(), None);
         }
 
         assert_eq!(parse_terminal_key_sequence("\x1b[1;1;63233;63234B"), None);
@@ -1176,8 +1176,8 @@ mod tests {
         };
         let lower = committed("a");
         let upper = committed("A");
-        assert_eq!(lower.generated_text.as_deref(), Some("a"));
-        assert_eq!(upper.generated_text.as_deref(), Some("A"));
+        assert_eq!(lower.generated_text(), Some("a"));
+        assert_eq!(upper.generated_text(), Some("A"));
 
         for (key, flags, expected) in [
             (&lower, 8, b"\x1b[97;1u".as_slice()),

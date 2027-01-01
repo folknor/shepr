@@ -80,7 +80,7 @@ impl ClientShellState {
         }
         let toggle = self.config.keybinds.keybinds.master.matches_direct_key(key);
         if key.code == KeyCode::Esc || toggle {
-            if key.kind == KeyEventKind::Press {
+            if key.kind() == KeyEventKind::Press {
                 chat.leave();
                 outcome.repaint = true;
             }
@@ -121,20 +121,20 @@ impl ClientShellState {
                     self.editor_full(outcome);
                 }
             }
-            KeyCode::F(6) if plain && key.kind == KeyEventKind::Press => {
+            KeyCode::F(6) if plain && key.kind() == KeyEventKind::Press => {
                 chat.log.toggle_details();
             }
-            KeyCode::F(7) if plain && key.kind == KeyEventKind::Press => {
+            KeyCode::F(7) if plain && key.kind() == KeyEventKind::Press => {
                 if let Some(text) = chat.log.copy_answer() {
                     outcome
                         .actions
-                        .push(ClientShellAction::ClipboardWrite(text.into_bytes()));
+                        .push(ClientShellAction::ClipboardWrite(text.into()));
                     chat.warning = "Queued the last reply for copying.".into();
                 }
             }
             KeyCode::F(8)
                 if plain
-                    && key.kind == KeyEventKind::Press
+                    && key.kind() == KeyEventKind::Press
                     && chat.unknown
                     && chat.ready
                     && chat.painted.stamp.is_some() =>
@@ -142,10 +142,10 @@ impl ClientShellState {
                 chat.unknown = false;
                 chat.warning.clear();
             }
-            KeyCode::F(2..=5) | KeyCode::Enter if plain && key.kind == KeyEventKind::Press => {
+            KeyCode::F(2..=5) | KeyCode::Enter if plain && key.kind() == KeyEventKind::Press => {
                 chat.submit(key.code, accounts, targets);
             }
-            KeyCode::Char('c' | 'C') if ctrl && key.kind == KeyEventKind::Press => {
+            KeyCode::Char('c' | 'C') if ctrl && key.kind() == KeyEventKind::Press => {
                 chat.submit(KeyCode::Char('c'), accounts, targets);
             }
             _ => {

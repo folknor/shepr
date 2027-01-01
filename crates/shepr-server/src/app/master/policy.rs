@@ -1,7 +1,7 @@
 //! Admit typed proposals against facts in the current turn.
 use serde::Deserialize;
 use shepr_api::schema::drive::valid_prompt;
-use shepr_api::schema::master::{Action, Event, LayoutTool};
+use shepr_api::schema::master::{Action, Event, LayoutTool, StartProfile};
 use shepr_config::projects::{Profiles, merge_profiles, valid_project_name};
 
 use crate::app::drive::select_profile;
@@ -321,11 +321,14 @@ pub(super) fn check(
             machine,
             project,
             profile,
-            resolved,
             agent,
             ..
         } => {
-            *resolved = None;
+            // A model can echo a previous review. Only the name survives
+            // preflight, even when we must wait for a fresh listing.
+            if let StartProfile::Reviewed(review) = profile {
+                *profile = StartProfile::Named(std::mem::take(&mut review.name));
+            }
             if !valid_project_name(project) {
                 return fault("Expected a project name.");
             }
@@ -345,7 +348,7 @@ pub(super) fn check(
                         .as_array()
                         .is_some_and(|projects| projects.iter().any(|p| p == project.as_str())) =>
                 {
-                    if let Some(name) = profile.as_deref() {
+                    if let StartProfile::Named(name) = profile {
                         let catalog = &row["catalog"];
                         let local = &catalog["entries"][project.as_str()]["profiles"];
                         let profiles = Profiles::deserialize(&catalog["profiles"])
@@ -366,13 +369,13 @@ pub(super) fn check(
                             _ => None,
                         });
                         if !owner.is_some_and(|order| {
-                            crate::server::headless::named_profile(order, name, profiles.keys())
+                            super::profile::named_profile(order, name, profiles.keys())
                         }) {
                             return notice(format!(
                                 "Please name one unambiguous profile for {project} on {machine}."
                             ));
                         }
-                        *resolved = Some(selected);
+                        *profile = StartProfile::Reviewed(selected);
                     }
                     None
                 }

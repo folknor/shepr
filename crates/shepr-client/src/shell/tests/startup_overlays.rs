@@ -1,5 +1,5 @@
 use crate::shell::config::ClientShellConfig;
-use crate::shell::notices::{ClientEndpointNoticeKind, NoticeCode};
+use crate::shell::notices::NoticeCause;
 use crate::shell::overlays::Overlay;
 use crate::shell::state::{ClientShellInput, ClientShellState};
 use shepr_config::ClientConfig;
@@ -10,12 +10,7 @@ use crate::shell::tests::{frame_rows, open_help, snapshot};
 fn endpoint_notice_expires_without_a_click() {
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&ClientConfig::default()));
     state.set_snapshot(Box::new(snapshot()));
-    assert!(state.push_endpoint_notice(
-        ClientEndpointNoticeKind::Rejected,
-        NoticeCode::SelectionEmpty,
-        "title",
-        "body",
-    ));
+    assert!(state.notices.push(NoticeCause::SelectionEmpty, "title", "body"));
     // Not drawn yet: its lifetime has not started.
     let far = std::time::Instant::now() + std::time::Duration::from_secs(60);
     assert!(!state.tick_timers(far).repaint);
@@ -29,12 +24,7 @@ fn endpoint_notice_expires_without_a_click() {
     );
 
     // A replacement does not inherit its predecessor's lifetime.
-    assert!(state.push_endpoint_notice(
-        ClientEndpointNoticeKind::Rejected,
-        NoticeCode::PasteRejected,
-        "title",
-        "body",
-    ));
+    assert!(state.copy_unassisted("helper"));
     assert!(!state.tick_timers(far).repaint);
     state.compose(106, 20).expect("replacement frame");
     assert!(state.notices.visible().is_some());
@@ -52,12 +42,7 @@ fn transient_shell_deadlines_schedule_their_expiry() {
     assert_eq!(state.next_timer_deadline(), Some(error_deadline));
     state.endpoint_error.dismiss();
 
-    assert!(state.push_endpoint_notice(
-        ClientEndpointNoticeKind::Rejected,
-        NoticeCode::SelectionEmpty,
-        "title",
-        "body",
-    ));
+    assert!(state.notices.push(NoticeCause::SelectionEmpty, "title", "body"));
     state.compose(106, 20).expect("notice frame");
     let notice_deadline = state.notices.deadline().expect("notice deadline");
     assert_eq!(state.next_timer_deadline(), Some(notice_deadline));

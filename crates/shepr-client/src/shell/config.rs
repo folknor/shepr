@@ -9,6 +9,7 @@ use crate::shell::sidebar::preferences;
 
 pub(crate) struct ClientShellConfig {
     pub(crate) native_window: bool,
+    pub(in crate::shell) window_help: Option<std::sync::Arc<[(String, String)]>>,
     pub(in crate::shell) sidebar_width: shepr_config::SidebarWidth,
     pub(in crate::shell) sidebar_bounds: shepr_config::SidebarBounds,
     pub(in crate::shell) sidebar_start_collapsed: bool,
@@ -32,7 +33,13 @@ pub(in crate::shell) struct ClientShellLayout {
 }
 
 impl ClientShellConfig {
-    pub(crate) fn set_window_bindings(&mut self, keys: LiveKeybindConfig) {
+    pub(crate) fn set_window_bindings(
+        &mut self,
+        keys: LiveKeybindConfig,
+        help_rows: Vec<(String, String)>,
+    ) {
+        self.native_window = true;
+        self.window_help = Some(help_rows.into());
         self.keybinds = keys;
     }
 
@@ -55,6 +62,7 @@ impl ClientShellConfig {
     ) -> Self {
         Self {
             native_window: false,
+            window_help: None,
             sidebar_width: config.sidebar_width(),
             sidebar_bounds: config.sidebar_bounds(),
             sidebar_start_collapsed: *config.sidebar_start_collapsed.value(),
@@ -134,9 +142,14 @@ impl ClientShellConfig {
                 chrome.width.value().value(),
             )
             .pane_surface;
+        Self::surface_size(surface)
+    }
+
+    /// The protocol clamp also gives an empty pane area its minimum grid.
+    pub(crate) fn surface_size(surface: Rect) -> ClientSurfaceSize {
         ClientSurfaceSize {
-            cols: surface.width.max(1),
-            rows: surface.height.max(1),
+            cols: surface.width,
+            rows: surface.height,
         }
         .clamped()
     }
@@ -168,6 +181,12 @@ mod tests {
     use shepr_config::ClientConfig;
 
     use shepr_test_fixtures::*;
+
+    #[test]
+    fn empty_surface_still_requests_one_cell() {
+        let size = ClientShellConfig::surface_size(super::Rect::default());
+        assert_eq!((size.cols, size.rows), (1, 1));
+    }
 
     #[test]
     fn initial_surface_size_uses_persisted_endpoint_chrome() {

@@ -168,6 +168,7 @@ impl Chat {
             self.answers
                 .get_mut()
                 .retain(|i, _| *i >= start && *i < end);
+            self.nav.covered(start..end);
             self.times = page.times;
             self.events = page.events;
             self.end = end;

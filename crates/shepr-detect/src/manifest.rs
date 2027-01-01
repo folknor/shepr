@@ -664,19 +664,59 @@ fn detect_with_manifest(
     input: DetectionInput<'_>,
     loaded: Option<&CompiledManifest>,
 ) -> AgentDetection {
-    let Some(loaded) = loaded else {
-        return fallback_detection(None);
-    };
-    let mut texts = RegionTexts::new(input);
-    for &index in &loaded.priority_order {
-        let Some(rule) = loaded.rules.get(index) else {
-            continue;
-        };
-        if compiled_rule_matches(rule, &loaded.regions, &mut texts) {
-            return rule_detection(rule);
+    evaluate(input, loaded, None).verdict()
+}
+
+enum Winner<'a> {
+    Rule(&'a CompiledRule, RegionSpec),
+    Fallback(Option<ManifestFallback>),
+}
+
+impl Winner<'_> {
+    fn verdict(&self) -> AgentDetection {
+        match self {
+            Self::Rule(rule, _) => rule.verdict,
+            Self::Fallback(fallback) => AgentDetection::State(Detection::new(
+                fallback.map_or(AgentState::Unknown, AgentState::from),
+                false,
+            )),
         }
     }
-    fallback_detection(Some(loaded))
+}
+
+/// Only explain supplies declaration-order slots. Once the winner is set,
+/// further matches (including skips) contribute evidence only.
+fn evaluate<'a>(
+    input: DetectionInput<'_>,
+    manifest: Option<&'a CompiledManifest>,
+    mut evidence: Option<&mut [Option<EvaluatedRule>]>,
+) -> Winner<'a> {
+    let Some(loaded) = manifest else {
+        return Winner::Fallback(None);
+    };
+    let mut texts = RegionTexts::new(input);
+    let mut winner = Winner::Fallback(Some(loaded.fallback));
+    for &index in &loaded.priority_order {
+        let rule = &loaded.rules[index];
+        let matched = compiled_rule_matches(rule, &loaded.regions, &mut texts);
+        if matched && matches!(winner, Winner::Fallback(_)) {
+            winner = Winner::Rule(rule, loaded.regions[rule.region_index].spec);
+            if evidence.is_none() {
+                break;
+            }
+        }
+        if let Some(slots) = evidence.as_deref_mut() {
+            slots[index] = Some(EvaluatedRule {
+                id: rule.id.clone(),
+                priority: rule.priority,
+                region: loaded.regions[rule.region_index].spec,
+                evidence: rule_evidence(rule, texts.text(rule.region_index)),
+                state: rule.verdict.state(),
+                matched,
+            });
+        }
+    }
+    winner
 }
 
 /// Whether this screen detector can report a stable `Unknown` for `agent`.
@@ -695,10 +735,42 @@ fn explain_with_manifest(
     input: DetectionInput<'_>,
     loaded: Option<&CompiledManifest>,
 ) -> DetectionExplain {
-    let Some(loaded) = loaded else {
-        return fallback_explain(agent, None);
+    let mut slots = vec![None; loaded.map_or(0, |manifest| manifest.rules.len())];
+    let winner = evaluate(input, loaded, Some(&mut slots));
+    let verdict = winner.verdict();
+    let (matched_rule, fallback_reason) = match winner {
+        Winner::Rule(rule, region) => (
+            Some(MatchedRule {
+                id: rule.id.clone(),
+                priority: rule.priority,
+                region,
+                state: verdict.state(),
+            }),
+            None,
+        ),
+        Winner::Fallback(fallback) => (
+            None,
+            Some(match fallback {
+                None => FallbackReason::NoScreenManifest,
+                Some(ManifestFallback::Unknown) => FallbackReason::ManifestUnknownFallback,
+                Some(ManifestFallback::Idle) => FallbackReason::DefaultKnownAgentIdleFallback,
+            }),
+        ),
     };
-    explain_loaded_manifest(agent, input, loaded)
+    let skipped_update_reason = matched_rule
+        .as_ref()
+        .filter(|_| verdict.skip_state_update())
+        .map(|rule| SkippedUpdateReason::MatchedRule {
+            rule_id: rule.id.clone(),
+        });
+    DetectionExplain {
+        agent: ExplainedAgent::Known(agent),
+        verdict,
+        matched_rule,
+        skipped_update_reason,
+        fallback_reason,
+        evaluated_rules: slots.into_iter().flatten().collect(),
+    }
 }
 
 /// Explain a captured detector input against the bundled manifest for `agent_label`.
@@ -714,100 +786,6 @@ pub fn explain_for_label(agent_label: &str, input: DetectionInput<'_>) -> Detect
         };
     };
     explain_with_input(agent, input)
-}
-
-fn rule_state(rule: &CompiledRule) -> AgentState {
-    rule.verdict.state()
-}
-
-fn rule_detection(rule: &CompiledRule) -> AgentDetection {
-    rule.verdict
-}
-
-/// State reported when no rule matched, or when no compiled manifest exists.
-fn fallback_state(manifest: Option<&CompiledManifest>) -> AgentState {
-    manifest.map_or(AgentState::Unknown, |manifest| manifest.fallback.into())
-}
-
-fn fallback_detection(manifest: Option<&CompiledManifest>) -> AgentDetection {
-    AgentDetection::State(Detection::new(fallback_state(manifest), false))
-}
-
-fn explain_loaded_manifest(
-    agent: Agent,
-    input: DetectionInput<'_>,
-    loaded: &CompiledManifest,
-) -> DetectionExplain {
-    let mut texts = RegionTexts::new(input);
-    let mut matched_rules = Vec::with_capacity(loaded.rules.len());
-    let mut evaluated_rules = Vec::with_capacity(loaded.rules.len());
-
-    for rule in &loaded.rules {
-        let matched = compiled_rule_matches(rule, &loaded.regions, &mut texts);
-        let region_text = texts.text(rule.region_index);
-        matched_rules.push(matched);
-        evaluated_rules.push(EvaluatedRule {
-            id: rule.id.clone(),
-            priority: rule.priority,
-            region: loaded.regions[rule.region_index].spec,
-            evidence: rule_evidence(rule, region_text),
-            state: rule_state(rule),
-            matched,
-        });
-    }
-
-    let matched = loaded
-        .priority_order
-        .iter()
-        .copied()
-        .find(|&index| matched_rules.get(index).copied().unwrap_or(false));
-    let Some(rule) = matched.and_then(|index| loaded.rules.get(index)) else {
-        return fallback_explain(agent, Some((loaded, evaluated_rules)));
-    };
-
-    let detection = rule_detection(rule);
-    let skipped_update_reason =
-        rule.verdict
-            .skip_state_update()
-            .then(|| SkippedUpdateReason::MatchedRule {
-                rule_id: rule.id.clone(),
-            });
-
-    DetectionExplain {
-        agent: ExplainedAgent::Known(agent),
-        verdict: detection,
-        matched_rule: Some(MatchedRule {
-            id: rule.id.clone(),
-            priority: rule.priority,
-            region: loaded.regions[rule.region_index].spec,
-            state: detection.state(),
-        }),
-        skipped_update_reason,
-        fallback_reason: None,
-        evaluated_rules,
-    }
-}
-
-fn fallback_explain(
-    agent: Agent,
-    context: Option<(&CompiledManifest, Vec<EvaluatedRule>)>,
-) -> DetectionExplain {
-    let manifest = context.as_ref().map(|(manifest, _)| *manifest);
-    let manifest_fallback = context.as_ref().map(|(manifest, _)| manifest.fallback);
-    let evaluated_rules = context.map_or_else(Vec::new, |(_, evaluated)| evaluated);
-
-    DetectionExplain {
-        agent: ExplainedAgent::Known(agent),
-        verdict: fallback_detection(manifest),
-        matched_rule: None,
-        skipped_update_reason: None,
-        fallback_reason: match manifest_fallback {
-            None => Some(FallbackReason::NoScreenManifest),
-            Some(ManifestFallback::Unknown) => Some(FallbackReason::ManifestUnknownFallback),
-            Some(ManifestFallback::Idle) => Some(FallbackReason::DefaultKnownAgentIdleFallback),
-        },
-        evaluated_rules,
-    }
 }
 
 fn bundled_manifest(agent: Agent) -> Option<CompiledManifest> {

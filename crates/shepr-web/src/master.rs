@@ -503,8 +503,7 @@ mod tests {
                 submission: "s".into(),
             },
             Action::Start {
-                profile: None,
-                resolved: None,
+                profile: Default::default(),
                 show: false,
                 agent: Default::default(),
                 machine: "desk".into(),

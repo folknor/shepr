@@ -388,6 +388,15 @@ struct ChildSetupFailure {
     source: io::Error,
 }
 
+/// Setup and exec share a startup error event. Recover the setup cause
+/// without parsing display text or copying the program into a drive reply.
+pub fn child_setup_cause(error: &io::Error) -> Option<&io::Error> {
+    error
+        .get_ref()?
+        .downcast_ref::<ChildSetupFailure>()
+        .map(|failure| &failure.source)
+}
+
 impl std::fmt::Display for ChildSetupFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -1360,6 +1369,7 @@ mod tests {
             panic!("wrong report")
         };
         assert_eq!(error.raw_os_error(), Some(libc::ENOEXEC));
+        assert!(child_setup_cause(&error).is_none());
     }
 
     #[test]
@@ -1382,13 +1392,16 @@ mod tests {
         let (sender, receiver) = pair();
         let stage = ChildSetupStage::TakeTerminal;
         send_record(&sender, &setup_failed_record(stage, libc::ENOTTY));
-        assert!(matches!(
-            read_record(&receiver).expect("setup report"),
-            RecordRead::Record(LaunchRecord::SetupFailed {
-                stage: ChildSetupStage::TakeTerminal,
-                errno: libc::ENOTTY,
-            })
-        ));
+        let mut reader = LaunchStatusReader::new(vec![abs("/requested")]);
+        let LaunchStatusEvent::ExecFailed(error) = reader.read(&receiver).expect("setup report")
+        else {
+            panic!("wrong report")
+        };
+        assert_eq!(
+            child_setup_cause(&error).and_then(io::Error::raw_os_error),
+            Some(libc::ENOTTY)
+        );
+        assert!(error.to_string().contains(stage.as_str()));
     }
 
     #[test]

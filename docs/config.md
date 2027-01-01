@@ -54,6 +54,20 @@ without prompting, use whatever build of `shepr` is installed there, and
 report a machine that needs a login or does not answer instead of waiting on
 it.
 
+## Server OSC diagnostics
+
+Set `SHEPR_DEBUG_OSC_EVIDENCE=1` when starting the server to log pane IDs
+and OSC command numbers (0, 2 and 9) at INFO. Capture defaults off. The
+server samples at most one sequence every 100 ms across all panes and
+skips bodies over 4096 bytes. A busy pane can crowd out other panes.
+
+With capture on, any filter enabling TRACE for `shepr_mux::pane::osc_debug`
+also logs up to 512 non-control characters of child text per sample.
+Titles and notifications can reveal paths, prompts and other private data.
+For deliberate local capture use
+`SHEPR_LOG=shepr=info,shepr_mux::pane::osc_debug=trace` with the flag.
+Keep those logs private and unset the flag for the next server start.
+
 ## Sharing client.toml with the window
 
 Both clients use the machine list, fleet policy, mouse capture and
@@ -223,6 +237,8 @@ The installer checks existing files and asks before downloading.
 
 Only the window uses these shortcuts. Ctrl+A reaches the pane by default.
 Choose Commands or press Ctrl+Shift+P to search the list by action or key.
+The keybinding help lists only bound window shortcuts, including speech
+gestures. Press / there to filter by command or shortcut.
 Go to searches machines, workspaces and panes. Toggle sidebar hides the
 machine, workspace, agent, Master and usage widgets together.
 
@@ -728,6 +744,11 @@ it and pressing Enter. In the expanded sidebar the badge before the name
 appears when there is a reason to show, and clicking it opens that. In the
 collapsed sidebar, which has no room for words, a glyph on the machine's row
 shows its state, and clicking the row acts the same way.
+
+In the terminal, a notice with more text below shows `v more` on its bottom
+border. Use the mouse wheel over the card to page through the text. Click
+the card to dismiss it. The machine badge reopens the last diagnostic
+while the failure persists.
 
 The private control socket has to fit Linux's limit on Unix socket path
 length. If `XDG_RUNTIME_DIR` is so long that it leaves no room for shepr's

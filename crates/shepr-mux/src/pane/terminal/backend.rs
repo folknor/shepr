@@ -279,7 +279,7 @@ impl PaneTerminal {
         };
         let dropped_clipboard_store_size = effects.dropped_clipboard_store_sizes.first().copied();
         drop(core);
-        osc_debug::log(pane_id, &effects.osc_debug);
+        osc_debug::log(pane_id, effects.osc_debug.as_ref());
         if let Some(size) = dropped_clipboard_store_size {
             self.report_oversized_clipboard_store_effect(pane_id, size);
         }
@@ -342,7 +342,7 @@ impl PaneTerminal {
             .extend(focus_report_on_enable(&core, focus_reporting_before));
         drop(core);
         if let Some(pane_id) = self.pane_id {
-            osc_debug::log(pane_id, &effects.osc_debug);
+            osc_debug::log(pane_id, effects.osc_debug.as_ref());
         }
         // A synchronized update parses its buffered bytes when it flushes, so
         // an oversized OSC 52 store inside one surfaces here, not on a read.

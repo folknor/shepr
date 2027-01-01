@@ -35,11 +35,15 @@ struct Window {
 }
 
 fn size(grid: HostGeometry) -> ClientSurfaceSize {
-    ClientSurfaceSize {
-        cols: grid.cols(),
-        rows: grid.rows(),
-    }
-    .clamped()
+    ClientShellConfig::surface_size(ratatui::layout::Rect::new(0, 0, grid.cols(), grid.rows()))
+}
+
+// Every hello carries a valid grid, including inactive background connections.
+// The observer never promotes one to a surface. See the hub's observer
+// reconnect test and the server's observer_preserves_desktop_geometry_and_pins_the_runtime.
+fn observer_placeholder() -> HostGeometry {
+    use shepr_core::geometry::{GridSize, HostCell};
+    HostGeometry::new(GridSize::clamped(80, 24), HostCell::Unknown)
 }
 
 impl Host for ClientState<Window> {
@@ -92,16 +96,19 @@ pub struct WindowSession(ClientLoop<Window>);
 
 impl WindowSession {
     /// Use the connectors admitted from this config. They decide which
-    /// machines the window has.
+    /// machines the window has. The GUI supplies bound (command, shortcut)
+    /// pairs from its Commands list for the same validated configuration.
     pub fn fleet(
         config: &ValidatedClientConfig,
         grid: HostGeometry,
         connectors: Vec<shepr_remote::MachineSshConnector>,
+        help_rows: Vec<(String, String)>,
     ) -> Result<Self, ClientRunError> {
         Self::connect(
             config,
             grid,
             connectors,
+            help_rows,
             crate::attach::Presentation::Surface {
                 mouse_capture: config.ui().mouse_capture,
             },
@@ -109,14 +116,14 @@ impl WindowSession {
     }
 
     /// Subscribe to fleet snapshots without ever acquiring a surface,
-    /// projecting a geometry, or focusing a pane on any endpoint.
+    /// resizing a pane, or focusing one on any endpoint.
     pub fn observer(config: &ValidatedClientConfig) -> Result<Self, ClientRunError> {
-        use shepr_core::geometry::{GridSize, HostCell};
         let connectors = crate::admitted_connectors(config)?;
         Self::connect(
             config,
-            HostGeometry::new(GridSize::clamped(80, 24), HostCell::Unknown),
+            observer_placeholder(),
             connectors,
+            Vec::new(),
             crate::attach::Presentation::Observer,
         )
     }
@@ -125,6 +132,7 @@ impl WindowSession {
         config: &ValidatedClientConfig,
         grid: HostGeometry,
         connectors: Vec<shepr_remote::MachineSshConnector>,
+        help_rows: Vec<(String, String)>,
         presentation: crate::attach::Presentation,
     ) -> Result<Self, ClientRunError> {
         let observing = matches!(presentation, crate::attach::Presentation::Observer);
@@ -135,8 +143,7 @@ impl WindowSession {
                 Ok(((), grid, size(grid)))
             })?;
         let mut shell_config = ClientShellConfig::from_validated_config(config);
-        shell_config.native_window = true;
-        shell_config.set_window_bindings(config.window_keys.shell());
+        shell_config.set_window_bindings(config.window_keys.shell(), help_rows);
         prepared.supervisors.window_login = true;
         let mut state = prepared.state(
             shell_config,
@@ -590,6 +597,7 @@ mod tests {
             &config,
             grid,
             crate::admitted_connectors(&config).expect("admit"),
+            Vec::new(),
         )
         .expect("attach");
         assert_eq!(session.endpoints().count(), 2);

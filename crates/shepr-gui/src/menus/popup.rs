@@ -347,7 +347,7 @@ impl Desktop {
             );
         }
         drop(rows);
-        self.menus.reveal(self.menus.popup.selected);
+        self.menus.reveal(self.menus.popup.selected, None);
         root.child(
             div()
                 .absolute()

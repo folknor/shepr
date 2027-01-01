@@ -8,8 +8,8 @@ pub(super) struct CoreEffects {
     pub(super) clipboard_writes: Vec<Vec<u8>>,
     pub(super) dropped_clipboard_store_sizes: Vec<shepr_vt::ClipboardStoreSize>,
     pub(super) reported_cwd: Option<std::path::PathBuf>,
-    /// The OSC debug log's events, empty unless that log is on.
-    pub(super) osc_debug: Vec<OscDebugEvent>,
+    /// The OSC debug log's sample, absent unless that log is on.
+    pub(super) osc_debug: Option<OscDebugEvent>,
     pub(super) terminal_responses: Vec<Bytes>,
     /// The child set a default colour: the program that did it is to be
     /// looked up once the terminal, content and reply-order locks are released
@@ -34,7 +34,7 @@ pub(super) fn collect_core_effects(core: &mut PaneTerminalCore) -> CoreEffects {
         .into_iter()
         .filter_map(|report| parse_reported_cwd(&report, local_host))
         .next_back();
-    let osc_debug = osc_debug::events(&terminal_effects.osc_bodies);
+    let osc_debug = osc_debug::sample(&terminal_effects.osc_bodies);
     let default_color_generation =
         note_default_color_change(core, terminal_effects.default_color_set);
     CoreEffects {

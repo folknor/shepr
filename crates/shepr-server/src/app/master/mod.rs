@@ -12,6 +12,7 @@ mod deploy;
 mod history;
 mod policy;
 mod process;
+mod profile;
 mod readings;
 mod routes;
 
@@ -23,6 +24,7 @@ use futures_util::future::BoxFuture;
 use shepr_api::error::{ApiError, ApiErrorCode, ApiResult};
 use shepr_api::schema::ResponseResult;
 use shepr_api::schema::master::{Action, Command, Event, State};
+use shepr_paths::MasterPaths;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::limits::{MASTER_CALL, MASTER_STEPS};
@@ -66,7 +68,7 @@ struct Location {
     client_config: Option<PathBuf>,
     limits: super::usage::ReplyLimits,
     drive: fn(&Location) -> io::Result<PathBuf>,
-    directory: PathBuf,
+    paths: MasterPaths,
     socket: PathBuf,
     ttl: u32,
     strict: bool,
@@ -100,13 +102,13 @@ impl Drop for Worker {
 
 fn worker_error(
     phase: &'static str,
-    directory: &std::path::Path,
+    directory: &MasterPaths,
     revision: usize,
     error: &io::Error,
 ) {
     shepr_platform::structured_log!(
         ERROR, event = persist.master, outcome = Error,
-        phase = phase, path = %directory.display(), revision = revision,
+        phase = phase, path = %directory.root().display(), revision = revision,
         error_kind = ?error.kind(), "Master worker failure"
     );
 }
@@ -137,12 +139,12 @@ impl super::App {
                 strict: session.master_approve_all,
                 model: session.master_model.clone(),
                 effort: session.master_effort.clone(),
-                directory: self.paths.data_dir().join("master"),
+                paths: MasterPaths::new(self.paths.data_dir()),
                 socket: self.paths.server_address().socket().into(),
             };
             let (requests, rx) = mpsc::channel(shepr_api::MAX_APP_REQUESTS_IN_FLIGHT);
             let (stop, stopped) = oneshot::channel();
-            let directory = location.directory.clone();
+            let directory = location.paths.clone();
             let thread = std::thread::Builder::new()
                 .name("master".into())
                 .spawn(move || {
@@ -157,7 +159,7 @@ impl super::App {
                                 _ = serve(location, rx) => {}
                             }
                         }),
-                        Err(error) => worker_error("runtime", &location.directory, 0, &error),
+                        Err(error) => worker_error("runtime", &location.paths, 0, &error),
                     }
                 });
             let thread = match thread {
@@ -235,7 +237,7 @@ struct Service {
 /// The file stays as it is, and the owner can repair or move it without
 /// restarting the server and its panes. `None` once nobody can ask any more.
 async fn opened(
-    directory: &std::path::Path,
+    directory: &MasterPaths,
     requests: &mut mpsc::Receiver<Request>,
 ) -> Option<History> {
     let mut last_error = None;
@@ -248,14 +250,14 @@ async fn opened(
         if last_error.as_ref() != Some(&message) {
             shepr_platform::structured_log!(
                 ERROR, event = persist.master, outcome = Error,
-                path = %directory.display(), error_kind = ?message, "cannot open Master conversation"
+                path = %directory.root().display(), error_kind = ?message, "cannot open Master conversation"
             );
             last_error = Some(message);
         }
         // No command reaches dispatch until the conversation opens.
         let reason = format!(
-            "Can't open the saved conversation: {error}. Nothing was sent and {} is kept. Repair or move conversation.jsonl there. Master tries again by itself.",
-            directory.display()
+            "Can't open the saved conversation: {error}. Nothing was sent. Repair or move {}. Master tries again by itself.",
+            directory.conversation().display()
         );
         // clock-io-ok: spaces attempts to open a real file.
         let retry = tokio::time::Instant::now() + crate::limits::MASTER_REOPEN;
@@ -267,7 +269,7 @@ async fn opened(
 }
 
 async fn serve(location: Location, mut requests: mpsc::Receiver<Request>) {
-    let Some(history) = opened(&location.directory, &mut requests).await else {
+    let Some(history) = opened(&location.paths, &mut requests).await else {
         return;
     };
     let mut service = Service {
@@ -283,7 +285,7 @@ async fn serve(location: Location, mut requests: mpsc::Receiver<Request>) {
         tokio::select! {
             Some((event, orders)) = service.run_job(), if service.job.is_some() => {
                 if let Err(error) = service.complete(event, orders) {
-                    worker_error("complete", &service.location.directory, service.history.summary().revision, &error);
+                    worker_error("complete", &service.location.paths, service.history.summary().revision, &error);
                     break;
                 }
             }
@@ -292,7 +294,7 @@ async fn serve(location: Location, mut requests: mpsc::Receiver<Request>) {
                 match service.dispatch(command).await {
                     Ok(result) => { reply(result); }
                     Err(error) => {
-                        worker_error("dispatch", &service.location.directory, service.history.summary().revision, &error);
+                        worker_error("dispatch", &service.location.paths, service.history.summary().revision, &error);
                         // A record may already have reached disk before the error.
                         reply(Err(ApiError::new(
                             ApiErrorCode::ServerUnavailable,
@@ -344,7 +346,7 @@ impl Service {
         else {
             return;
         };
-        let path = shepr_paths::deploy_record(&self.location.directory, &chat.id, chat.revision);
+        let path = self.location.paths.attempt(&chat.id, chat.revision);
         let (tx, rx) = watch::channel(String::new());
         self.turn.draft = Some(rx);
         self.job = Some(Box::pin(async move {
@@ -441,7 +443,7 @@ impl Service {
                     runtime: Runtime {
                         expired,
                         held: self.history.held().map(str::to_owned),
-                        directory: self.location.directory.display().to_string(),
+                        directory: self.location.paths.root().display().to_string(),
                         requested_effort: self.location.effort.clone(),
                         report: self.report.as_ref().map_or_else(
                             || self.history.session().report.clone(),
@@ -923,11 +925,8 @@ impl Service {
             turn.interrupt = Some(stop);
             Some((resume, recovering, count, report, readings, cancel))
         };
-        let record = shepr_paths::deploy_record(
-            &location.directory,
-            &self.history.summary().id,
-            self.history.summary().revision,
-        );
+        let chat = self.history.summary();
+        let record = location.paths.attempt(&chat.id, chat.revision);
 
         let remaining = MASTER_STEPS.saturating_sub(self.history.attempts());
         self.job = Some(Box::pin(async move {

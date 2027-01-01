@@ -240,7 +240,7 @@ impl TextEditor {
         key: &shepr_term::key::TerminalKey,
         limit: usize,
     ) -> EditOutcome {
-        if key.kind == KeyEventKind::Release {
+        if key.kind() == KeyEventKind::Release {
             return EditOutcome::Unhandled;
         }
         if matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
@@ -250,8 +250,7 @@ impl TextEditor {
         let shepr_term::key::KeyChord { code, modifiers } = key.chord().normalized();
         // Explicit text from the host is authoritative, including AltGr/composition.
         if let Some(text) = key
-            .generated_text
-            .as_deref()
+            .generated_text()
             .filter(|text| !text.is_empty())
         {
             return self.try_insert(text, limit);

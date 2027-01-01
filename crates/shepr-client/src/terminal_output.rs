@@ -533,6 +533,23 @@ mod tests {
     }
 
     #[test]
+    fn clicking_a_card_after_a_refused_write_spares_its_replacement() {
+        let mut state = ClientState::test_new();
+        state.present_notice(&shell::EndpointNotice::new(
+            endpoint::ClientEndpointId::Local,
+            shell::EndpointNoticeKind::NotReady,
+        ));
+        state.present_pending();
+        state.host.output_writer = Box::new(BrokenHost::default());
+        assert!(state.shell.copy_unassisted("helper"));
+        state.mark_chrome_dirty();
+        state.present_pending();
+        assert!(state.repaint_pending);
+        state.shell.click_drawn_notice();
+        assert_eq!(state.shell.visible_notice_title(), Some("No clipboard helper took the copy"));
+    }
+
+    #[test]
     fn a_frame_the_host_refused_starts_no_notice_lifetime() {
         let host = BrokenHost::default();
         let mut state = ClientState::test_new_with_writer(host.clone());

@@ -1,12 +1,12 @@
 //! The screen half of a tick: whether the screen is read, the cache that spares
 //! an unchanged screen a second match, and what reaches the server.
 
-use super::state::{DetectorState, TickContext};
+use super::state::{DetectorState, Hold, TickContext};
 use crate::pane::DetectionSeq;
 use crate::pane::agent_detection::{
     DetectionPublishDecision, DetectionScreenReadDecision, DetectionScreenReadInput,
     ScreenDetectionPublishInput, decide_detection_screen_read, decide_screen_detection_publish,
-    detection_update_for_publish_with_osc, withhold_agent_absence,
+    detection_update_for_publish_with_osc,
 };
 use crate::pane::terminal::AgentDetectionInputs;
 use shepr_agent::{Agent, AgentState};
@@ -137,23 +137,19 @@ impl DetectorState {
         // An expired hold is retired here, whether or not this tick has a
         // detection to publish: a resumed pane whose agent never appears may
         // have none, and its expiry must still be logged, once.
-        if agent.is_none()
-            && self
-                .agent_absence_hold_until
-                .is_some_and(|until| tick.now >= until)
+        let absence = self.holds.absence.advance(tick.now);
+        if absence == Hold::Expired
+            && let Some(identity) = &self.resume_identity
         {
-            self.agent_absence_hold_until = None;
-            if let Some(identity) = &self.resume_identity {
-                shepr_platform::structured_log!(
-                    INFO, event = agent.resume_hold, outcome = Expired,
-                    public_pane_id = %identity.public_pane_id,
-                    session_ref_kind = ?identity.session_ref_kind,
-                    "resumed agent was not detected before the pane absence hold expired"
-                );
-            }
+            shepr_platform::structured_log!(
+                INFO, event = agent.resume_hold, outcome = Expired,
+                public_pane_id = %identity.public_pane_id,
+                session_ref_kind = ?identity.session_ref_kind,
+                "resumed agent was not detected before the pane absence hold expired"
+            );
         }
         let Some(detection) = detection else {
-            self.pending_idle.clear();
+            self.holds.pending_idle.clear();
             return None;
         };
         self.scheduler.content_changed(
@@ -165,8 +161,8 @@ impl DetectorState {
         // Expiry means no agent was identified before the deadline, not that
         // the agent rejected its session; an identified process cannot
         // confirm that it accepted one either.
-        if withhold_agent_absence(agent, &mut self.agent_absence_hold_until, tick.now) {
-            self.pending_idle.clear();
+        if absence == Hold::Active {
+            self.holds.pending_idle.clear();
             return None;
         }
         let DetectionPublishDecision::Publish { detection } = decide_screen_detection_publish(
@@ -177,7 +173,7 @@ impl DetectorState {
                 agent_changed: tick.agent_changed,
                 now: tick.now,
             },
-            &mut self.pending_idle,
+            &mut self.holds.pending_idle,
         ) else {
             return None;
         };
@@ -193,18 +189,14 @@ impl DetectorState {
 
     pub(super) fn may_scan_screen(&mut self, tick: &TickContext) -> bool {
         if tick.lifecycle_authority_active {
-            self.pending_idle.clear();
+            self.holds.pending_idle.clear();
             return false;
         }
-        if let Some(until) = self.agent_startup_grace_until {
-            if tick.now < until {
-                self.pending_idle.clear();
-                return false;
-            }
-            self.agent_startup_grace_until = None;
-            self.pending_idle.clear();
+        let startup = self.holds.startup.advance(tick.now);
+        if startup != Hold::Inactive {
+            self.holds.pending_idle.clear();
         }
-        true
+        startup != Hold::Active
     }
 
     pub(super) fn should_read_screen(&self, tick: &TickContext, agent: Option<Agent>) -> bool {
@@ -219,7 +211,7 @@ impl DetectorState {
                     .last_published
                     .map_or(AgentState::Unknown, Detection::state),
                 agent,
-                pending_idle_active: self.pending_idle.active(),
+                pending_idle_active: self.holds.pending_idle.pending(),
                 agent_changed: tick.agent_changed,
                 current_detection_content_seq: tick.content_seq,
                 last_screen_scan_detection_content_seq: self.last_screen_scan_detection_content_seq,
@@ -301,11 +293,7 @@ mod tests {
         let mut detector = DetectorState::new(now, LaunchKind::AgentResume);
         assert_eq!(detector.current_agent(), None);
         assert_eq!(detector.tick_interval(now, false), PROCESS_RECHECK_NO_AGENT);
-        assert!(withhold_agent_absence(
-            None,
-            &mut detector.agent_absence_hold_until,
-            now
-        ));
+        assert_eq!(detector.holds.absence.advance(now), Hold::Active);
         assert!(detector.should_read_screen(&tick(now, 1), None));
         assert!(detector.observe_screen_sequence(Some(DetectionSeq::for_test(1))));
         assert!(detector.should_read_screen(&tick(now, 1), None));
@@ -314,15 +302,29 @@ mod tests {
     }
 
     #[test]
+    fn absence_expires_once_even_without_a_verdict() {
+        let now = Instant::now();
+        let mut detector = DetectorState::new(now, LaunchKind::AgentResume);
+        let deadline = now + crate::limits::AGENT_ABSENCE_STARTUP_HOLD;
+        let mut hold = detector.holds.absence;
+        assert_eq!(hold.advance(deadline - Duration::from_millis(1)), Hold::Active);
+        assert_eq!(hold.advance(deadline), Hold::Expired);
+        assert_eq!(hold.advance(deadline), Hold::Inactive);
+        let update = detector.publish_screen(&tick(deadline, 1), None, None, false);
+        assert!(update.is_none());
+        assert_eq!(detector.holds.absence.advance(deadline), Hold::Inactive);
+    }
+
+    #[test]
     fn agent_detection_allows_scan_at_startup_grace_deadline() {
         let now = Instant::now();
         let mut detector = DetectorState::new(now, LaunchKind::Fresh);
         let deadline = now + AGENT_STARTUP_GRACE_WINDOW;
-        detector.agent_startup_grace_until = Some(deadline);
+        detector.holds.process_changed(Some(Agent::Pi), now);
 
         assert!(!detector.may_scan_screen(&tick(deadline - Duration::from_millis(1), 0)));
         assert!(detector.may_scan_screen(&tick(deadline, 0)));
-        assert_eq!(detector.agent_startup_grace_until, None);
+        assert_eq!(detector.holds.startup.advance(now), Hold::Inactive);
     }
 
     #[test]
@@ -346,6 +348,19 @@ mod tests {
             diagnostics.active_gate(now),
             Some(crate::pane::detect::DetectorGate::PendingIdleConfirmation)
         );
+        let deadline = now + crate::limits::AGENT_PENDING_IDLE_CAP;
+        assert_eq!(diagnostics.active_gate(deadline), None);
+        assert_eq!(
+            detector.tick_interval(deadline, false),
+            crate::limits::AGENT_PENDING_IDLE_RECHECK
+        );
+        let update = detector.publish_screen(
+            &tick(deadline, 1),
+            Some(Agent::Pi),
+            Some(Detection::Idle { visible: false }),
+            false,
+        );
+        assert!(update.is_some());
     }
 
     #[tokio::test]

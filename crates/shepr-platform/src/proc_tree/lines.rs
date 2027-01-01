@@ -3,8 +3,8 @@
 //! start at a group leader and miss ancestors in other groups).
 
 use super::{
-    FOREGROUND_TREE_SCAN_LIMIT, ForegroundProcess, PROCESS_CMDLINE_BYTE_LIMIT, cmdline_bytes,
-    parse_process_argv, process_task_children, process_task_ids, process_tree_pids,
+    ArgvError, FOREGROUND_TREE_SCAN_LIMIT, ForegroundProcess, process_argv, process_task_children,
+    process_task_ids, process_tree_pids,
 };
 use crate::{Pgid, Pid, ProcStat, ProcessInstance};
 use std::collections::HashMap;
@@ -78,15 +78,13 @@ pub enum Discovery {
     Tree,
 }
 
-/// Blocking. The classifier sees complete argv or None. For oversized input
-/// it also gets the complete leading arguments separately, so it can prove
-/// an inline invocation without mistaking a cut token for a script name.
+/// Blocking. Both flat snapshots and process lines carry the same argv evidence.
 pub fn collect<T>(
     discovery: Discovery,
     root: Pid,
     held: Option<Pid>,
     peer: Option<Pid>,
-    mut classify: impl FnMut(ForegroundProcess, &[String]) -> T,
+    mut classify: impl FnMut(ForegroundProcess) -> T,
 ) -> ProcessLines<T> {
     collect_from(
         root,
@@ -106,12 +104,11 @@ pub fn collect<T>(
             )
         },
         |stat| {
-            let bytes = stat
-                .state
-                .allows_remote_memory_read()
-                .then(|| cmdline_bytes(stat.pid))
-                .flatten();
-            let (argv, prefix) = arguments(bytes.as_deref());
+            let argv = if stat.state.allows_remote_memory_read() {
+                process_argv(stat.pid)
+            } else {
+                Err(ArgvError::Unavailable)
+            };
             let process = ForegroundProcess {
                 instance: ProcessInstance {
                     pid: stat.pid,
@@ -120,7 +117,7 @@ pub fn collect<T>(
                 name: stat.comm.clone(),
                 argv,
             };
-            classify(process, &prefix)
+            classify(process)
         },
     )
 }
@@ -240,33 +237,9 @@ fn recheck(before: &ProcStat, after: Result<ProcStat, Missing>) -> Result<ProcSt
     Ok(after)
 }
 
-fn arguments(bytes: Option<&[u8]>) -> (Option<Vec<String>>, Vec<String>) {
-    let Some(bytes) = bytes else {
-        return (None, Vec::new());
-    };
-    if bytes.len() <= PROCESS_CMDLINE_BYTE_LIMIT {
-        return (parse_process_argv(bytes), Vec::new());
-    }
-    let prefix = &bytes[..PROCESS_CMDLINE_BYTE_LIMIT];
-    let complete = prefix
-        .iter()
-        .rposition(|&b| b == 0)
-        .and_then(|end| parse_process_argv(&prefix[..=end]));
-    (None, complete.unwrap_or_default())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn oversized_argv_keeps_only_whole_arguments() {
-        let mut bytes = b"python3\0-I\0-c\0payload".to_vec();
-        bytes.resize(PROCESS_CMDLINE_BYTE_LIMIT + 1, b'x');
-        let (argv, prefix) = arguments(Some(&bytes));
-        assert!(argv.is_none());
-        assert_eq!(prefix, ["python3", "-I", "-c"]);
-    }
 
     #[test]
     fn reaped_leader_leaves_a_complete_pipeline_and_shared_lines() {

@@ -410,11 +410,22 @@ pub const RESTART_RESTORE: [&str; 2] = [
 ];
 
 pub fn local_offer(status: &crate::status::RuntimeStatus) -> String {
+    format!("{} [y/N] ", local_question(status))
+}
+
+pub fn remote_question() -> String {
+    format!(
+        "This server runs another build. Restarting stops its panes and their processes, then starts the installed build.\n{}",
+        RESTART_RESTORE.join("\n")
+    )
+}
+
+pub fn local_question(status: &crate::status::RuntimeStatus) -> String {
     format!(
         "shepr: the local shepr server is a different build (server build {}, boot {}, this shepr build {}).\n\
          Restarting it stops that server, which ends every pane process it hosts.\n\
          {}\n\
-         Restart it now? [y/N] ",
+         Restart it now?",
         status.build_id,
         status.boot_id,
         shepr_protocol::BUILD_ID,

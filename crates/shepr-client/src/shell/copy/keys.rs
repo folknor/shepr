@@ -153,7 +153,7 @@ impl ClientShellState {
         &self,
         key: &shepr_term::key::TerminalKey,
     ) -> bool {
-        if key.kind != crossterm::event::KeyEventKind::Press {
+        if key.kind() != crossterm::event::KeyEventKind::Press {
             return false;
         }
         if key.code == KeyCode::Esc {
@@ -560,7 +560,7 @@ impl ClientShellState {
             return;
         }
         if query.as_str().len() > shepr_protocol::MAX_SEARCH_TEXT_BYTES {
-            self.receive_paste_rejection("Search exceeds the text limit".into());
+            self.refuse_text(crate::shell::notices::TextRefusal::SearchLimit, outcome);
             outcome.repaint = true;
             return;
         }
@@ -887,10 +887,16 @@ impl ClientShellState {
             return;
         };
         if copy_mode.pipeline().in_flight() {
+            let kind = match operation {
+                ClientCopyOperation::Motion(_) => "motion",
+                ClientCopyOperation::Search { .. } => "search",
+            };
             shepr_platform::structured_log!(
                 WARN,
-                event = clipboard.copy,
+                event = client.copy_mode,
                 outcome = Busy,
+                public_pane_id = %copy_mode.pane_id,
+                kind,
                 "a copy operation was routed while another was outstanding"
             );
             return;

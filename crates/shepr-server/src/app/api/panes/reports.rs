@@ -130,13 +130,14 @@ impl App {
         // (`ReportedSessionStart`).
         let session_start_source = match params.session_start_source {
             Some(Ok(source)) => ReportedSessionStart::Known(source),
-            Some(Err(source)) => {
+            Some(Err(_)) => {
+                // Unknown hook text and session references can contain private paths.
                 shepr_platform::structured_log!(
                     WARN, event = agent.session_start, outcome = Refused,
                     pane = %pane_id,
                     public_pane_id = %params.pane_id,
                     agent = %origin.agent(),
-                    reported_start_source = source.as_str(),
+                    reported_start_source = "unrecognized",
                     seq = ?params.seq,
                     session_ref_kind = ?session_ref
                         .as_ref()
@@ -391,6 +392,36 @@ mod tests {
                 .is_none()
         );
         assert!(ownership.hook_authority().is_none());
+    }
+
+    #[test]
+    fn an_unknown_start_logs_categories_without_the_source_or_session_path() {
+        use crate::test_support::WorkspaceFixture as _;
+        use std::sync::Arc;
+
+        let _env = IsolatedEnv::new();
+        let mut app = App::new(&shepr_config::ServerConfig::default());
+        let workspace = shepr_mux::workspace::Workspace::test_new("unknown-start");
+        let pane = workspace.tree().root();
+        app.test_state_mut().test_set_workspaces(vec![workspace]);
+        let public = app.state.pane(pane).expect("pane").public_id().to_string();
+        let params = serde_json::from_value(serde_json::json!({
+            "pane_id": public,
+            "source": "shepr:pi",
+            "agent_session_path": "/sessions/private-path.jsonl",
+            "session_start_source": "private-start"
+        }))
+        .expect("session params");
+        let logs = Arc::default();
+        let capture = crate::server::log_capture::Capture(Arc::clone(&logs));
+        tracing::subscriber::with_default(capture, || {
+            app.test_report_session(params).expect("report accepted");
+        });
+        let logs = logs.lock().expect("capture").join("\n");
+        assert!(logs.contains("unrecognized"));
+        assert!(logs.contains("Path"));
+        assert!(!logs.contains("private-start"));
+        assert!(!logs.contains("private-path"));
     }
 
     #[test]

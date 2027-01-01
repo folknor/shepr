@@ -43,7 +43,7 @@ fn parts(word: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-pub(crate) fn named_profile<'a>(
+pub(super) fn named_profile<'a>(
     order: &str,
     requested: &str,
     names: impl Iterator<Item = &'a String>,
@@ -125,4 +125,13 @@ fn profile_evidence_is_one_phrase() {
         "write-l4",
         names.iter()
     ));
+}
+
+#[test]
+fn spoken_profile_must_be_unique() {
+    let names = ["write-l4".to_owned(), "write_l4".to_owned()];
+    for form in ["write l4", "write L 4", "write-l fire"] {
+        assert!(named_profile(form, "write-l4", names[..1].iter()));
+        assert!(!named_profile(form, "write-l4", names.iter()));
+    }
 }

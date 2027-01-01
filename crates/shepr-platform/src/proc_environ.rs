@@ -1,4 +1,4 @@
-//! Reading selected variables from another process's initial environment.
+//! Checking the filesystem view for argv aliases and initial environment reads.
 //!
 //! `/proc/<pid>/environ` is the environment the process was exec'd with, not
 //! what it may have set since, and reading it is subject to ptrace access
@@ -8,6 +8,7 @@
 
 use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
 use crate::limits::PROCESS_ENVIRON_BYTE_LIMIT;
 use crate::{Pid, ProcStat};
@@ -31,6 +32,52 @@ impl ProcessInstance {
             pid,
             start_ticks: stat.start_ticks,
         })
+    }
+
+    /// Blocking. A path-shaped argument is only a hint. Most targets have
+    /// uninteresting names, so validate the filesystem view only on a hit.
+    /// Repeat the lookup inside that validation window. A changed target
+    /// invalidates the hint even if the second name is also recognised.
+    ///
+    /// This observes the current cwd, never the original launch directory.
+    /// Neither an intervening exec nor a change and return is detectable.
+    pub fn identify_argv_path<T>(
+        self,
+        path: &Path,
+        identify: impl FnOnce(&str) -> Option<T>,
+    ) -> Option<T> {
+        let cwd = path.is_relative().then(|| format!("/proc/{}/cwd", self.pid));
+        if cwd.is_some() && !self.is_live() {
+            return None;
+        }
+        let lookup = || match &cwd {
+            Some(dir) => std::fs::canonicalize(Path::new(dir).join(path)),
+            None => std::fs::canonicalize(path),
+        };
+        let candidate = lookup().ok()?;
+        let value = identify(candidate.file_name()?.to_str()?)?;
+
+        self.confirm_argv_path(cwd.as_deref(), &candidate, lookup)?;
+        Some(value)
+    }
+
+    fn confirm_argv_path(
+        self,
+        cwd: Option<&str>,
+        candidate: &Path,
+        lookup: impl FnOnce() -> io::Result<PathBuf>,
+    ) -> Option<()> {
+        let own = FilesystemView::own().ok()?;
+        let directory = || cwd.map(directory_identity).transpose().ok();
+        let before = directory()?;
+        if FilesystemView::of(self.pid).ok()? != own || !self.is_live() {
+            return None;
+        }
+        (lookup().ok()? == candidate
+            && directory()? == before
+            && FilesystemView::of(self.pid).ok()? == own
+            && self.is_live())
+        .then_some(())
     }
 
     /// Whether `pid` is still held by this incarnation.
@@ -121,20 +168,20 @@ pub fn read_allowlisted_environ(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FilesystemView {
     mount_namespace: (u64, u64),
-    root: RootIdentity,
+    root: DirectoryIdentity,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RootIdentity {
+struct DirectoryIdentity {
     device: (u32, u32),
     inode: u64,
     /// Which mount-id flavour the kernel reported, and the id.
     mount: (libc::c_uint, u64),
 }
 
-/// The root's identity through `statx`, requiring a mount id: without one the
+/// A directory's identity through `statx`, requiring a mount id: without one the
 /// view cannot be shown to be ours.
-fn root_identity(path: &str) -> Result<RootIdentity, EnvironRefusal> {
+fn directory_identity(path: &str) -> Result<DirectoryIdentity, EnvironRefusal> {
     let c_path = std::ffi::CString::new(path)
         .map_err(|_| EnvironRefusal::Unreadable(io::ErrorKind::InvalidInput))?;
     // SAFETY: zero is a valid bit pattern for `statx`, which the call fills.
@@ -166,7 +213,7 @@ fn root_identity(path: &str) -> Result<RootIdentity, EnvironRefusal> {
     if buffer.stx_mask & libc::STATX_INO == 0 {
         return Err(EnvironRefusal::Unreadable(io::ErrorKind::Unsupported));
     }
-    Ok(RootIdentity {
+    Ok(DirectoryIdentity {
         device: (buffer.stx_dev_major, buffer.stx_dev_minor),
         inode: buffer.stx_ino,
         mount: (mount_kind, buffer.stx_mnt_id),
@@ -193,7 +240,7 @@ impl FilesystemView {
         };
         Ok(Self {
             mount_namespace: identity(format!("{base}/ns/mnt"))?,
-            root: root_identity(&format!("{base}/root"))?,
+            root: directory_identity(&format!("{base}/root"))?,
         })
     }
 }
@@ -247,6 +294,31 @@ fn parse_allowlisted(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_changed_cwd_invalidates_even_an_unchanged_target() {
+        let scratch = shepr_test_support::ScratchDir::new("argv-cwd");
+        let first = scratch.join("first");
+        let second = scratch.join("second");
+        std::fs::create_dir(&first).expect("first directory");
+        std::fs::create_dir(&second).expect("second directory");
+        let pid = Pid::new(std::process::id()).expect("own pid");
+        let process = ProcessInstance::current(pid).expect("own instance");
+        let cwd = Some(first.to_str().expect("scratch path"));
+        let target = scratch.join("agent");
+        assert_eq!(
+            process.confirm_argv_path(cwd, &target, || Ok(target.clone())),
+            Some(())
+        );
+        assert_eq!(
+            process.confirm_argv_path(cwd, &target, || {
+                std::fs::rename(&second, &first)?;
+                Ok(target.clone())
+            }),
+            None
+        );
+        assert_eq!(process.identify_argv_path(&target, |_| Some(())), None);
+    }
 
     #[test]
     fn allowlisted_values_come_back_in_allowlist_order_as_raw_bytes() {

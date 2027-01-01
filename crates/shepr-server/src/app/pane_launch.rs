@@ -100,37 +100,26 @@ impl App {
                 }
                 true
             }
-            // The child is gone, or the pane ended before the launch settled,
-            // and the pane's death follows as an ordinary one. An agent resume
-            // is the exception: an ordinary death would remove the pane and
-            // its saved session with it, so the resume fails into a
-            // placeholder that keeps the session (`fail_agent_resume`). The
-            // resume command was never typed, since that waits for `Launched`.
-            LaunchOutcome::Unconfirmed => {
-                if kind != LaunchKind::AgentResume {
-                    return false;
-                }
+            LaunchOutcome::Unconfirmed(error) if kind == LaunchKind::AgentResume => {
                 self.fail_agent_resume(
                     pane_id,
                     ResumeUnavailableReason::ShellLaunchUnconfirmed,
-                    None,
+                    Some(&error),
                 );
                 true
             }
-            // The child may be alive, but with its status unreadable it never
-            // opens observation: no liveness, no detection, no exit to wait
-            // for. Retiring the runtime ends it, and the pane stays as a
-            // placeholder saying why, as for a launch that failed. Preserve
-            // the channel error in the resume-specific failure record too.
-            LaunchOutcome::StatusUnavailable(error) => {
-                if kind == LaunchKind::AgentResume {
-                    self.fail_agent_resume(
-                        pane_id,
-                        ResumeUnavailableReason::LaunchStatusUnavailable,
-                        Some(&error),
-                    );
-                    return true;
-                }
+            LaunchOutcome::StatusUnavailable(error) if kind == LaunchKind::AgentResume => {
+                self.fail_agent_resume(
+                    pane_id,
+                    ResumeUnavailableReason::LaunchStatusUnavailable,
+                    Some(&error),
+                );
+                true
+            }
+            // Retire this generation to end any unobservable child and keep
+            // its queued death from erasing the cause and drive submission.
+            // A fast successful exec can also exit before confirmation.
+            LaunchOutcome::Unconfirmed(error) | LaunchOutcome::StatusUnavailable(error) => {
                 self.terminal_runtimes.remove(&pane_id);
                 self.state.record_pane_start_failure(
                     pane_id,
@@ -233,7 +222,12 @@ mod tests {
     }
 
     fn settle(app: &mut App, pane_id: PaneId, kind: LaunchKind) -> bool {
-        settle_as(app, pane_id, kind, LaunchOutcome::Unconfirmed)
+        settle_as(
+            app,
+            pane_id,
+            kind,
+            LaunchOutcome::Unconfirmed(std::io::Error::other("missing handshake")),
+        )
     }
 
     fn settle_as(app: &mut App, pane_id: PaneId, kind: LaunchKind, outcome: LaunchOutcome) -> bool {
@@ -465,14 +459,12 @@ mod tests {
     }
 
     #[test]
-    fn an_unconfirmed_fresh_launch_waits_for_the_death_that_follows() {
+    fn an_unconfirmed_fresh_launch_keeps_the_reason_after_runtime_removal() {
         let (mut app, pane_id) = app_with_launching_resume();
-
-        assert!(!settle(&mut app, pane_id, LaunchKind::Fresh));
-
+        assert!(settle(&mut app, pane_id, LaunchKind::Fresh));
         let terminal = app.state.terminal(pane_id).expect("terminal");
-        assert!(terminal.agent_resume().is_launching());
-        assert!(terminal.start_failure().is_none());
-        assert!(app.terminal_runtimes.get(&pane_id).is_some());
+        let failure = terminal.start_failure().expect("placeholder");
+        assert_eq!(failure.cause().as_deref(), Some("missing handshake"));
+        assert!(app.terminal_runtimes.get(&pane_id).is_none());
     }
 }

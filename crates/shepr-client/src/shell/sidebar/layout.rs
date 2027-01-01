@@ -609,7 +609,7 @@ fn resolve_expanded(
     );
     let (workspace_area, detail_area) =
         expanded_sidebar_sections(area, inputs.section_split, needed);
-    let section_divider = sidebar_section_divider_rect(area, inputs.section_split, needed);
+    let section_divider = sidebar_section_divider_rect(workspace_area, detail_area);
     let body = Rect::new(
         workspace_area.x,
         workspace_area.y.saturating_add(WORKSPACE_HEADER_ROWS),

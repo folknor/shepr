@@ -100,76 +100,50 @@ impl HostPixels {
         inner: ratatui::layout::Rect,
         extent: PanePixelExtent,
     ) -> Option<(u32, u32)> {
-        let child_width_px = u32::from(extent.width().get());
-        let child_height_px = u32::from(extent.height().get());
-        let (host_column, host_row) = self.geometry.cell(self.x, self.y)?;
-        let end_column = inner.x.checked_add(inner.width)?;
-        let end_row = inner.y.checked_add(inner.height)?;
-        if host_column < inner.x
-            || host_column >= end_column
-            || host_row < inner.y
-            || host_row >= end_row
-        {
+        if (inner.width, inner.height) != (extent.grid().cols(), extent.grid().rows()) {
             return None;
         }
-        Some((
-            map_axis_within_cell(
-                self.x,
-                host_column,
-                inner.x,
-                inner.width,
-                self.geometry.grid.cols.get(),
-                self.geometry.width_px,
-                child_width_px,
-            )?,
-            map_axis_within_cell(
-                self.y,
-                host_row,
-                inner.y,
-                inner.height,
-                self.geometry.grid.rows.get(),
-                self.geometry.height_px,
-                child_height_px,
-            )?,
-        ))
+        let (host_column, host_row) = self.geometry.cell(self.x, self.y)?;
+        let column = host_column.checked_sub(inner.x)?;
+        let row = host_row.checked_sub(inner.y)?;
+        if column >= inner.width || row >= inner.height {
+            return None;
+        }
+        // Use the pitch reported by CSI 16 t. Distributing a clamped
+        // extent's remainder across cells would shift later columns.
+        let (width, height) = extent.cell_pitch();
+        let (left, top) = extent.cell_origin(column, row);
+        let x = left + map_axis_within_cell(
+            self.x,
+            host_column,
+            self.geometry.cols(),
+            self.geometry.width_px,
+            width.get(),
+        )?;
+        let y = top + map_axis_within_cell(
+            self.y,
+            host_row,
+            self.geometry.rows(),
+            self.geometry.height_px,
+            height.get(),
+        )?;
+        extent.contains(x, y).then_some((x, y))
     }
 }
 
+/// Scale the zero-based offset inside a cell, excluding host padding.
 fn map_axis_within_cell(
     pixel: u32,
     host_cell: u16,
-    pane_start: u16,
-    pane_cells: u16,
     host_cells: u16,
     host_extent: u32,
-    child_extent: u32,
+    child_pitch: u32,
 ) -> Option<u32> {
-    let local_cell = host_cell.checked_sub(pane_start)?;
-    if local_cell >= pane_cells {
-        return None;
-    }
-    let host_grid_extent = grid_extent(host_cells, host_extent)?;
-    let source_start = boundary(host_cell, host_cells, host_grid_extent)?;
-    let source_end = boundary(host_cell.checked_add(1)?, host_cells, host_grid_extent)?;
-    let target_start = boundary(local_cell, pane_cells, child_extent)?;
-    let target_end = boundary(local_cell.checked_add(1)?, pane_cells, child_extent)?;
-    let source_width = source_end.checked_sub(source_start)?;
-    let target_width = target_end.checked_sub(target_start)?;
-    let offset = pixel.checked_sub(1)?.checked_sub(source_start)?;
-    if source_width == 0 || target_width == 0 || offset >= source_width {
-        return None;
-    }
-    target_start
-        .checked_add(scale(offset, source_width, target_width))?
-        .checked_add(1)
-}
-
-fn boundary(index: u16, count: u16, extent: u32) -> Option<u32> {
-    (count > 0 && index <= count && extent > 0).then(|| {
-        let value = u64::from(index) * u64::from(extent) / u64::from(count);
-        // value <= extent (a u32) because index <= count, so this never truncates.
-        u32::try_from(value).unwrap_or(extent)
-    })
+    let pitch = grid_extent(host_cells, host_extent)? / u32::from(host_cells);
+    let offset = pixel
+        .checked_sub(1)?
+        .checked_sub(u32::from(host_cell) * pitch)?;
+    (offset < pitch).then(|| scale(offset, pitch, child_pitch))
 }
 
 fn grid_extent(count: u16, extent: u32) -> Option<u32> {
@@ -203,6 +177,34 @@ mod tests {
             height,
         )
         .expect("test extent")
+    }
+
+    #[test]
+    fn mapped_pixels_round_trip_through_the_reported_pitch() {
+        use shepr_core::geometry::{CellPx, PaneGeometry};
+
+        let clamped = PaneGeometry::with_cell(1000, 3, CellPx::new(80, 20))
+            .pixel_extent()
+            .expect("cell");
+        assert_eq!(clamped.cell_origin(999, 0), (64_936, 1));
+        for child in [clamped, extent(7, 3, 53, 17)] {
+            let cols = child.grid().cols();
+            let rows = child.grid().rows();
+            let rect = ratatui::layout::Rect::new(0, 0, cols, rows);
+            let geometry = HostPixelExtent::new(cols, rows, u32::from(cols) * 10, 21)
+                .expect("host");
+            let (width, height) = child.cell_pitch();
+            for x in 1..=geometry.width_px() {
+                for y in 1..=geometry.height_px() {
+                    let (px, py) = HostPixels { x, y, geometry }
+                        .pane_position(rect, child)
+                        .expect("inside grid");
+                    assert!(child.contains(px, py));
+                    assert_eq!((px - 1) / width.get(), (x - 1) / 10);
+                    assert_eq!((py - 1) / height.get(), (y - 1) / 7);
+                }
+            }
+        }
     }
 
     #[test]

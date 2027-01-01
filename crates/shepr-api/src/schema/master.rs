@@ -256,6 +256,64 @@ pub enum DeployOperation {
     Preview,
 }
 
+/// A proposal can name a profile. Only policy can establish that its settings
+/// match the owner's order and the target catalog. On the wire these are
+/// respectively null, a name, or the complete settings including their name.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StartProfile {
+    #[default]
+    Unprofiled,
+    Named(String),
+    Reviewed(super::drive::LaunchProfile),
+}
+
+// Serde passes the fields of a struct variant in declaration order.
+type StartFields = (
+    StartProfile,
+    bool,
+    super::drive::DriveAgent,
+    String,
+    String,
+    String,
+);
+
+// Older conversation rows stored the review beside the proposed name.
+// Only a matching pair is evidence of a review. Keep the original proposal
+// readable even if the extra field was stale or supplied by the model.
+fn read_start<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<StartFields, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Fields {
+        #[serde(default)]
+        profile: StartProfile,
+        resolved: Option<super::drive::LaunchProfile>,
+        #[serde(default)]
+        show: bool,
+        #[serde(default)]
+        agent: super::drive::DriveAgent,
+        machine: String,
+        project: String,
+        text: String,
+    }
+
+    let fields = Fields::deserialize(deserializer)?;
+    let profile = match (fields.profile, fields.resolved) {
+        (StartProfile::Named(name), Some(review)) if name == review.name => {
+            StartProfile::Reviewed(review)
+        }
+        (profile, _) => profile,
+    };
+    Ok((
+        profile,
+        fields.show,
+        fields.agent,
+        fields.machine,
+        fields.project,
+        fields.text,
+    ))
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "drive", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
@@ -302,13 +360,10 @@ pub enum Action {
         pane_id: PublicPaneId,
         submission: String,
     },
+    #[serde(deserialize_with = "read_start")]
     Start {
-        profile: Option<String>,
-        #[serde(default)]
-        resolved: Option<super::drive::LaunchProfile>,
-        #[serde(default)]
+        profile: StartProfile,
         show: bool,
-        #[serde(default)]
         agent: super::drive::DriveAgent,
         machine: String,
         project: String,
@@ -626,7 +681,6 @@ impl Action {
             }
             Action::Start {
                 profile,
-                resolved,
                 show,
                 agent,
                 machine,
@@ -636,11 +690,11 @@ impl Action {
                 format!(
                     "Start {agent:?} in a new workspace for {project} on {machine}{}. {}Send this task and wait for its receipt.",
                     if *show { " and open its pane" } else { "" },
-                    resolved
-                        .as_ref()
-                        .map(|p| format!("{} ", p.describe()))
-                        .or_else(|| profile.as_ref().map(|n| format!("Profile {n}. ")))
-                        .unwrap_or_default()
+                    match profile {
+                        StartProfile::Unprofiled => String::new(),
+                        StartProfile::Named(name) => format!("Profile {name}. "),
+                        StartProfile::Reviewed(review) => format!("{} ", review.describe()),
+                    }
                 ),
                 Some(text),
             ),
@@ -707,6 +761,35 @@ impl Action {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_starts_read_back_as_one_profile_choice() {
+        use serde_json::json;
+
+        let mut row = json!({
+            "drive": "start", "machine": "desk", "project": "fern", "text": "review"
+        });
+        for (name, review, expected) in [
+            (json!(null), json!(null), json!(null)),
+            (json!("light"), json!(null), json!("light")),
+            (json!("light"), json!({"name":"other"}), json!("light")),
+            (json!("light"), json!({"name":"light"}), json!({"name":"light"})),
+        ] {
+            row["profile"] = name;
+            row["resolved"] = review;
+            let action: Action = serde_json::from_value(row.clone()).expect("old start");
+            let wire = json!(action);
+            assert!(wire.get("resolved").is_none());
+            if expected.is_object() {
+                assert_eq!(wire["profile"]["name"], expected["name"]);
+            } else {
+                assert_eq!(wire["profile"], expected);
+            }
+            assert_eq!(serde_json::from_value::<Action>(wire).expect("start"), action);
+        }
+        row["typo"] = json!(true);
+        assert!(serde_json::from_value::<Action>(row).is_err());
+    }
 
     #[test]
     fn turns_split_without_losing_the_boundary() {

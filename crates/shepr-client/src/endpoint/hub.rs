@@ -755,7 +755,9 @@ impl EndpointHub {
                         repaint |= shell.drop_request(&request.id, shell::DropReason::Unsent);
                     }
                 }
-                shell::ClientShellAction::ClipboardWrite(bytes) => clipboard.push(bytes),
+                shell::ClientShellAction::ClipboardWrite(text) => {
+                    clipboard.push(text.into_bytes());
+                }
                 shell::ClientShellAction::ConnectMachine(endpoint_id) => {
                     let mode = shepr_remote::ConnectMode::Start;
                     if self.supervisors.request(&endpoint_id, mode, now)

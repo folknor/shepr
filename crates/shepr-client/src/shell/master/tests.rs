@@ -590,7 +590,7 @@ fn history_is_read_only_and_copy_uses_the_shared_markdown_text() {
     assert!(frame.contains("Lit  | 2"));
     let copy = press(&mut state, KeyCode::F(7), KeyModifiers::NONE);
     assert!(
-        matches!(copy.actions.as_slice(), [ClientShellAction::ClipboardWrite(bytes)] if *bytes == shepr_chat::parse(text).plain().as_bytes())
+        matches!(copy.actions.as_slice(), [ClientShellAction::ClipboardWrite(answer)] if answer.as_str() == shepr_chat::parse(text).plain())
     );
     key(&mut state, KeyCode::PageUp);
     assert!(matches!(

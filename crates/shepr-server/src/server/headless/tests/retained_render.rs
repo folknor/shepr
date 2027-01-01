@@ -398,7 +398,7 @@ async fn retained_patches_only_reach_shells_viewing_the_dirty_workspace() {
     // changing any recorded geometry.
     let _ = server.claim_shell_workspace_geometry(ClientId::test_new(8));
     assert_eq!(
-        server.clients.geometry_controller(&second_workspace_id),
+        server.clients.geometry_preference(&second_workspace_id),
         Some(ClientId::test_new(8))
     );
     assert!(

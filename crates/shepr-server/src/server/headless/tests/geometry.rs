@@ -383,12 +383,12 @@ async fn geometry_reapply_replaces_a_controller_that_left_the_workspace() {
     // moves and no geometry changes.
     let _ = server.claim_shell_workspace_geometry(ClientId::test_new(67));
     assert_eq!(
-        server.clients.geometry_controller(&third_workspace_id),
+        server.clients.geometry_preference(&third_workspace_id),
         Some(ClientId::test_new(67))
     );
     assert!(server.place_test_client_on_workspace(ClientId::test_new(68), &second_workspace_id));
     assert_eq!(
-        server.clients.geometry_controller(&second_workspace_id),
+        server.clients.geometry_preference(&second_workspace_id),
         Some(ClientId::test_new(67))
     );
     let (lower_control, _) = connect_test_shell(&mut server, 66, 90, 25);
@@ -405,7 +405,7 @@ async fn geometry_reapply_replaces_a_controller_that_left_the_workspace() {
     assert!(server.reapply_controlled_shell_workspace_geometry());
 
     assert_eq!(
-        server.clients.geometry_controller(&second_workspace_id),
+        server.clients.geometry_preference(&second_workspace_id),
         Some(ClientId::test_new(68))
     );
     assert_ne!(
@@ -456,7 +456,7 @@ async fn controller_disconnect_hands_geometry_to_a_remaining_viewer() {
     server.remove_client_if_present(ClientId::test_new(31));
 
     assert_eq!(
-        server.clients.geometry_controller(&second_workspace_id),
+        server.clients.geometry_preference(&second_workspace_id),
         Some(ClientId::test_new(32))
     );
     assert_eq!(
@@ -808,6 +808,10 @@ async fn an_immediate_application_supersedes_a_deferred_resize() {
     set_headless_size(&mut server, 60, 14);
     assert!(server.apply_workspace_geometry(&workspace_id, crate::app::PaneResizeTiming::Settled));
     assert!(server.app.pane_resize_deadline().is_some());
+    // The workspace already records the target, but the pane still moves.
+    assert!(
+        server.apply_workspace_geometry(&workspace_id, crate::app::PaneResizeTiming::Immediate)
+    );
     assert!(
         !server.apply_workspace_geometry(&workspace_id, crate::app::PaneResizeTiming::Immediate)
     );

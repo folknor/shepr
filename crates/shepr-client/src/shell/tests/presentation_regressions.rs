@@ -1,7 +1,7 @@
 use crate::endpoint::ClientEndpointId;
 use crate::shell::config::ClientShellConfig;
 use crate::shell::navigation::location::{Location, LocationTarget};
-use crate::shell::notices::ClientEndpointNoticeKind;
+use crate::shell::notices::NoticeCause;
 use crate::shell::overlays::Overlay;
 use crate::shell::state::{ClientShellAction, ClientShellInput, ClientShellState};
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -256,9 +256,8 @@ fn help_scroll_survives_a_window_too_small_for_help() {
 fn client_presentation_regression_notice_card_keeps_diagnostic_lines_visible() {
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&ClientConfig::default()));
     state.set_snapshot(Box::new(snapshot()));
-    assert!(state.push_endpoint_notice(
-        ClientEndpointNoticeKind::Unavailable,
-        crate::shell::notices::NoticeCode::MachineDiagnostic,
+    assert!(state.notices.push(
+        NoticeCause::Diagnostic(ClientEndpointId::Local),
         "Buildbox: restart shepr to authenticate",
         "first diagnostic line\nsecond diagnostic line\nthird diagnostic line",
     ));
@@ -295,7 +294,7 @@ fn restore_cards_keep_the_source_boot_and_survive_projection_resets() {
     rebooted.boot_id = crate::tests::test_boot_id("rebooted");
     state.set_snapshot(Box::new(rebooted));
     assert_eq!(
-        state.notices.visible().expect("first card").key.boot_id,
+        state.notices.visible().expect("first card").key.boot_id(),
         Some(first)
     );
     let now = std::time::Instant::now();
@@ -306,7 +305,7 @@ fn restore_cards_keep_the_source_boot_and_survive_projection_resets() {
             .repaint
     );
     assert_eq!(
-        state.notices.visible().expect("second card").key.boot_id,
+        state.notices.visible().expect("second card").key.boot_id(),
         Some(second)
     );
     assert_eq!(
@@ -424,7 +423,7 @@ fn transient_cards_do_not_discard_queued_restore_cards() {
         backup_dir: "/state/session-backups".into(),
     };
     state.receive_restore_notice(&ClientEndpointId::Local, &boot, &kind);
-    state.receive_paste_rejection("too large".into());
+    state.copy_unassisted("helper");
     let now = std::time::Instant::now();
     state.notices.drawn(now);
     assert!(
@@ -433,7 +432,7 @@ fn transient_cards_do_not_discard_queued_restore_cards() {
             .repaint
     );
     assert_eq!(
-        state.notices.visible().expect("restore card").key.boot_id,
+        state.notices.visible().expect("restore card").key.boot_id(),
         Some(boot)
     );
 }
@@ -471,7 +470,7 @@ fn dismissing_a_restore_card_immediately_shows_the_next_queued_card() {
             .visible()
             .expect("second restore card")
             .key
-            .boot_id,
+            .boot_id(),
         Some(second)
     );
     assert_eq!(state.notices.queued(), 0);

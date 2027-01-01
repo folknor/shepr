@@ -149,7 +149,7 @@ mod tests {
                     start_ticks: 0,
                 },
                 name: "zsh".to_string(),
-                argv: Some(vec!["zsh".to_string()]),
+                argv: Ok(vec!["zsh".to_string()]),
             }],
         }
     }
@@ -172,7 +172,7 @@ mod tests {
                         start_ticks: 0,
                     },
                     name: "droid".to_string(),
-                    argv: Some(vec!["droid".to_string()]),
+                    argv: Ok(vec!["droid".to_string()]),
                 }],
             }),
         ));

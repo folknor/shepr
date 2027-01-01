@@ -5,7 +5,7 @@
 //! semantics, including the protocol-correct refusal of a connection over the
 //! limit.
 
-use std::io;
+use std::io::{self, Write};
 use std::time::Instant;
 
 use tracing::debug;
@@ -15,6 +15,7 @@ use crate::limits::{
     FINAL_SAVE_ANSWER_TIMEOUT, INITIAL_REQUEST_READ_CHUNK_BYTES, MAX_INITIAL_REQUEST_BYTES,
     MAX_RESPONSE_BYTES, ORDINARY_REQUEST_TIMEOUT, STREAM_WRITE_TIMEOUT,
 };
+use crate::logging::{request_label, request_worker};
 use crate::schema::{
     AppRequest, ErrorResponse, MethodRoute, MethodTraits, Request, ResponseResult, SocketMethod,
     SuccessResponse,
@@ -59,14 +60,23 @@ pub(super) fn reject_busy_connection(
             None
         }
     };
-    send_busy_refusal(stream, request_id.as_deref(), admission);
+    let body = busy_refusal(request_id.as_deref(), admission);
+    if let Err(err) = write_text_line_allow_disconnect(&mut stream, &body) {
+        debug!(error = %err, "failed to send API connection limit refusal");
+    }
 }
 
-pub(super) fn send_busy_refusal(
-    mut stream: LocalStream,
-    request_id: Option<&str>,
-    admission: &ConnectionAdmission,
-) {
+/// Last resort on the accept thread. A short write or a full socket ends the
+/// attempt. Only a complete line can confirm the refusal to the caller.
+pub(super) fn try_send_busy_refusal(mut stream: LocalStream, admission: &ConnectionAdmission) {
+    if stream.set_nonblocking(true).is_ok() {
+        let mut body = busy_refusal(None, admission);
+        body.push('\n');
+        let _ = stream.write(body.as_bytes());
+    }
+}
+
+fn busy_refusal(request_id: Option<&str>, admission: &ConnectionAdmission) -> String {
     let response = ErrorResponse {
         id: request_id.map(str::to_owned),
         error: crate::error::ApiError::new(
@@ -78,10 +88,7 @@ pub(super) fn send_busy_refusal(
         )
         .into_body(),
     };
-    let body = crate::serialize_response_or_error(request_id.unwrap_or_default(), &response);
-    if let Err(err) = write_text_line_allow_disconnect(&mut stream, &body) {
-        debug!(error = %err, "failed to send API connection limit refusal");
-    }
+    crate::serialize_response_or_error(request_id.unwrap_or_default(), &response)
 }
 
 /// Only the connection service can supply the peer. The app supplies the
@@ -168,7 +175,14 @@ pub(super) fn handle_connection(
             // Recover correlation without relaxing typed request validation or accepting
             // ambiguous duplicate IDs. Invalid JSON and non-string IDs stay uncorrelated.
             let id = request_id_from_line(line);
-            shepr_platform::structured_log!(WARN, event = api.request, outcome = Invalid, request_id = ?id, error_category = ?request_error.classify(), line = request_error.line(), column = request_error.column(), "invalid API request");
+            shepr_platform::structured_log!(
+                WARN, event = api.request, outcome = Invalid,
+                worker = ?request_worker(),
+                error_category = ?request_error.classify(),
+                line = request_error.line(),
+                column = request_error.column(),
+                "invalid API request"
+            );
             let response = ErrorResponse {
                 id,
                 error: crate::error::ApiError::new(
@@ -406,7 +420,14 @@ fn stop_server<'a>(
             ));
         }
     }
-    shepr_platform::structured_log!(INFO, event = server.stop, outcome = Accepted, request_id = id, boot_id = %actual, expected_boot_id = ?expected_boot_id, "server stop accepted");
+    shepr_platform::structured_log!(
+        INFO, event = server.stop, outcome = Accepted,
+        request_label = request_label(id),
+        worker = ?request_worker(),
+        boot_id = %actual,
+        expected_boot_id = ?expected_boot_id,
+        "server stop accepted"
+    );
     let answer = server_stop.reserve_answer();
     server_stop.request(crate::StopReason::ApiStop { caller: peer() });
     // The answer waits for the final save so it can carry its result. The
@@ -533,7 +554,7 @@ fn dispatch_to_app_result(
     Option<std::sync::mpsc::Receiver<crate::error::ApiResult>>,
 ) {
     let (respond_to, response_rx) = std::sync::mpsc::channel();
-    let request_id = request.id.clone();
+    let label = request_label(&request.id);
     if let Err(err) = api_tx.try_send(ApiRequestMessage {
         request,
         probe,
@@ -551,7 +572,12 @@ fn dispatch_to_app_result(
                 "API request handler is unavailable",
             ),
         };
-        tracing::debug!(request_id, %message, "API request was not queued");
+        tracing::debug!(
+            request_label = label,
+            worker = ?request_worker(),
+            %message,
+            "API request was not queued"
+        );
         return (
             Err(crate::error::ApiError::new(code, message).refused()),
             None,
@@ -1380,6 +1406,76 @@ mod tests {
         let parsed: SuccessResponse =
             serde_json::from_str(&response.body).expect("test precondition");
         assert_eq!(parsed.id, "req_2");
+    }
+
+    #[test]
+    fn request_logs_exclude_private_ids_even_on_parse_failure_and_stop() {
+        use tracing::span::{Attributes, Id, Record};
+
+        struct Capture(Arc<std::sync::Mutex<String>>);
+
+        impl tracing::Subscriber for Capture {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut log = self.0.lock().expect("capture");
+                event.record(&mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    log.push_str(&format!(" {}={value:?}", field.name()));
+                });
+            }
+        }
+
+        let log = Arc::default();
+        let _capture = tracing::subscriber::set_default(Capture(Arc::clone(&log)));
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let id = "private-marker".repeat(1024);
+        assert_eq!(request_label(&"x".repeat(MAX_INITIAL_REQUEST_BYTES)), "other");
+        for known in [
+            crate::schema::RequestId::OperatorStop,
+            crate::schema::RequestId::StartupRestart,
+        ] {
+            assert_eq!(request_label(known.as_str()), known.as_str());
+        }
+        for method in ["unknown", "ping", "detect.capture", "server.stop"] {
+            let stop = running();
+            stop.complete_final_save(None);
+            let (mut client, server) = LocalStream::pair().expect("pair");
+            let params = if method == "detect.capture" {
+                serde_json::json!({"pane_id":"w1:p1"})
+            } else {
+                serde_json::json!({})
+            };
+            let line = serde_json::json!({"id":id,"method":method,"params":params});
+            writeln!(client, "{line}").expect("request");
+            serve_connection_with_stop(server, &tx, &app_admission(Arc::default()), &stop)
+                .expect("serve");
+            let answer: serde_json::Value = serde_json::from_str(&read_line(&mut client))
+                .expect("answer");
+            assert_eq!(answer["id"], id);
+        }
+        let log = log.lock().expect("capture");
+        for expected in [
+            "invalid API request",
+            "server stop accepted",
+            "api request completed",
+            "worker=",
+            "other",
+        ] {
+            assert!(log.contains(expected), "missing {expected}");
+        }
+        assert!(!log.contains("private-marker"));
     }
 
     #[test]

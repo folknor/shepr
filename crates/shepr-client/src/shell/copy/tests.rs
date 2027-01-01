@@ -1768,10 +1768,7 @@ fn retained_selection_copy_suppresses_key_repeats() {
     state.mouse_selection.selection = Some(selection);
     // Repeats and releases only exist when the host reports event types, which
     // is also what makes the press take a lease.
-    state.host_keyboard_mode = shepr_termio::input::HostKeyboardInputMode {
-        reports_event_types: true,
-        reports_all_keys: false,
-    };
+    state.host_keyboard_mode = shepr_termio::input::HostKeyboardInputMode::EventTypes;
 
     let key = shepr_term::key::TerminalKey::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
     let press = state.handle_raw_events(vec![RawInputEvent::Key(key.clone())]);
@@ -2887,9 +2884,7 @@ fn an_ignored_answer_still_reports_its_server_error() {
     assert!(s.ledger.contains(&current));
     assert!(
         s.notices
-            .timeout_suppressed(crate::shell::notices::NoticeCode::Command(
-                shepr_protocol::command::CommandKind::PaneCopySearch
-            ))
+            .timeout_suppressed(shepr_protocol::command::CommandKind::PaneCopySearch)
     );
     abandon_through_a_full_queue(&mut s);
     let another = copy_search(&mut s);
@@ -2899,9 +2894,7 @@ fn an_ignored_answer_still_reports_its_server_error() {
     answer(&mut s, &another, Ok(copy_search_result(Vec::new(), None)));
     assert!(
         !s.notices
-            .timeout_suppressed(crate::shell::notices::NoticeCode::Command(
-                shepr_protocol::command::CommandKind::PaneCopySearch
-            ))
+            .timeout_suppressed(shepr_protocol::command::CommandKind::PaneCopySearch)
     );
     assert!(s.copy_in_flight());
     assert!(s.ledger.contains(&current));
@@ -3108,9 +3101,9 @@ fn stale_motion_after_resize_or_screen_switch_replays_the_next_key() {
 
 #[test]
 fn replayed_generated_text_uses_the_press_reporting_mode() {
-    use shepr_termio::input::HostKeyboardInputMode;
+    use shepr_termio::input::HostKeyboardInputMode::{EventTypes, ReportAll};
 
-    for reports_all_keys in [false, true] {
+    for (mode, later) in [(EventTypes, ReportAll), (ReportAll, EventTypes)] {
         let (mut state, id) = shell_awaiting_copy_operation(b"");
         state.handle_input_bytes(b"q");
         let key = shepr_term::key::TerminalKey::new(KeyCode::Char('x'), KeyModifiers::empty())
@@ -3119,17 +3112,11 @@ fn replayed_generated_text_uses_the_press_reporting_mode() {
             vec![crate::events::ParsedHostInput {
                 event: RawInputEvent::Key(key),
                 pixel_mouse: None,
-                keyboard_mode: HostKeyboardInputMode {
-                    reports_event_types: true,
-                    reports_all_keys,
-                },
+                keyboard_mode: mode,
             }],
             state.now,
         );
-        state.host_keyboard_mode = HostKeyboardInputMode {
-            reports_event_types: true,
-            reports_all_keys: !reports_all_keys,
-        };
+        state.host_keyboard_mode = later;
         answer_motion_in_place(&mut state, &id);
         let lost = state.handle_raw_events(vec![RawInputEvent::OuterFocusLost]);
         let released = lost.requests.iter().any(|request| {
@@ -3146,6 +3133,6 @@ fn replayed_generated_text_uses_the_press_reporting_mode() {
                     ))
             )
         });
-        assert_eq!(released, reports_all_keys);
+        assert_eq!(released, mode == ReportAll);
     }
 }

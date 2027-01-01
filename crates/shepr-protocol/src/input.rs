@@ -268,8 +268,9 @@ impl std::ops::BitOrAssign for WireModifiers {
 /// Keys are semantic rather than outer-terminal VT bytes so the target pane can
 /// encode them for the child application's negotiated keyboard protocol.
 /// A key carries no physical key identity: the Linux host terminal reports
-/// none, so a key is identified by its code alone, and a press that committed
-/// `generated_text` gets no release.
+/// none, so a key is identified by its code alone. Report-all hosts can
+/// release even a key that committed text. The client clears that text on
+/// release. The server only tracks presses without generated text.
 ///
 /// `Key` is deliberately not `shepr_term::key::TerminalKey`: that type holds
 /// crossterm's `KeyCode`, `KeyModifiers` and `KeyEventKind`, which have no

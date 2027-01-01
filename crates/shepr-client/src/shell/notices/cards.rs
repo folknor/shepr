@@ -1,20 +1,15 @@
-use crate::endpoint::ClientEndpointStatus;
-use crate::limits::{NOTICE_CARD_RIGHT_MARGIN, NOTICE_CARD_TOP_MARGIN};
-use crate::shell::notices::ClientEndpointNoticeKind;
-use crate::shell::notices::ClientVisibleEndpointNotice;
-use ratatui::buffer::Buffer;
-use ratatui::style::{Modifier, Style};
-
-use crate::endpoint::ClientEndpointId;
+use crate::endpoint::{ClientEndpointId, ClientEndpointStatus};
+use crate::limits::{MAX_MACHINE_DIAGNOSTIC_CHARS, NOTICE_CARD_RIGHT_MARGIN, NOTICE_CARD_TOP_MARGIN};
 use crate::shell::endpoints::endpoint_status_presentation;
+use crate::shell::notices::ClientVisibleEndpointNotice;
 use crate::shell::palette::Palette;
+use crate::shell::presentation::text::{put_text, truncate_end};
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-
-use ratatui::{
-    style::Color,
-    text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap},
-};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget};
+use unicode_segmentation::UnicodeSegmentation;
 
 /// A closed reason for endpoint-unavailable text. The endpoint label and the
 /// sentence are composed here so callers cannot quietly invent competing wording.
@@ -81,6 +76,36 @@ impl EndpointNotice {
     }
 }
 
+/// Each row includes its line ending so the lengths give byte offsets
+/// for paging. Drawing a page only walks the graphemes that fit on it.
+pub(super) fn body_rows(mut body: &str, card_width: u16) -> impl Iterator<Item = &str> {
+    let width = usize::from(card_width.saturating_sub(4)).max(1);
+    std::iter::from_fn(move || {
+        if body.is_empty() {
+            return None;
+        }
+        let mut used = 0;
+        let mut end = body.len();
+        for (index, grapheme) in body.grapheme_indices(true) {
+            if grapheme.ends_with('\n') {
+                end = index + grapheme.len();
+                break;
+            }
+            used += shepr_term::width::text_width(grapheme);
+            if used > width && index > 0 {
+                end = index;
+                break;
+            }
+        }
+        let (row, rest) = body.split_at(end);
+        body = rest;
+        Some(row)
+    })
+}
+
+/// Two borders, the status dot and space, and four columns of text.
+pub(in crate::shell) const READABLE_WIDTH: u16 = 8;
+
 /// Where a notice card anchored to the top-right corner of `area` goes: below `top_offset`
 /// rows and `NOTICE_CARD_TOP_MARGIN` more, `NOTICE_CARD_RIGHT_MARGIN` columns in from the
 /// right edge, and never wider than `area` less that margin, so a long line wraps inside it.
@@ -101,23 +126,27 @@ fn notification_card_rect(
     // Explicit machine diagnostic cards can grow for their full body. Automatic notices show a
     // preview capped below, while the machine badge can reopen the complete diagnostic. A click
     // anywhere on the card dismisses it.
-    let content_width = body
-        .lines()
-        .map(shepr_term::width::text_width)
-        .chain([shepr_term::width::text_width(title)])
-        .max()
-        .unwrap_or(0)
-        .saturating_add(6);
-    let width = u16::try_from(content_width)
-        .unwrap_or(u16::MAX)
-        .min(max_width);
+    // Bound sizing work even when a long diagnostic is open on every repaint.
+    let width = if body.chars().nth(MAX_MACHINE_DIAGNOSTIC_CHARS).is_some() {
+        max_width
+    } else {
+        let content_width = body
+            .lines()
+            .map(shepr_term::width::text_width)
+            .chain([shepr_term::width::text_width(title)])
+            .max()
+            .unwrap_or(0)
+            .saturating_add(6);
+        u16::try_from(content_width)
+            .unwrap_or(u16::MAX)
+            .max(READABLE_WIDTH)
+            .min(max_width)
+    };
     let desired_height = if body.is_empty() {
         3
     } else {
-        let body_rows = Paragraph::new(body.lines().map(Line::from).collect::<Vec<_>>())
-            .wrap(Wrap { trim: false })
-            .line_count(width.saturating_sub(4));
-        let body_rows = body_row_limit.map_or(body_rows, |limit| body_rows.min(limit));
+        let limit = body_row_limit.unwrap_or(usize::from(area.height));
+        let body_rows = body_rows(body, width).take(limit).count();
         u16::try_from(body_rows.saturating_add(3)).unwrap_or(u16::MAX)
     };
     let top = top_offset.saturating_add(NOTICE_CARD_TOP_MARGIN);
@@ -130,53 +159,6 @@ fn notification_card_rect(
     let max_y = area.bottom().saturating_sub(height).max(area.y);
     let y = area.y.saturating_add(top).clamp(area.y, max_y);
     Rect::new(x, y, width, height)
-}
-
-/// Draws a notice card into `rect`, which `notification_card_rect` placed.
-fn draw_notification_card(
-    buffer: &mut Buffer,
-    rect: Rect,
-    title: &str,
-    body: &str,
-    dot_color: Color,
-    palette: &Palette,
-) {
-    if rect.is_empty() {
-        return;
-    }
-    let body_paragraph = Paragraph::new(
-        body.lines()
-            .map(|line| Line::from(Span::styled(line, Style::default().fg(palette.overlay0))))
-            .collect::<Vec<_>>(),
-    )
-    .wrap(Wrap { trim: false });
-    Clear.render(rect, buffer);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(palette.overlay0))
-        .style(Style::default().bg(palette.panel_bg));
-    let inner = block.inner(rect);
-    block.render(rect, buffer);
-    Paragraph::new(Line::from(vec![
-        Span::styled("●", Style::default().fg(dot_color)),
-        Span::raw(" "),
-        Span::styled(
-            title,
-            Style::default()
-                .fg(palette.text)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]))
-    .render(Rect::new(inner.x, inner.y, inner.width, 1), buffer);
-    if !body.is_empty() && inner.height > 1 {
-        let body_area = Rect::new(
-            inner.x.saturating_add(2),
-            inner.y + 1,
-            inner.width.saturating_sub(2),
-            inner.height.saturating_sub(1),
-        );
-        Widget::render(body_paragraph, body_area, buffer);
-    }
 }
 
 /// Where the lifecycle banner goes: the first row of `area`, right-aligned. Empty when
@@ -235,7 +217,7 @@ pub(in crate::shell) fn notice_card_rect(
         &notice.title,
         &notice.body,
         top_offset,
-        notice.key.code.automatic_body_row_limit(),
+        notice.key.automatic_body_row_limit(),
     )
 }
 
@@ -246,18 +228,61 @@ pub(in crate::shell) fn draw_notice_card(
     notice: &ClientVisibleEndpointNotice,
     palette: &Palette,
 ) {
-    draw_notification_card(
+    if rect.is_empty() {
+        return;
+    }
+    Clear.render(rect, buffer);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.overlay0))
+        .style(Style::default().bg(palette.panel_bg));
+    let inner = block.inner(rect);
+    block.render(rect, buffer);
+    if inner.is_empty() {
+        return;
+    }
+    let color = if notice.key.warning() {
+        palette.yellow
+    } else {
+        palette.red
+    };
+    let width = inner.width.saturating_sub(2);
+    let title = truncate_end(&notice.title, usize::from(width));
+    Paragraph::new(Line::from(vec![
+        Span::styled("\u{25cf}", Style::default().fg(color)),
+        Span::raw(" "),
+        Span::styled(
+            title,
+            Style::default().fg(palette.text).add_modifier(Modifier::BOLD),
+        ),
+    ]))
+    .render(Rect::new(inner.x, inner.y, inner.width, 1), buffer);
+
+    let mut lines = body_rows(&notice.body[notice.scroll..], rect.width);
+    for y in inner.y + 1..inner.bottom() {
+        let Some(line) = lines.next() else { break };
+        put_text(
+            buffer,
+            inner.x + 2,
+            y,
+            width,
+            line.trim_end_matches(['\r', '\n']),
+            Style::default().fg(palette.overlay0),
+        );
+    }
+    let marker = match (notice.scroll > 0, lines.next().is_some()) {
+        (false, false) => return,
+        (true, false) => "^ back",
+        (true, true) if inner.width >= 8 => "^ v more",
+        (_, true) => "v more",
+    };
+    put_text(
         buffer,
-        rect,
-        &notice.title,
-        &notice.body,
-        match notice.key.kind {
-            ClientEndpointNoticeKind::Rejected => palette.red,
-            ClientEndpointNoticeKind::Timeout | ClientEndpointNoticeKind::Unavailable => {
-                palette.yellow
-            }
-        },
-        palette,
+        inner.x,
+        rect.bottom() - 1,
+        inner.width,
+        marker,
+        Style::default().fg(palette.text).bg(palette.panel_bg),
     );
 }
 

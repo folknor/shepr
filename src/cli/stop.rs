@@ -59,34 +59,12 @@ pub(super) fn run_stop_command(command: &Command) -> super::CliResult<i32> {
     Ok(0)
 }
 
-fn running_deploy(master: &std::path::Path) -> std::io::Result<bool> {
-    let files = match std::fs::read_dir(master) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        result => result?,
-    };
-    let mut result = Ok(false);
-    for entry in files {
-        match entry {
-            Ok(file) if file.path().extension().is_some_and(|ext| ext == "running") => {
-                match shepr_paths::deploy_running(&file.path()) {
-                    Ok(true) => return Ok(true),
-                    Ok(false) => {}
-                    Err(error) => result = Err(error),
-                }
-            }
-            Err(error) => result = Err(error),
-            Ok(_) => {}
-        }
-    }
-    result
-}
-
 fn with_notice<T>(
     paths: &shepr_paths::AppPaths,
     mut output: impl Write,
     stop: impl FnOnce() -> T,
 ) -> (T, super::CliResult<()>) {
-    let notice = match running_deploy(&paths.data_dir().join("master")) {
+    let notice = match shepr_paths::MasterPaths::new(paths.data_dir()).running_deploy() {
         Ok(false) => Ok(()),
         Ok(true) => writeln!(
             output,
@@ -254,11 +232,12 @@ mod tests {
     fn uncertain_deploy_and_broken_warning_still_run_stop() {
         let scratch = crate::test_support::ScratchDir::new("stop-notice");
         let paths = shepr_paths::AppPaths::test_at(scratch.socket_root());
-        let master = paths.data_dir().join("master");
-        assert!(!running_deploy(&master).expect("missing directory"));
-        std::fs::create_dir_all(&master).expect("master");
-        std::os::unix::fs::symlink("missing", master.join("deploy-test.running")).expect("link");
-        assert!(running_deploy(&master).is_err());
+        let master = shepr_paths::MasterPaths::new(paths.data_dir());
+        assert!(!master.running_deploy().expect("missing directory"));
+        std::fs::create_dir_all(master.root()).expect("master");
+        std::os::unix::fs::symlink("missing", master.attempt("test", 1).running())
+            .expect("link");
+        assert!(master.running_deploy().is_err());
         let mut warning = Vec::new();
         let (result, written) = with_notice(&paths, &mut warning, || 7);
         assert_eq!(result, 7);

@@ -36,7 +36,12 @@ pub(crate) fn serialize_response_or_error_with_outcome<T: serde::Serialize>(
             outcome: error::ApiLogOutcome::Ok,
         },
         Err(error) => {
-            shepr_platform::structured_log!(ERROR, event = api.response_encode, outcome = Error, request_id, %error, "failed to serialize API response");
+            shepr_platform::structured_log!(
+                ERROR, event = api.response_encode, outcome = Error,
+                request_label = logging::request_label(request_id),
+                error_category = ?error.classify(),
+                "failed to serialize API response"
+            );
             error::EncodedApiResponse {
                 body: serde_json::json!({
                     "id": request_id,
@@ -59,7 +64,11 @@ pub fn send_api_response(
     response: error::ApiResult,
 ) {
     if respond_to.send(response).is_err() {
-        tracing::debug!(request_id, method, "API response receiver was dropped");
+        tracing::debug!(
+            request_label = logging::request_label(request_id),
+            method,
+            "API response receiver was dropped"
+        );
     }
 }
 

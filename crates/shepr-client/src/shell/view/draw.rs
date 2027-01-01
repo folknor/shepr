@@ -199,27 +199,17 @@ pub(super) fn draw_frame(state: &ClientShellState, view: &ShellView) -> Option<D
         effects.pane_cursor_overridden = true;
         frame.set_cursor(None);
     }
-    if view.lifecycle.is_some() || view.notice.is_some() {
-        // Banner and card are opaque: they draw into a fresh scratch buffer and the frame
-        // takes exactly their rects.
+    if let Some(banner) = &view.lifecycle {
         let mut scratch = Buffer::empty(screen);
-        let mut opaque = Vec::new();
-        if let Some(banner) = &view.lifecycle {
-            cards::draw_lifecycle_banner(
-                &mut scratch,
-                banner.rect,
-                &banner.label,
-                banner.status,
-                palette,
-            );
-            opaque.push(banner.rect);
-        }
-        if let (Some(card), Some(notice)) = (&view.notice, state.notices.visible()) {
-            cards::draw_notice_card(&mut scratch, card.rect, notice, palette);
-            opaque.push(card.rect);
-        }
-        effects.pane_cells_occluded |= opaque.iter().any(|rect| !rect.is_empty());
-        frame.overwrite(&opaque, &scratch);
+        cards::draw_lifecycle_banner(
+            &mut scratch,
+            banner.rect,
+            &banner.label,
+            banner.status,
+            palette,
+        );
+        effects.pane_cells_occluded |= !banner.rect.is_empty();
+        frame.overwrite(&[banner.rect], &scratch);
     }
     if !state.config.native_window
         && let Some(overlay) = state.overlay.as_ref()
@@ -271,7 +261,7 @@ pub(super) fn draw_frame(state: &ClientShellState, view: &ShellView) -> Option<D
             frame.set_cursor(None);
         }
     }
-    // The mode bar is drawn last, after banners and notices, and only when no overlay is open
+    // The mode bar is drawn after banners, and only when no overlay is open
     // (an overlay that does not fit still counts as open). It draws into a scratch buffer like
     // the overlays. Its pane-cursor suppression is its own rule, distinct from an overlay's
     // returned input cursor: a pane cursor on the bar's row would show through the bar.
@@ -291,6 +281,20 @@ pub(super) fn draw_frame(state: &ClientShellState, view: &ShellView) -> Option<D
             if frame.cursor().is_some_and(|cursor| cursor.y == bar.y) {
                 frame.set_cursor(None);
             }
+        }
+    }
+    // A card owns its hit rectangle even over a popup. Paint it last
+    // and hide only a cursor that would shine through that rectangle.
+    if let (Some(card), Some(notice)) = (&view.notice, state.notices.visible()) {
+        let mut scratch = Buffer::empty(screen);
+        cards::draw_notice_card(&mut scratch, card.rect, notice, palette);
+        effects.pane_cells_occluded |= !card.rect.is_empty();
+        frame.overwrite(&[card.rect], &scratch);
+        if frame.cursor().is_some_and(|cursor| {
+            crate::shell::input::hit_test::contains(card.rect, (cursor.x, cursor.y))
+        }) {
+            effects.pane_cursor_overridden = true;
+            frame.set_cursor(None);
         }
     }
     Some(DrawnFrame {

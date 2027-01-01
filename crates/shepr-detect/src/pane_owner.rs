@@ -7,7 +7,7 @@ use super::process::{
 };
 use shepr_agent::Agent;
 use shepr_platform::{
-    ForegroundProcess, Pid, ProcessInstance,
+    ArgvError, ForegroundProcess, Pid, ProcessInstance,
     process_lines::{self, LineError, Missing, ProcessLines},
 };
 
@@ -30,10 +30,10 @@ pub struct Candidate {
 enum Recognition {
     Agent(Candidate),
     Other,
-    Unknown,
+    Unknown(ArgvError),
 }
 
-fn recognize(process: ForegroundProcess, prefix: &[String]) -> Recognition {
+fn recognize(process: ForegroundProcess) -> Recognition {
     if let Some(id) = identify_process(&process) {
         return Recognition::Agent(Candidate {
             identity: AgentProcess {
@@ -45,10 +45,14 @@ fn recognize(process: ForegroundProcess, prefix: &[String]) -> Recognition {
             facts: process,
         });
     }
-    if process.argv.is_some() || inline_command(&process, prefix) {
-        Recognition::Other
-    } else {
-        Recognition::Unknown
+    if let Err(ArgvError::Oversized(prefix)) = &process.argv
+        && inline_command(&process, prefix)
+    {
+        return Recognition::Other;
+    }
+    match process.argv {
+        Ok(_) => Recognition::Other,
+        Err(reason) => Recognition::Unknown(reason),
     }
 }
 
@@ -148,7 +152,7 @@ fn outer<'a>(line: impl Iterator<Item = &'a Recognition>) -> Owner<'a> {
     for value in line {
         match value {
             Recognition::Agent(candidate) => return Owner::Agent(candidate),
-            Recognition::Unknown => return Owner::Undecided,
+            Recognition::Unknown(_) => return Owner::Undecided,
             Recognition::Other => {}
         }
     }
@@ -242,7 +246,7 @@ impl Evidence {
         {
             match member.value {
                 Recognition::Other => continue,
-                Recognition::Unknown => {
+                Recognition::Unknown(_) => {
                     partial = true;
                     continue;
                 }
@@ -297,7 +301,7 @@ impl Evidence {
             match &member.value {
                 Recognition::Agent(_) if sole.is_some() => return Peer::Nested,
                 Recognition::Agent(c) => sole = Some(c.identity),
-                Recognition::Unknown => unknown = true,
+                Recognition::Unknown(_) => unknown = true,
                 Recognition::Other => {}
             }
         }

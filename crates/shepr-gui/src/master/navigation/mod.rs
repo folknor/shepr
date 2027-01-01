@@ -7,7 +7,11 @@ use super::{Chat, Command, Desktop, Event, Page, ResponseResult, Route};
 use gpui::{
     Context, FollowMode, ListAlignment, ListState, MouseButton, div, list, prelude::*, px, rgb,
 };
-use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, VecDeque},
+    rc::Rc,
+};
 
 use crate::limits::{MASTER_CACHE_PAGES, MASTER_ROW_HEIGHT as ROW_HEIGHT};
 
@@ -19,7 +23,10 @@ pub(super) struct Navigation {
     pages: VecDeque<(usize, Page)>,
     step: Option<usize>,
     loading: Option<usize>,
-    failed: Option<usize>,
+    // Recent can trim to one event. Only the requested row is known to
+    // have failed. Remember each until covered or retried so two visible
+    // failures cannot force each other into an automatic retry loop.
+    failed: BTreeMap<usize, String>,
 }
 
 impl Default for Navigation {
@@ -34,12 +41,27 @@ impl Default for Navigation {
             pages: VecDeque::new(),
             step: None,
             loading: None,
-            failed: None,
+            failed: BTreeMap::new(),
         }
     }
 }
 
 impl Navigation {
+    pub(super) fn covered(&mut self, rows: std::ops::Range<usize>) {
+        if !self.failed.is_empty() {
+            for row in rows {
+                self.failed.remove(&row);
+            }
+        }
+    }
+
+    fn missing(&self, row: usize) -> String {
+        match self.failed.get(&row) {
+            Some(reason) => format!("History unavailable: {reason}"),
+            None => "Loading...".into(),
+        }
+    }
+
     pub(super) fn resize(&self, end: usize) {
         let count = self.list.item_count();
         // One final row holds streaming output and the working indicator.
@@ -122,14 +144,17 @@ impl Chat {
         self.history(row)?.1
     }
 
+    fn needs_history(&self, row: usize) -> bool {
+        self.nav.loading.is_none()
+            && row < self.end
+            && !self.nav.failed.contains_key(&row)
+            && self.event(row).is_none()
+    }
+
     // One outstanding request. On completion render again and request only
     // what is still missing at the current pointer or viewport.
     fn load(&mut self, row: usize, cx: &mut Context<'_, Desktop>) {
-        if self.nav.loading.is_some()
-            || self.nav.failed.is_some()
-            || row >= self.end
-            || self.event(row).is_some()
-        {
+        if !self.needs_history(row) {
             return;
         }
         self.nav.loading = Some(row);
@@ -149,28 +174,38 @@ impl Chat {
                 if t.id != id || t.nav.loading != Some(row) {
                     return;
                 }
-                t.nav.loading = None;
-                if let Ok((start, page)) = result {
-                    let loaded = start..(start + page.events.len()).min(t.end);
-                    t.nav.pages.push_back((start, page));
-                    if t.nav.pages.len() > MASTER_CACHE_PAGES {
-                        t.nav.pages.pop_front();
-                        t.answers.get_mut().retain(|i, _| {
-                            *i >= t.end - t.events.len()
-                                || t.nav
-                                    .pages
-                                    .iter()
-                                    .any(|(first, p)| (*first..*first + p.events.len()).contains(i))
-                        });
-                    }
-                    t.nav.list.remeasure_items(loaded);
-                } else {
-                    t.nav.failed = Some(row);
-                }
+                t.finish_history(row, result);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn finish_history(&mut self, row: usize, result: Result<(usize, Page), String>) {
+        self.nav.loading = None;
+        let (start, page) = match result {
+            Ok(page) => page,
+            Err(reason) => {
+                if self.event(row).is_none() {
+                    self.nav.failed.insert(row, reason);
+                }
+                return;
+            }
+        };
+        let loaded = start..(start + page.events.len()).min(self.end);
+        self.nav.covered(loaded.clone());
+        self.nav.pages.push_back((start, page));
+        if self.nav.pages.len() > MASTER_CACHE_PAGES {
+            self.nav.pages.pop_front();
+            self.answers.get_mut().retain(|i, _| {
+                *i >= self.end - self.events.len()
+                    || self.nav
+                        .pages
+                        .iter()
+                        .any(|(first, p)| (*first..*first + p.events.len()).contains(i))
+            });
+        }
+        self.nav.list.remeasure_items(loaded);
     }
 }
 
@@ -249,20 +284,20 @@ impl Desktop {
         let rows = list(nav.list.clone(), move |row, _, cx| {
             view.update(cx, |d, cx| {
                 let t = &mut d.master.chat;
-                if row < t.end && t.event(row).is_none() {
+                let missing = row < t.end && t.event(row).is_none();
+                if missing {
                     t.load(row, cx);
-                    return div()
-                        .h(px(ROW_HEIGHT))
-                        .px_5()
-                        .child(if t.nav.failed.is_some() {
-                            "History unavailable"
-                        } else {
-                            "Loading..."
-                        })
-                        .into_any_element();
                 }
                 if let Some(preview) = t.nav.preview_row() {
                     t.load(preview, cx);
+                }
+                if missing {
+                    return div()
+                        .h(px(ROW_HEIGHT))
+                        .px_5()
+                        .truncate()
+                        .child(t.nav.missing(row))
+                        .into_any_element();
                 }
                 let mut doc = Document::new(accessible);
                 let body = d.message_row(row, &mut doc, cx);
@@ -292,7 +327,7 @@ impl Desktop {
             }))
             .child(rows)
             .child(nav.overlay(t, &self.settings, accessible, cx))
-            .when(nav.failed.is_some(), |d| {
+            .when(!nav.failed.is_empty(), |d| {
                 d.child(
                     div()
                         .id("history-retry")
@@ -308,7 +343,7 @@ impl Desktop {
                         .cursor_pointer()
                         .child("Retry history")
                         .on_click(cx.listener(|d, _, _, cx| {
-                            d.master.chat.nav.failed = None;
+                            d.master.chat.nav.failed.clear();
                             cx.notify();
                         })),
                 )
@@ -363,6 +398,38 @@ mod tests {
         assert!(!nav.list.is_following_tail());
         nav.latest();
         assert!(nav.list.is_following_tail());
+    }
+
+    #[test]
+    fn failed_hover_leaves_other_rows_loadable_until_a_page_covers_it() {
+        let mut t = Chat {
+            end: 500,
+            ..Chat::default()
+        };
+        t.nav.resize(t.end);
+        t.nav.loading = Some(40);
+        t.finish_history(40, Err("disconnected".into()));
+        assert!(!t.needs_history(40));
+        assert!(t.nav.missing(40).contains("disconnected"));
+        assert!(t.needs_history(400));
+        t.finish_history(400, Err("timeout".into()));
+        assert!(!t.needs_history(40));
+        assert!(t.needs_history(39));
+        let page = Page {
+            conversation: Conversation {
+                id: "one".into(),
+                revision: 500,
+                state: State::Idle,
+            },
+            events: vec![Event::Continued, Event::Continued],
+            times: vec![None, None],
+            draft: String::new(),
+        };
+        t.finish_history(39, Ok((39, page)));
+        assert!(!t.nav.failed.contains_key(&40));
+        assert!(!t.needs_history(400));
+        t.nav.failed.clear();
+        assert!(t.needs_history(400));
     }
 
     #[test]

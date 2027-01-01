@@ -402,11 +402,8 @@ fn keyboard_mode_for_input(
     // Enter, Tab and Backspace no lease without report-all, while CSI cursor,
     // editing and function keys keep the lease their release honours.
     let csi = input.raw.len() > 2 && input.raw.starts_with(b"\x1b[");
-    if mode.reports_all_keys && !csi {
-        shepr_termio::input::HostKeyboardInputMode {
-            reports_all_keys: false,
-            ..mode
-        }
+    if mode == shepr_termio::input::HostKeyboardInputMode::ReportAll && !csi {
+        shepr_termio::input::HostKeyboardInputMode::EventTypes
     } else {
         mode
     }
@@ -483,10 +480,7 @@ mod tests {
     #[test]
     fn stdin_input_event_is_classified_from_framed_bytes() {
         let raw = vec![0x1b, b'[', b'A']; // Up arrow escape sequence
-        let mode = shepr_termio::input::HostKeyboardInputMode {
-            reports_event_types: true,
-            reports_all_keys: false,
-        };
+        let mode = shepr_termio::input::HostKeyboardInputMode::EventTypes;
         let inputs = framed(&raw);
         let [input] = inputs.as_slice() else {
             panic!("expected one framed input event");
@@ -501,10 +495,7 @@ mod tests {
             parsed.keyboard_mode, mode,
             "a CSI arrow keeps the event-types release Kitty reports for it"
         );
-        let report_all = shepr_termio::input::HostKeyboardInputMode {
-            reports_event_types: true,
-            reports_all_keys: true,
-        };
+        let report_all = shepr_termio::input::HostKeyboardInputMode::ReportAll;
         let parsed = classify_unix_input(framed(&raw).remove(0), false, None, report_all)
             .expect("keyboard event");
         assert_eq!(
@@ -515,19 +506,13 @@ mod tests {
 
     #[test]
     fn keyboard_mode_snapshot_is_narrowed_to_each_key_encoding() {
-        let report_all = shepr_termio::input::HostKeyboardInputMode {
-            reports_event_types: true,
-            reports_all_keys: true,
-        };
+        let report_all = shepr_termio::input::HostKeyboardInputMode::ReportAll;
 
         let plain_text = classify_unix_input(framed(b"a").remove(0), false, None, report_all)
             .expect("plain key");
         assert_eq!(
             plain_text.keyboard_mode,
-            shepr_termio::input::HostKeyboardInputMode {
-                reports_event_types: true,
-                reports_all_keys: false,
-            },
+            shepr_termio::input::HostKeyboardInputMode::EventTypes,
             "a UTF-8 key typed before the host applies report-all was not reported-all"
         );
         let shepr_termio::input::raw_input::RawInputEvent::Key(plain_key) = &plain_text.event
@@ -536,14 +521,10 @@ mod tests {
         };
         let plain_lease_key = shepr_termio::input::InputLeaseKey::new(0_u8, plain_key);
         let mut plain_leases = shepr_termio::input::InputLeaseTable::<u8, u8, u8>::default();
-        plain_leases.complete_press(
-            plain_lease_key,
-            plain_key,
-            Some(&1),
-            Some(&1),
-            Some(2),
-            plain_text.keyboard_mode,
-        );
+        let press = plain_leases.prepare_press(0, plain_key, plain_text.keyboard_mode);
+        assert!(plain_leases
+            .complete_press(press, Some(&1), Some(&1), Some(2))
+            .is_empty());
         assert_eq!(
             plain_leases.plan_repeat(plain_lease_key, Some(&1)),
             shepr_termio::input::RepeatPlan::Reprocess,
@@ -563,14 +544,10 @@ mod tests {
         };
         let kitty_lease_key = shepr_termio::input::InputLeaseKey::new(0_u8, kitty_key);
         let mut kitty_leases = shepr_termio::input::InputLeaseTable::<u8, u8, u8>::default();
-        kitty_leases.complete_press(
-            kitty_lease_key,
-            kitty_key,
-            Some(&1),
-            Some(&1),
-            Some(2),
-            report_all,
-        );
+        let press = kitty_leases.prepare_press(0, kitty_key, report_all);
+        assert!(kitty_leases
+            .complete_press(press, Some(&1), Some(&1), Some(2))
+            .is_empty());
         assert_eq!(
             kitty_leases.plan_repeat(kitty_lease_key, Some(&1)),
             shepr_termio::input::RepeatPlan::Forwarded(2),

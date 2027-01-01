@@ -5,7 +5,7 @@ use crate::endpoint::ClientEndpointId;
 use crate::shell::config::ClientShellConfig;
 use crate::shell::ledger::{DropReason, Ledger, Submitted, Work};
 use crate::shell::navigation::location::LocationTarget;
-use crate::shell::notices::ClientEndpointNoticeKind;
+use crate::shell::notices::{CommandFailure, CommandKey, NoticeCause};
 use crate::shell::state::{
     ClientShellAction, ClientShellEndpointError, ClientShellInput, ClientShellState,
 };
@@ -20,15 +20,14 @@ use shepr_protocol::command::{CommandKind, EndpointCommand, EndpointReply};
 fn ids_are_unique_and_never_reused() {
     let mut l = Ledger::default();
     let boot = crate::tests::test_boot_id("boot");
-    let a = l.open(
-        boot.clone(),
-        CommandKind::WorkspaceRename,
-        None,
-        Work::Plain,
-        1,
-    );
+    let key = CommandKey {
+        endpoint: ClientEndpointId::Local,
+        boot,
+        command: CommandKind::WorkspaceRename,
+    };
+    let a = l.open(key.clone(), None, Work::Plain, 1);
     l.take(&a);
-    let b = l.open(boot, CommandKind::WorkspaceRename, None, Work::Plain, 1);
+    let b = l.open(key, None, Work::Plain, 1);
     assert_ne!(a, b);
 }
 #[test]
@@ -41,8 +40,11 @@ fn tickets_are_never_reissued() {
 fn an_entry_is_taken_once() {
     let mut l = Ledger::default();
     let id = l.open(
-        crate::tests::test_boot_id("boot"),
-        CommandKind::WorkspaceRename,
+        CommandKey {
+            endpoint: ClientEndpointId::Local,
+            boot: crate::tests::test_boot_id("boot"),
+            command: CommandKind::WorkspaceRename,
+        },
         None,
         Work::Plain,
         1,
@@ -203,6 +205,30 @@ fn failed_selection_copy_does_not_send_terminal_input() {
 }
 
 #[test]
+fn identical_timeouts_and_interruptions_name_the_original_machine_and_command() {
+    let boot = crate::tests::test_boot_id("boot-1");
+    let command = CommandKind::WorkspaceRename;
+    for timeout in [true, false] {
+        let mut state = ready_shell();
+        for label in ["Build", "Desk"] {
+            let endpoint = ClientEndpointId::Ssh(
+                shepr_config::MachineLabel::parse(label).expect("label"),
+            );
+            let key = CommandKey { endpoint, boot: boot.clone(), command };
+            let id = state.ledger.open(key, None, Work::Plain, 1);
+            if timeout {
+                state.handle_endpoint_result(&boot, &id, Err(ClientShellEndpointError::Timeout));
+            } else {
+                state.drop_request(&id, DropReason::Interrupted);
+            }
+            let body = &state.notices.visible().expect("notice").body;
+            assert!(body.contains(label));
+            assert!(body.contains(command.name()));
+        }
+    }
+}
+
+#[test]
 fn server_errors_become_unavailable_or_rejected_notices() {
     use shepr_protocol::command::EndpointError;
 
@@ -214,17 +240,15 @@ fn server_errors_become_unavailable_or_rejected_notices() {
             Err(ClientShellEndpointError::Server(error)),
         );
         let notice = state.notices.visible().expect("notice");
-        (
-            notice.key.kind,
-            notice.key.code,
-            notice.title.clone(),
-            notice.body.clone(),
-        )
+        let NoticeCause::Command(key, CommandFailure::Server(cause)) = &notice.key else {
+            panic!("expected command failure");
+        };
+        assert_eq!(key.command, CommandKind::WorkspaceRename);
+        (cause.clone(), notice.title.clone(), notice.body.clone())
     };
 
-    let (kind, code, title, body) = answer(EndpointError::ShuttingDown);
-    assert_eq!(kind, ClientEndpointNoticeKind::Unavailable);
-    assert_eq!(code, crate::shell::notices::NoticeCode::Server);
+    let (cause, title, body) = answer(EndpointError::ShuttingDown);
+    assert_eq!(cause, EndpointError::ShuttingDown);
     assert_eq!(title, "Server unavailable");
     assert_eq!(body, EndpointError::ShuttingDown.to_string());
 
@@ -238,14 +262,8 @@ fn server_errors_become_unavailable_or_rejected_notices() {
             2,
         )),
     ] {
-        let (kind, code, title, body) = answer(error.clone());
-        assert_eq!(kind, ClientEndpointNoticeKind::Rejected);
-        assert_eq!(
-            code,
-            crate::shell::notices::NoticeCode::Command(
-                shepr_protocol::command::CommandKind::WorkspaceRename
-            )
-        );
+        let (cause, title, body) = answer(error.clone());
+        assert_eq!(cause, error);
         assert_eq!(title, "Action rejected");
         assert_eq!(body, error.to_string());
     }

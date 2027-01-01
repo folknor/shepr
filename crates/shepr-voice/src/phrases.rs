@@ -8,7 +8,10 @@ use roest::vad::{FRAME_SAMPLES, Verdict};
 use std::collections::VecDeque;
 use std::thread::JoinHandle;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PhraseId(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
     Always,
     Busy,
@@ -16,7 +19,7 @@ pub enum Scope {
 }
 
 impl Scope {
-    fn active(self, busy: bool, dictating: bool) -> bool {
+    pub fn active(self, busy: bool, dictating: bool) -> bool {
         match self {
             Self::Always => true,
             Self::Busy => busy,
@@ -25,9 +28,9 @@ impl Scope {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Phrase {
-    pub id: u64,
+    pub id: PhraseId,
     pub scope: Scope,
     work_bound: bool,
     words: String,
@@ -42,11 +45,13 @@ fn normalize(text: &str) -> String {
 }
 
 impl Phrase {
-    pub fn new(id: u64, scope: Scope, text: &str) -> Result<Self> {
+    pub fn new(id: PhraseId, scope: Scope, text: &str) -> Result<Self> {
         let words = normalize(text);
         ensure!(!words.is_empty(), "phrase needs a letter or digit");
-        // Normalized forms of roest 0.1.0 transcribe/filter.rs. Reject
-        // punctuation variants too since Whisper supplies punctuation.
+        // Keep punctuation variants and short bracket pairs reserved even
+        // where roest 0.2.0 would keep them (e.g. two adjacent labels).
+        // Relaxing this could activate a previously ignored saved command.
+        // Check against preview_text below when updating the pinned cleaner.
         let t = text.trim();
         ensure!(
             !matches!(
@@ -81,6 +86,7 @@ impl Phrase {
 }
 
 /// Each accepted utterance identifies one row even across different scopes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PhraseSet {
     entries: Vec<Phrase>,
     forms: std::collections::HashMap<String, usize>,
@@ -88,27 +94,40 @@ pub struct PhraseSet {
 
 impl PhraseSet {
     pub fn new(entries: Vec<Phrase>) -> Result<Self> {
-        let mut ids = std::collections::HashSet::new();
-        let mut forms = std::collections::HashMap::new();
-        for (index, phrase) in entries.iter().enumerate() {
-            ensure!(ids.insert(phrase.id), "Duplicate phrase id");
-            let mut words = phrase.words.clone();
-            for copies in 1..=4 {
-                if copies > 1 {
-                    words.push(' ');
-                    words.push_str(&phrase.words);
-                }
-                ensure!(
-                    forms.insert(words.clone(), index).is_none(),
-                    "That phrase or a repetition is already in use."
-                );
-            }
+        let mut set = Self::default();
+        for phrase in entries {
+            set.insert(phrase)?;
         }
-        Ok(Self { entries, forms })
+        Ok(set)
     }
 
-    pub fn matches(&self, row: usize, text: &str) -> bool {
-        self.forms.get(&normalize(text)) == Some(&row)
+    /// A rejected saved row must leave even its non-conflicting forms free
+    /// for later rows. Check every repetition before publishing any of them.
+    pub fn insert(&mut self, phrase: Phrase) -> Result<()> {
+        ensure!(
+            !self.entries.iter().any(|entry| entry.id == phrase.id),
+            "Duplicate phrase id"
+        );
+        let mut words = String::new();
+        let forms: [_; MAX_REPETITIONS] = std::array::from_fn(|i| {
+            if i > 0 {
+                words.push(' ');
+            }
+            words.push_str(&phrase.words);
+            words.clone()
+        });
+        ensure!(
+            !forms.iter().any(|form| self.forms.contains_key(form)),
+            "That phrase or a repetition is already in use."
+        );
+        let index = self.entries.len();
+        self.forms.extend(forms.into_iter().map(|form| (form, index)));
+        self.entries.push(phrase);
+        Ok(())
+    }
+
+    pub fn matches(&self, id: PhraseId, text: &str) -> bool {
+        self.lookup(&normalize(text)).is_some_and(|p| p.id == id)
     }
 
     fn lookup(&self, words: &str) -> Option<&Phrase> {
@@ -120,14 +139,14 @@ struct Decoder {
     engine: Arc<Engine>,
     cleaner: Cleaner,
     greedy: PreparedOptions,
-    phrases: PhraseSet,
+    phrases: Arc<PhraseSet>,
 }
 
 // One running check. Of the room only the newest waits behind it. Checks of
 // recordings queue, since a lost one can be the owner's Cancel. Bind each to
 // its recording before decoding so a late match cannot be assigned to the
 // next hold.
-type Match = (u64, Option<u64>);
+type Match = (PhraseId, Option<u64>);
 type Decode = Box<dyn FnOnce(&AtomicBool) -> Result<Option<Match>> + Send>;
 
 struct Check {
@@ -300,6 +319,12 @@ struct Segment {
 }
 
 impl Segment {
+    // Release supplies a right boundary just like a completed pause.
+    fn candidate(&self) -> Option<usize> {
+        let len = self.frames + PRE;
+        (self.armed && self.speech >= MIN_SPEECH && len <= HISTORY).then_some(len)
+    }
+
     fn push(&mut self, voice: bool, quiet: bool) -> Option<usize> {
         if quiet {
             self.quiet += 1;
@@ -313,12 +338,11 @@ impl Segment {
         if self.quiet < PAUSE {
             return None;
         }
-        let len = self.frames + PRE;
-        let valid = self.armed && self.speech >= 3 && len <= HISTORY;
+        let candidate = self.candidate();
         self.frames = 0;
         self.speech = 0;
         self.armed = true;
-        valid.then_some(len)
+        candidate
     }
 }
 
@@ -334,7 +358,11 @@ pub(super) struct Monitor {
 }
 
 impl Monitor {
-    pub(super) fn new(engine: Arc<Engine>, language: Language, phrases: PhraseSet) -> Result<Self> {
+    pub(super) fn new(
+        engine: Arc<Engine>,
+        language: Language,
+        phrases: Arc<PhraseSet>,
+    ) -> Result<Self> {
         let cleaner = Cleaner::new(
             &engine,
             Policy {
@@ -407,14 +435,14 @@ impl Monitor {
     }
 
     fn threshold(&self) -> Option<f32> {
-        let end = self.room.len().checked_sub(32)?;
-        let recent = end.checked_sub(124)?;
+        let end = self.room.len().checked_sub(ROOM_SKIP)?;
+        let recent = end.checked_sub(ROOM_RECENT)?;
         let level = |start| {
             let mut values: Vec<_> = self.room.range(start..end).copied().collect();
-            let index = values.len() * 9 / 10;
+            let index = values.len() * ROOM_PERCENTILE.0 / ROOM_PERCENTILE.1;
             *values.select_nth_unstable_by(index, f32::total_cmp).1
         };
-        Some(level(recent).min(level(0)) * 2.5)
+        Some(level(recent).min(level(0)) * ROOM_GAIN)
     }
 
     pub(super) fn push(&mut self, frame: &[f32; FRAME_SAMPLES], verdict: Verdict) {
@@ -426,7 +454,7 @@ impl Monitor {
                 .frames
                 .iter()
                 .rev()
-                .take(6)
+                .take(2 * POWER_RADIUS)
                 .map(|s| s.energy)
                 .sum::<f32>();
         if self.frames.len() == HISTORY {
@@ -439,7 +467,7 @@ impl Monitor {
             voiced,
             busy: self.busy,
         });
-        if self.room.len() == 1875 {
+        if self.room.len() == ROOM_HISTORY {
             self.room.pop_front();
         }
         self.room.push_back(power);
@@ -450,8 +478,7 @@ impl Monitor {
 
     pub(super) fn release(&mut self) {
         // Key up supplies the right boundary when it precedes the pause.
-        let len = self.segment.frames + PRE;
-        if self.segment.armed && self.segment.speech >= 3 && len <= HISTORY {
+        if let Some(len) = self.segment.candidate() {
             self.check(len);
         }
     }
@@ -477,8 +504,8 @@ impl Monitor {
         if !busy
             && !dictating
             && threshold.is_some_and(|t| {
-                window.clone().filter(|s| s.power > t).count() < 4
-                    || window.clone().rev().take(4).any(|s| s.power > t)
+                window.clone().filter(|s| s.power > t).count() < MIN_LOUD
+                    || window.clone().rev().take(QUIET_TAIL).any(|s| s.power > t)
             })
         {
             return;
@@ -527,9 +554,8 @@ impl Monitor {
     fn peak(&self, start: usize, threshold: Option<f32>) -> Option<Vec<f32>> {
         let index = (start..self.frames.len())
             .max_by(|a, b| self.frames[*a].energy.total_cmp(&self.frames[*b].energy))?;
-        if index < 21
-            || index + 10 >= self.frames.len()
-            || threshold.is_none_or(|t| self.frames[index + 3].power > t * 50.)
+        let window = peak_start(index, self.frames.len())?;
+        if threshold.is_none_or(|t| self.frames[index + POWER_RADIUS].power > t * MAX_ROOM_MULTIPLE)
         {
             return None;
         }
@@ -537,11 +563,11 @@ impl Monitor {
             .frames
             .range(start..)
             .enumerate()
-            .any(|(i, s)| s.voiced && (start + i).abs_diff(index) > 10)
+            .any(|(i, s)| s.voiced && (start + i).abs_diff(index) > AFTER_PEAK)
         {
             return None;
         }
-        self.isolated_word(index - 21)
+        self.isolated_word(window)
     }
     fn isolated_word(&self, start: usize) -> Option<Vec<f32>> {
         // At 32 ms/frame, wait 320 ms past the peak. Require a single
@@ -549,13 +575,13 @@ impl Monitor {
         // ending so we don't cut a word like "stoppe" in two.
 
         let peak = self.frames[start + PEAK].energy;
-        if peak < 0.001 {
+        if peak < PEAK_FLOOR {
             return None;
         }
         let mut background = 0.;
         for (i, heard) in self.frames.range(start..start + SPAN).enumerate() {
             if !(PEAK - RADIUS..=PEAK + RADIUS).contains(&i) {
-                if heard.energy * 2.5 > peak {
+                if heard.energy * NEIGHBOR_RATIO > peak {
                     return None;
                 }
                 background += heard.energy;
@@ -563,16 +589,16 @@ impl Monitor {
                 return None;
             }
         }
-        if background * 10. > peak * SURROUNDINGS as f32 {
+        if background * BACKGROUND_RATIO > peak * SURROUNDINGS as f32 {
             return None;
         }
         // A quiet gap elsewhere in the window can make a TV syllable look
         // prominent. Require at least 9 dB over every 96 ms stretch on
         // either side of the vowel before isolating it from its context.
-        for shoulder in [PEAK - LEAD..PEAK - 2, PEAK + 3..SPAN] {
-            for i in shoulder.start..=shoulder.end - 3 {
-                let power: f32 = (i..i + 3).map(|j| self.frames[start + j].energy).sum();
-                if power * 8. > peak * 3. {
+        for shoulder in [PEAK - LEAD..PEAK - VOWEL_RADIUS, PEAK + VOWEL_RADIUS + 1..SPAN] {
+            for i in shoulder.start..=shoulder.end - SHOULDER {
+                let power: f32 = (i..i + SHOULDER).map(|j| self.frames[start + j].energy).sum();
+                if power * SHOULDER_RATIO > peak * SHOULDER as f32 {
                     return None;
                 }
             }
@@ -584,6 +610,10 @@ impl Monitor {
                 .collect(),
         )
     }
+}
+
+fn peak_start(index: usize, len: usize) -> Option<usize> {
+    index.checked_sub(PEAK).filter(|&start| start + SPAN <= len)
 }
 
 fn is_stop(text: &str) -> bool {
@@ -607,9 +637,10 @@ fn focus<const ORDER: usize>(audio: &[f32], center: f32, fade_end: bool) -> Vec<
             }
             let distance = i as f32 - center;
             // Full band within 60 ms of center, high frequencies only beyond 85 ms.
-            let weight = ((1360. - distance.abs()) / 400.).clamp(0., 1.);
+            let weight =
+                (((FULL_BAND + CROSSFADE) as f32 - distance.abs()) / CROSSFADE as f32).clamp(0., 1.);
             let fade = if fade_end {
-                ((2560. - distance) / 800.).clamp(0., 1.)
+                ((FADE_END as f32 - distance) / FADE_LENGTH as f32).clamp(0., 1.)
             } else {
                 1.
             };
@@ -624,7 +655,7 @@ fn decode_peak(decoder: &Decoder, audio: &[f32], cancel: Cancel<'_>) -> Result<b
     let first = decoder
         .engine
         .transcribe(
-            &focus::<3>(audio, middle as f32, false),
+            &focus::<FIRST_ORDER>(audio, middle as f32, false),
             &decoder.greedy,
             cancel,
         )?
@@ -646,13 +677,13 @@ fn decode_peak(decoder: &Decoder, audio: &[f32], cancel: Cancel<'_>) -> Result<b
     let mut total = 0.;
     let mut weighted = 0.;
     for (i, &sample) in audio.iter().enumerate() {
-        if i.abs_diff(middle) < 1280 {
+        if i.abs_diff(middle) < RECENTER {
             let energy = sample * sample;
             total += energy;
             weighted += i as f32 * energy;
         }
     }
-    let retry = focus::<4>(audio, weighted / total, true);
+    let retry = focus::<RETRY_ORDER>(audio, weighted / total, true);
     match decoder
         .engine
         .transcribe(&retry, &decoder.greedy, Cancel::when(&expired))
@@ -673,7 +704,7 @@ mod tests {
         let submit = |checks: &mut Checks, id| {
             checks.submit(Check {
                 recording: None,
-                decode: Box::new(move |_| Ok(Some((id, None)))),
+                decode: Box::new(move |_| Ok(Some((PhraseId(id), None)))),
             });
         };
         submit(&mut checks, 1);
@@ -683,7 +714,7 @@ mod tests {
         let mut ids = Vec::new();
         checks.poll(true, &mut |event| {
             if let Event::Phrase { id, .. } = event {
-                ids.push(id);
+                ids.push(id.0);
             }
         });
         assert_eq!(ids, [3]);
@@ -696,7 +727,7 @@ mod tests {
         for (id, revision) in [(1, None), (2, Some(0))] {
             checks.submit(Check {
                 recording: Some(Arc::clone(&control)),
-                decode: Box::new(move |_| Ok(Some((id, revision)))),
+                decode: Box::new(move |_| Ok(Some((PhraseId(id), revision)))),
             });
         }
         checks.work_revision += 2;
@@ -704,7 +735,7 @@ mod tests {
         let mut matches = Vec::new();
         checks.poll(true, &mut |event| {
             if let Event::Phrase { id, .. } = event {
-                matches.push(id);
+                matches.push(id.0);
             }
         });
         assert_eq!(matches, [1]);
@@ -720,7 +751,7 @@ mod tests {
         let submit = |checks: &mut Checks, recording, id| {
             checks.submit(Check {
                 recording,
-                decode: Box::new(move |_| Ok(Some((id, None)))),
+                decode: Box::new(move |_| Ok(Some((PhraseId(id), None)))),
             });
         };
         checks.submit(Check {
@@ -742,7 +773,7 @@ mod tests {
         let mut ids = Vec::new();
         checks.poll(true, &mut |event| {
             if let Event::Phrase { id, .. } = event {
-                ids.push(id);
+                ids.push(id.0);
             }
         });
         assert_eq!(ids, [0, 1, 2, 3, 12]);
@@ -759,13 +790,13 @@ mod tests {
             recording: Some(Arc::clone(&first)),
             decode: Box::new(move |_| {
                 receive.recv()?;
-                Ok(Some((1, None)))
+                Ok(Some((PhraseId(1), None)))
             }),
         });
         for id in 2..=8 {
             checks.submit(Check {
                 recording: Some(Arc::clone(&next)),
-                decode: Box::new(move |_| Ok(Some((id, None)))),
+                decode: Box::new(move |_| Ok(Some((PhraseId(id), None)))),
             });
         }
         let mut ids = Vec::new();
@@ -776,8 +807,8 @@ mod tests {
                 id,
                 recording: Some(control),
             } => {
-                assert!(Arc::ptr_eq(&control, if id == 1 { &first } else { &next }));
-                ids.push(id);
+                assert!(Arc::ptr_eq(&control, if id == PhraseId(1) { &first } else { &next }));
+                ids.push(id.0);
             }
             _ => panic!("unexpected event"),
         };
@@ -790,7 +821,7 @@ mod tests {
         });
         checks.submit(Check {
             recording: Some(Arc::clone(&next)),
-            decode: Box::new(|_| Ok(Some((9, None)))),
+            decode: Box::new(|_| Ok(Some((PhraseId(9), None)))),
         });
         checks.poll(true, &mut publish);
         assert_eq!(ids, [1, 5, 6, 7, 8, 9]);
@@ -817,20 +848,34 @@ mod tests {
 
     #[test]
     fn overlapping_repetitions_across_scopes() -> Result<()> {
-        let short = Phrase::new(1, Scope::Busy, "Go, go!")?;
-        let long = Phrase::new(2, Scope::Always, "go go go")?;
+        let short = Phrase::new(PhraseId(1), Scope::Busy, "Go, go!")?;
+        let long = Phrase::new(PhraseId(2), Scope::Always, "go go go")?;
         assert!(PhraseSet::new(vec![short.clone(), long.clone()]).is_err());
         assert!(PhraseSet::new(vec![long, short]).is_err());
         Ok(())
     }
 
     #[test]
+    fn rejected_rows_reserve_neither_ids_nor_forms() -> Result<()> {
+        let mut set = PhraseSet::default();
+        set.insert(Phrase::new(PhraseId(1), Scope::Busy, "go go")?)?;
+        let rejected = Phrase::new(PhraseId(2), Scope::Always, "go")?;
+        assert!(set.insert(rejected).is_err());
+        assert!(!set.matches(PhraseId(2), "go"));
+        let duplicate = Phrase::new(PhraseId(1), Scope::Always, "wait")?;
+        assert!(set.insert(duplicate).is_err());
+        set.insert(Phrase::new(PhraseId(2), Scope::Always, "wait")?)?;
+        assert!(set.matches(PhraseId(2), "wait"));
+        Ok(())
+    }
+
+    #[test]
     fn exact_words_only() -> Result<()> {
-        let p = Phrase::new(4, Scope::Always, "Snu, på Øya! Æ")?;
-        assert!(PhraseSet::new(vec![p])?.matches(0, "snu PÅ øya æ. Snu på Øya æ!"));
-        let p = PhraseSet::new(vec![Phrase::new(1, Scope::Busy, "stopp")?])?;
+        let p = Phrase::new(PhraseId(4), Scope::Always, "Snu, på Øya! Æ")?;
+        assert!(PhraseSet::new(vec![p])?.matches(PhraseId(4), "snu PÅ øya æ. Snu på Øya æ!"));
+        let p = PhraseSet::new(vec![Phrase::new(PhraseId(1), Scope::Busy, "stopp")?])?;
         for text in ["STopP!", "stopp, stopp", "Stopp stopp stopp stopp"] {
-            assert!(p.matches(0, text));
+            assert!(p.matches(PhraseId(1), text));
         }
         for text in [
             "stopp stopp stopp stopp stopp",
@@ -841,9 +886,43 @@ mod tests {
             "stå opp",
             "stopp nå",
         ] {
-            assert!(!p.matches(0, text));
+            assert!(!p.matches(PhraseId(1), text));
         }
         Ok(())
+    }
+
+    #[test]
+    fn reserved_phrases_track_roest_cleanup() {
+        use roest::roest_whisper::{Segment as TextSegment, Transcript};
+        use roest::transcribe::preview_text;
+
+        let removed = |text: &str| {
+            let transcript = Transcript {
+                segments: vec![TextSegment {
+                    start: Duration::ZERO,
+                    end: Duration::ZERO,
+                    text: text.into(),
+                    no_speech_prob: 0.,
+                    avg_logprob: 0.,
+                }],
+            };
+            preview_text(&transcript, &mut |_| {}).is_empty()
+        };
+        let rejected = |text: &str| Phrase::new(PhraseId(1), Scope::Always, text).is_err();
+        for text in [
+            "Thank you.", "Thank you!", "Thank you for watching.",
+            "Thank you for watching!", "Thanks for watching.", "Thanks for watching!",
+            "subscribe", "like and subscribe", "please subscribe",
+            "Takk for at du så på.", "Takk for at du så på!",
+            "teksting av nicolai winther", "undertekster av ai-media", "...", "you",
+            "(music)", &format!("[{}]", "a".repeat(27)),
+        ] {
+            assert!(removed(text) && rejected(text));
+        }
+        for text in ["stopp", &format!("[{}]", "a".repeat(28))] {
+            assert!(!removed(text) && !rejected(text));
+        }
+        assert!(!removed("[a] [b]") && rejected("[a] [b]"));
     }
 
     #[test]
@@ -857,7 +936,7 @@ mod tests {
             "[private]",
             "Takk for at du så på",
         ] {
-            let Err(e) = Phrase::new(3, Scope::Always, text) else {
+            let Err(e) = Phrase::new(PhraseId(3), Scope::Always, text) else {
                 panic!("invalid phrase accepted");
             };
             assert!(text.is_empty() || !format!("{e:?}").contains(text));
@@ -873,6 +952,43 @@ mod tests {
                 assert_eq!(Scope::Dictating.active(busy, active), active);
             }
         }
+    }
+
+    #[test]
+    fn onset_pause_and_release_boundaries() {
+        let mut segment = Segment::default();
+        for _ in 1..12 {
+            assert!(segment.push(false, true).is_none());
+            assert!(!segment.armed);
+        }
+        assert!(segment.push(false, true).is_none());
+        assert!(segment.armed);
+        for _ in 0..2 {
+            assert!(segment.push(true, false).is_none());
+            assert_eq!(segment.candidate(), None);
+        }
+        assert!(segment.push(true, false).is_none());
+        assert_eq!(segment.candidate(), Some(11));
+        for _ in 1..12 {
+            assert!(segment.push(false, true).is_none());
+        }
+        assert_eq!(segment.push(false, true), Some(23));
+        assert_eq!(segment.candidate(), None);
+        for _ in 0..122 {
+            assert!(segment.push(true, false).is_none());
+        }
+        assert_eq!(segment.candidate(), Some(130));
+        assert!(segment.push(true, false).is_none());
+        assert_eq!(segment.candidate(), None);
+    }
+
+    #[test]
+    fn peak_needs_both_edges() {
+        assert_eq!(peak_start(20, 32), None);
+        assert_eq!(peak_start(21, 31), None);
+        assert_eq!(peak_start(21, 32), Some(0));
+        assert_eq!(peak_start(22, 32), None);
+        assert_eq!(peak_start(22, 33), Some(1));
     }
 
     #[test]

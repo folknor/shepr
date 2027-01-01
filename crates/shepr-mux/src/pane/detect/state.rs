@@ -13,7 +13,7 @@ use super::probe::AgentProcessChange;
 use super::publish::{ScreenDetectionCacheEntry, ScreenStep, StateChangedUpdate};
 use super::schedule::{ProbeScheduleDecision, ProcessProbeScheduler};
 use crate::limits::{
-    AGENT_ABSENCE_STARTUP_HOLD, AGENT_PENDING_IDLE_CAP, AGENT_PENDING_IDLE_RECHECK,
+    AGENT_ABSENCE_STARTUP_HOLD, AGENT_PENDING_IDLE_RECHECK, AGENT_STARTUP_GRACE_WINDOW,
     PROCESS_RECHECK_ACTIVE_AGENT, PROCESS_RECHECK_NO_AGENT, PROCESS_RECHECK_TRANSIENT,
     TRANSIENT_COLOR_RECHECK_WINDOW,
 };
@@ -102,51 +102,76 @@ pub enum DetectorGate {
 }
 
 #[derive(Clone, Default)]
-pub struct DetectorGateDiagnostics(Arc<Mutex<DetectorGateSnapshot>>);
+pub struct DetectorGateDiagnostics(Arc<Mutex<DetectorHolds>>);
 
-#[derive(Default)]
-struct DetectorGateSnapshot {
-    pending_idle_since: Option<Instant>,
-    startup_grace_until: Option<Instant>,
-    agent_absence_hold_until: Option<Instant>,
-    agent_present: bool,
+/// Startup grace and resume absence both release at the deadline. Only a
+/// transition consumes expiry, so diagnostic reads cannot lose the log.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Deadline(Option<Instant>);
+
+#[derive(PartialEq, Eq, Debug)]
+pub(super) enum Hold {
+    Inactive,
+    Active,
+    Expired,
+}
+
+impl Deadline {
+    fn active_at(self, now: Instant) -> bool {
+        self.0.is_some_and(|until| now < until)
+    }
+
+    pub(super) fn advance(&mut self, now: Instant) -> Hold {
+        if self.active_at(now) {
+            Hold::Active
+        } else if self.0.take().is_some() {
+            Hold::Expired
+        } else {
+            Hold::Inactive
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct DetectorHolds {
+    pub(super) pending_idle: PendingIdleConfirmation,
+    pub(super) startup: Deadline,
+    pub(super) absence: Deadline,
+}
+
+impl DetectorHolds {
+    /// Any tenure change ends the initial resume hold for good, including
+    /// when the identified process later leaves inside the original window.
+    pub(super) fn process_changed(&mut self, agent: Option<Agent>, now: Instant) {
+        self.pending_idle.clear();
+        self.absence = Deadline::default();
+        self.startup = Deadline(agent.map(|_| now + AGENT_STARTUP_GRACE_WINDOW));
+    }
+
+    fn active_gate(&self, now: Instant) -> Option<DetectorGate> {
+        if self.startup.active_at(now) {
+            return Some(DetectorGate::StartupGrace);
+        }
+        if self.absence.active_at(now) {
+            return Some(DetectorGate::ResumeAbsenceHold);
+        }
+        if self.pending_idle.active_at(now) {
+            return Some(DetectorGate::PendingIdleConfirmation);
+        }
+        None
+    }
 }
 
 impl DetectorGateDiagnostics {
-    /// The active gate from the detector's latest state, with timed holds
-    /// checked against `now`, the caller's clock sample.
+    /// Age a copy of the detector's holds against the caller's clock sample.
     pub fn active_gate(&self, now: Instant) -> Option<DetectorGate> {
         self.0.lock().ok()?.active_gate(now)
     }
 
     pub(in crate::pane) fn update(&self, detector: &DetectorState) {
         if let Ok(mut snapshot) = self.0.lock() {
-            snapshot.pending_idle_since = detector.pending_idle.started_at();
-            snapshot.startup_grace_until = detector.agent_startup_grace_until;
-            snapshot.agent_absence_hold_until = detector.agent_absence_hold_until;
-            snapshot.agent_present = detector.current_agent().is_some();
+            *snapshot = detector.holds;
         }
-    }
-}
-
-impl DetectorGateSnapshot {
-    fn active_gate(&self, now: Instant) -> Option<DetectorGate> {
-        if self.startup_grace_until.is_some_and(|until| now < until) {
-            return Some(DetectorGate::StartupGrace);
-        }
-        if !self.agent_present
-            && self
-                .agent_absence_hold_until
-                .is_some_and(|until| now < until)
-        {
-            return Some(DetectorGate::ResumeAbsenceHold);
-        }
-        if self.pending_idle_since.is_some_and(|started_at| {
-            now.saturating_duration_since(started_at) < AGENT_PENDING_IDLE_CAP
-        }) {
-            return Some(DetectorGate::PendingIdleConfirmation);
-        }
-        None
     }
 }
 
@@ -222,9 +247,7 @@ pub(in crate::pane) struct DetectorState {
 
     pub(super) last_screen_scan_detection_content_seq: Option<DetectionSeq>,
     pub(super) last_screen_detection: Option<ScreenDetectionCacheEntry>,
-    pub(super) agent_startup_grace_until: Option<Instant>,
-    pub(super) pending_idle: PendingIdleConfirmation,
-    pub(super) agent_absence_hold_until: Option<Instant>,
+    pub(super) holds: DetectorHolds,
     pub(super) resume_identity: Option<ResumeDetectionIdentity>,
 }
 
@@ -244,9 +267,10 @@ impl DetectorState {
 
             last_screen_scan_detection_content_seq: None,
             last_screen_detection: None,
-            agent_startup_grace_until: None,
-            pending_idle: PendingIdleConfirmation::default(),
-            agent_absence_hold_until,
+            holds: DetectorHolds {
+                absence: Deadline(agent_absence_hold_until),
+                ..DetectorHolds::default()
+            },
             resume_identity: None,
         }
     }
@@ -319,7 +343,7 @@ impl DetectorState {
                 .is_some_and(|until| now < until)
         {
             PROCESS_RECHECK_TRANSIENT
-        } else if self.pending_idle.active() {
+        } else if self.holds.pending_idle.pending() {
             AGENT_PENDING_IDLE_RECHECK
         } else if self.current_agent().is_none() {
             PROCESS_RECHECK_NO_AGENT
@@ -345,15 +369,14 @@ impl DetectorState {
         self.last_screen_detection = None;
         // Reset establishes Unknown as a baseline; a new detector has no
         // baseline and keeps reading until its first report publishes.
-        self.agent_startup_grace_until = None;
-        self.pending_idle.clear();
+        self.holds.startup = Deadline::default();
+        self.holds.pending_idle.clear();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::limits::AGENT_STARTUP_GRACE_WINDOW;
     use shepr_agent::AgentState;
 
     fn pgid(value: u32) -> Pgid {
@@ -417,13 +440,21 @@ mod tests {
             Some(DetectorGate::ResumeAbsenceHold)
         );
 
-        let mut startup = DetectorState::new(now, LaunchKind::Fresh);
-        startup.agent_startup_grace_until = Some(now + AGENT_STARTUP_GRACE_WINDOW);
+        assert_eq!(diagnostics.active_gate(now + AGENT_ABSENCE_STARTUP_HOLD), None);
+
+        let mut startup = resume;
+        let token = needs_probe(startup.begin(tick(now)));
+        let (change, step) = token.resume(&mut startup, probe(now, Some(Agent::Pi)));
+        assert!(change.is_some());
+        assert!(step_done(step).state_changed.is_none());
         diagnostics.update(&startup);
         assert_eq!(
             diagnostics.active_gate(now),
             Some(DetectorGate::StartupGrace)
         );
+        assert_eq!(diagnostics.active_gate(now + AGENT_STARTUP_GRACE_WINDOW), None);
+        startup.holds.process_changed(None, now);
+        assert_eq!(startup.holds.absence.advance(now), Hold::Inactive);
     }
 
     fn step_done(step: Step) -> TickOutput {

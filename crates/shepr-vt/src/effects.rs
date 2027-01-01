@@ -5,7 +5,8 @@
 //! through one ordered queue shared with the emulator's [`Listener`], so
 //! replies interleave in request order; [`Effects::drain`] sorts that queue
 //! into the typed outputs after each parser batch. The byte scanner's
-//! observations skip the queue and land in the outputs directly.
+//! observations skip the queue and land in the outputs directly. Titles
+//! have one slot shared by the listener and the handler across batches.
 
 use std::mem;
 use std::sync::{Arc, Mutex};
@@ -72,41 +73,44 @@ pub(super) enum TerminalEvent {
     PtyWrite(Vec<u8>),
     ColorQuery(ColorQuery),
     ClipboardStore(ClipboardType, String),
-    Title(String),
-    ResetTitle,
+}
+
+#[derive(Default)]
+struct Pending {
+    events: Vec<TerminalEvent>,
+    // A single synchronized replay can pop a large title thousands of
+    // times even at stack depth one. Only its last update is observable.
+    title: Option<TitleUpdate>,
 }
 
 /// Collects the alacritty events the adapter acts on, in emission order.
 /// Bells are not among them: nothing in shepr surfaces a bell.
 #[derive(Clone)]
-pub(super) struct Listener(Arc<Mutex<Vec<TerminalEvent>>>);
+pub(super) struct Listener(Arc<Mutex<Pending>>);
 
 impl EventListener for Listener {
     fn send_event(&self, event: Event) {
-        let event = match event {
-            Event::PtyWrite(text) => Some(TerminalEvent::PtyWrite(text.into_bytes())),
-            Event::ClipboardStore(clipboard, text) => {
-                Some(TerminalEvent::ClipboardStore(clipboard, text))
-            }
-            Event::Title(title) => Some(TerminalEvent::Title(title)),
-            Event::ResetTitle => Some(TerminalEvent::ResetTitle),
-            _ => None,
-        };
-        if let Some(event) = event {
-            lock_auxiliary(&self.0).push(event);
+        match event {
+            Event::PtyWrite(text) => lock_auxiliary(&self.0)
+                .events
+                .push(TerminalEvent::PtyWrite(text.into_bytes())),
+            Event::ClipboardStore(clipboard, text) => lock_auxiliary(&self.0)
+                .events
+                .push(TerminalEvent::ClipboardStore(clipboard, text)),
+            Event::Title(title) => lock_auxiliary(&self.0).title = Some(TitleUpdate::Set(title)),
+            Event::ResetTitle => lock_auxiliary(&self.0).title = Some(TitleUpdate::Reset),
+            _ => {}
         }
     }
 }
 
 /// The ordered event queue and the typed outputs it drains into.
 pub(super) struct Effects {
-    queue: Arc<Mutex<Vec<TerminalEvent>>>,
+    queue: Arc<Mutex<Pending>>,
     responses: Vec<PtyResponse>,
     pwd_changes: Vec<WorkingDirectoryReport>,
     clipboard_writes: Vec<Vec<u8>>,
     dropped_clipboard_store_sizes: Vec<ClipboardStoreSize>,
-    /// The latest title change not yet collected.
-    title_update: Option<TitleUpdate>,
     /// The latest OSC 9;4 progress report not yet collected.
     progress_update: Option<Progress>,
     osc_bodies: Vec<Vec<u8>>,
@@ -118,12 +122,11 @@ pub(super) struct Effects {
 impl Effects {
     pub(super) fn new() -> Self {
         Self {
-            queue: Arc::new(Mutex::new(Vec::new())),
+            queue: Arc::default(),
             responses: Vec::new(),
             pwd_changes: Vec::new(),
             clipboard_writes: Vec::new(),
             dropped_clipboard_store_sizes: Vec::new(),
-            title_update: None,
             progress_update: None,
             osc_bodies: Vec::new(),
             default_color_set: false,
@@ -137,7 +140,7 @@ impl Effects {
 
     /// Queues an adapter event behind everything emitted so far.
     pub(super) fn queue(&self, event: TerminalEvent) {
-        lock_auxiliary(&self.queue).push(event);
+        lock_auxiliary(&self.queue).events.push(event);
     }
 
     /// Queues a reply the handler computed, in request order with the
@@ -146,14 +149,17 @@ impl Effects {
         self.queue(TerminalEvent::PtyWrite(bytes));
     }
 
-    pub(super) fn queued_len(&self) -> usize {
-        lock_auxiliary(&self.queue).len()
+    pub(super) fn reset_title(&self) {
+        lock_auxiliary(&self.queue).title = Some(TitleUpdate::Reset);
     }
 
-    /// Drops queued events past `len`, for an event the adapter itself
-    /// provoked.
-    pub(super) fn truncate_queue(&self, len: usize) {
-        lock_auxiliary(&self.queue).truncate(len);
+    /// Changing history synchronously announces the current title under
+    /// exclusive terminal access. Preserve any pending child update and
+    /// leave ordered events alone. Never hold the listener lock across f.
+    pub(super) fn preserve_title(&self, f: impl FnOnce()) {
+        let pending = lock_auxiliary(&self.queue).title.take();
+        f();
+        lock_auxiliary(&self.queue).title = pending;
     }
 
     /// Appends a reply straight to the outputs, for scanner and host answers
@@ -187,7 +193,7 @@ impl Effects {
     pub(super) fn drain(&mut self) {
         let events = {
             let mut queue = lock_auxiliary(&self.queue);
-            mem::take(&mut *queue)
+            mem::take(&mut queue.events)
         };
         for event in events {
             match event {
@@ -216,8 +222,6 @@ impl Effects {
                     self.dropped_clipboard_store_sizes
                         .push(ClipboardStoreSize::Exact(text.len()));
                 }
-                TerminalEvent::Title(title) => self.title_update = Some(TitleUpdate::Set(title)),
-                TerminalEvent::ResetTitle => self.title_update = Some(TitleUpdate::Reset),
                 _ => {}
             }
         }
@@ -234,10 +238,41 @@ impl Effects {
             pwd_changes: mem::take(&mut self.pwd_changes),
             clipboard_writes: mem::take(&mut self.clipboard_writes),
             dropped_clipboard_store_sizes: mem::take(&mut self.dropped_clipboard_store_sizes),
-            title_update: self.title_update.take(),
+            title_update: lock_auxiliary(&self.queue).title.take(),
             progress_update: self.progress_update.take(),
             osc_bodies: mem::take(&mut self.osc_bodies),
             default_color_set: mem::take(&mut self.default_color_set),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_churn_never_grows_the_reply_queue() {
+        let mut effects = Effects::new();
+        let listener = effects.listener();
+        effects.queue_pty_write(vec![1]);
+        for _ in 0..1024 {
+            listener.send_event(Event::ResetTitle);
+            listener.send_event(Event::Title("held".into()));
+            assert_eq!(lock_auxiliary(&effects.queue).events.len(), 1);
+        }
+        effects.preserve_title(|| {
+            listener.send_event(Event::ResetTitle);
+            listener.send_event(Event::PtyWrite("x".into()));
+        });
+        effects.queue_pty_write(vec![2]);
+        effects.drain();
+        let batch = effects.take();
+        assert_eq!(batch.title_update, Some(TitleUpdate::Set("held".into())));
+        assert!(matches!(
+            batch.pty_responses.as_slice(),
+            [PtyResponse::Bytes(a), PtyResponse::Bytes(b), PtyResponse::Bytes(c)]
+                if a.as_slice() == [1] && b.as_slice() == b"x" && c.as_slice() == [2]
+        ));
+        assert_eq!(effects.take().title_update, None);
     }
 }

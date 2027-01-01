@@ -154,12 +154,9 @@ env_vocabulary! {
         SheprDevUsagePort => "SHEPR_DEV_USAGE_PORT", PaneEnvPolicy::ServerOnly,
         /// `SHEPR_LOG`: the `tracing` filter directives for the file logs.
         SheprLog => "SHEPR_LOG", PaneEnvPolicy::Allowed,
-        /// `SHEPR_DEBUG_OSC_EVIDENCE`: logs selected OSC sequences each pane
-        /// receives, pane content included. The payloads (window titles,
-        /// progress text) are child-controlled and routinely carry paths,
-        /// branch names and ticket numbers; they are truncated but not
-        /// filtered. Meant for capturing evidence while writing agent
-        /// manifests, not for leaving on.
+        /// `SHEPR_DEBUG_OSC_EVIDENCE` samples selected OSC command numbers
+        /// at INFO. TRACE also logs truncated child text, which can reveal
+        /// private paths, titles and prompts. Use only for local diagnosis.
         SheprDebugOscEvidence => "SHEPR_DEBUG_OSC_EVIDENCE", PaneEnvPolicy::ServerOnly,
         /// `HOME`: the user's home directory, the parent of every default path.
         Home => "HOME", PaneEnvPolicy::Allowed,

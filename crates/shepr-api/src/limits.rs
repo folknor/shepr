@@ -89,9 +89,8 @@ pub const MASTER_REPORT_BYTES: usize = 128 * 1024;
 
 /// Maximum connections queued for the refuser thread, of either kind: over a
 /// kind's admission limit, or over the classification limit with no first
-/// byte yet. With the queue full, a known API connection is refused at once
-/// without its request ID and any other connection is closed, so the accept
-/// loop stays available.
+/// byte yet. With the queue full, a known API connection gets one nonblocking
+/// refusal attempt without its request ID. Any other connection is closed.
 pub(crate) const BUSY_REFUSAL_QUEUE: usize = 16;
 
 /// First accept-loop retry delay. The short pause avoids a tight error loop
@@ -113,10 +112,9 @@ pub(crate) const SOCKET_FILE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// both handshake workers and connected client reader threads.
 pub(crate) const MAX_ACTIVE_CLIENT_CONNECTIONS: usize = 64;
 
-/// Maximum connection threads that exist only to wait for a peer's first byte,
-/// which decides whether it is an API or a TUI connection. Over it, the
-/// refuser waits a short bound for the byte instead, so silent peers cannot
-/// make the server refuse a peer whose own kind has room.
+/// Maximum workers waiting for the first byte or finishing an inline refusal
+/// after that wait. A successful admission transfers the worker to its kind's
+/// limit. Overflow goes to the bounded refuser queue.
 pub(crate) const MAX_UNCLASSIFIED_CONNECTIONS: usize = 64;
 
 /// Overall bound on reading a refused TUI connection's preamble and hello, so

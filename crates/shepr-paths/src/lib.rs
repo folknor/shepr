@@ -14,6 +14,7 @@ mod address;
 mod app_paths;
 mod error;
 mod layout;
+mod master;
 mod profile;
 
 pub use self::address::ServerAddress;
@@ -27,6 +28,7 @@ pub use self::layout::{
     session_backup_directory, session_file_path, session_snapshot_directory,
     socket_startup_lock_path, ssh_metadata_directory, usage_sources_path,
 };
+pub use self::master::{DeployPaths, MasterPaths, deploy_running};
 pub use self::profile::BuildProfile;
 
 /// The integration installer lock directory beneath the XDG runtime root.
@@ -37,32 +39,4 @@ pub fn integration_lock_dir(xdg_runtime_dir: &std::path::Path) -> std::path::Pat
     xdg_runtime_dir
         .join(shepr_core::env::SHARED_APP_DIR_NAME)
         .join("integration-locks")
-}
-
-/// A durable Running event owns one file stem, even across server updates.
-pub fn deploy_record(master: &std::path::Path, chat: &str, revision: usize) -> std::path::PathBuf {
-    master.join(format!("deploy-{chat}-{revision}"))
-}
-
-/// The supervisor inherits the exclusive lock. Process numbers in stale
-/// files are never evidence, and the observer never takes an exclusive lock.
-pub fn deploy_running(lock: &std::path::Path) -> std::io::Result<bool> {
-    use std::fs::{File, TryLockError};
-    let file = File::open(lock)?;
-    match file.try_lock_shared() {
-        Ok(()) => Ok(false),
-        Err(TryLockError::WouldBlock) => Ok(true),
-        Err(TryLockError::Error(e)) => Err(e),
-    }
-}
-
-/// Bound reads even when a build has written a very large log.
-pub fn deploy_tail(record: &std::path::Path, limit: usize) -> std::io::Result<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(record.with_extension("out"))?;
-    let start = file.metadata()?.len().saturating_sub(limit as u64);
-    file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::new();
-    file.take(limit as u64).read_to_end(&mut bytes)?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }

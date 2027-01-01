@@ -72,6 +72,7 @@ struct LifecycleBanner {
 }
 
 struct NoticeCard {
+    revision: u64,
     rect: Rect,
 }
 
@@ -381,6 +382,12 @@ impl ShellView {
         }
     }
 
+    pub(in crate::shell) fn notice_at(&self, point: (u16, u16)) -> Option<(u64, Rect)> {
+        let card = self.notice.as_ref()?;
+        crate::shell::input::hit_test::contains(card.rect, point)
+            .then_some((card.revision, card.rect))
+    }
+
     pub(in crate::shell) fn notification_toast(&self) -> Rect {
         self.notice
             .as_ref()
@@ -621,8 +628,16 @@ impl ClientShellState {
         {
             overlay.commit_scroll(scroll);
         }
-        // Both pane layers pass through the notice stage, so its lifetime starts here.
-        if self.notices.revision == notice_revision {
+        // Native cards are painted separately. A terminal card needs room
+        // for actual text before its first successful frame starts the clock.
+        let readable = self.config.native_window || resolved.view.notice.as_ref().is_some_and(|card| {
+            self.notices.visible().is_some_and(|notice| {
+                let height = if notice.body.is_empty() { 3 } else { 4 };
+                card.rect.width >= crate::shell::notices::cards::READABLE_WIDTH
+                    && card.rect.height >= height
+            })
+        });
+        if readable && self.notices.revision == notice_revision {
             self.notices.drawn(self.now);
         }
         // Several drags can share one deadline. In the asynchronous
@@ -737,6 +752,20 @@ impl ClientShellState {
         self.view().expect("no frame was drawn")
     }
 
+    pub(crate) fn click_drawn_notice(&mut self) {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        use shepr_termio::input::raw_input::RawInputEvent;
+
+        let rect = self.drawn().notification_toast();
+        assert!(!rect.is_empty());
+        self.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x,
+            row: rect.y,
+            modifiers: Default::default(),
+        })]);
+    }
+
     pub(in crate::shell) fn pane_hits_mut(&mut self) -> &mut Vec<PaneHit> {
         &mut self
             .presentation
@@ -780,7 +809,7 @@ impl ShellView {
 #[cfg(test)]
 mod tests {
     use crate::shell::config::ClientShellConfig;
-    use crate::shell::notices::ClientEndpointNoticeKind;
+    use crate::shell::notices::NoticeCause;
     use crate::shell::state::ClientShellState;
     use shepr_config::ClientConfig;
     use shepr_protocol::FrameData;
@@ -829,9 +858,8 @@ mod tests {
         state.chrome.set_collapsed(false);
         state.chrome.set_width(24);
         state.set_snapshot(Box::new(crate::shell::tests::snapshot()));
-        assert!(state.push_endpoint_notice(
-            ClientEndpointNoticeKind::Unavailable,
-            crate::shell::notices::NoticeCode::EndpointUnavailable,
+        assert!(state.notices.push(
+            NoticeCause::SelectionEmpty,
             "Server unavailable",
             "Waiting for the server",
         ));
@@ -876,12 +904,44 @@ mod tests {
 
     /// An automatic notice whose body is one line far wider than any pane area.
     fn push_wide_notice(state: &mut ClientShellState) {
-        assert!(state.push_endpoint_notice(
-            ClientEndpointNoticeKind::Unavailable,
-            crate::shell::notices::NoticeCode::EndpointUnavailable,
+        assert!(state.notices.push(
+            NoticeCause::SelectionEmpty,
             "Server unavailable",
             "x".repeat(300),
         ));
+    }
+
+    #[test]
+    fn a_card_hides_only_the_cursor_it_covers() {
+        let mut state = shell_beside_a_sidebar(true);
+        let before = state.compose(80, 24).expect("pane");
+        let cursor = before.cursor().expect("pane cursor");
+        assert!(state.notices.push(NoticeCause::SelectionEmpty, "short", "body"));
+        let beside = state.compose(80, 24).expect("short card");
+        assert_eq!(beside.cursor(), Some(cursor));
+        state.click_drawn_notice();
+        push_wide_notice(&mut state);
+        let covered = state.compose(80, 24).expect("wide card");
+        assert!(state.drawn().notice_at((cursor.x, cursor.y)).is_some());
+        assert!(covered.cursor().is_none());
+        state.click_drawn_notice();
+        assert_eq!(state.compose(80, 24).expect("pane").cursor(), Some(cursor));
+    }
+
+    #[test]
+    fn tiny_frames_wait_for_readable_text_and_cards_paint_over_menus() {
+        let mut state = shell_beside_a_sidebar(false);
+        push_wide_notice(&mut state);
+        state.compose(80, 3).expect("border only");
+        assert!(state.notices.deadline().is_none());
+        state.compose(1, 12).expect("one column");
+        assert!(state.notices.deadline().is_none());
+        state.toggle_global_menu();
+        let frame = state.compose(80, 24).expect("menu and card");
+        let card = state.drawn().notification_toast();
+        assert!(frame_row_text(&frame, card.y + 1).contains("Server unavailable"));
+        assert!(frame_row_text(&frame, card.bottom() - 1).contains("v more"));
+        assert!(state.notices.deadline().is_some());
     }
 
     #[test]
@@ -891,7 +951,7 @@ mod tests {
         state.mouse_selection.repaint_deadline = Some(state.now);
         push_wide_notice(&mut state);
         let old = state.compose_frame(80, 24).expect("first frame");
-        state.notices.advance();
+        assert!(state.notices.dismiss_if_current(state.notices.revision));
         push_wide_notice(&mut state);
         state.mouse_selection.repaint_deadline = Some(state.now);
         state.commit_frame(old.commit);

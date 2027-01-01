@@ -1,8 +1,8 @@
 use super::*;
 use gpui::{div, rgb};
-use listener::{WHEN, actions, phrases};
+use listener::{Row, Rows, SpokenAction, actions};
 use shepr_protocol::names::{Operation, ResultData};
-use shepr_voice::{Command, stt_files, wake_files};
+use shepr_voice::{Command, PhraseId, Scope, stt_files, wake_files};
 
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Page {
@@ -24,8 +24,8 @@ enum Item {
     Go(Page),
     Model(String),
     Word(String),
-    Action(String),
-    When(usize),
+    Action(SpokenAction),
+    When(Scope),
     Listen,
     Correct,
     Restore,
@@ -171,10 +171,44 @@ fn model(name: &str, size: Option<u64>) -> String {
     )
 }
 impl Item {
+    fn edit(&self, rows: &Rows, page: Page, query: &str) -> Result<Rows, String> {
+        let mut entries = rows.to_vec();
+        match (self, page) {
+            (Self::Remove(i), _) => {
+                entries.remove(*i);
+            }
+            (Self::When(scope), Page::When(i)) => entries[i].scope = *scope,
+            (Self::Action(action), Page::Action(i)) => entries[i].action = *action,
+            // Only the dedicated button opts into interrupting work.
+            (Self::Stopp, _) if entries.is_empty() => entries.push(Row {
+                id: PhraseId(1),
+                text: "stopp".into(),
+                scope: Scope::Busy,
+                action: SpokenAction::Local(WindowKey::Interrupt),
+            }),
+            (Self::Save, Page::Edit(i)) => {
+                let text = query.trim().to_owned();
+                if let Some(row) = entries.get_mut(i) {
+                    row.text = text;
+                } else {
+                    let last = entries.iter().map(|r| r.id.0).max().unwrap_or_default();
+                    entries.push(Row {
+                        id: PhraseId(last.saturating_add(1)),
+                        text,
+                        scope: Scope::Dictating,
+                        action: SpokenAction::Cancel,
+                    });
+                }
+            }
+            _ => return Err("Choose a phrase first.".into()),
+        }
+        Rows::new(entries)
+    }
+
     fn chosen(&self, c: &listener::Choices, page: Page) -> Option<bool> {
         match (self, page) {
-            (Self::When(scope), Page::When(i)) => Some(c.rows[i].2 == *scope),
-            (Self::Action(key), Page::Action(i)) => Some(c.rows[i].3 == *key),
+            (Self::When(scope), Page::When(i)) => Some(c.rows[i].scope == *scope),
+            (Self::Action(key), Page::Action(i)) => Some(c.rows[i].action == *key),
             (Self::Model(name), _) => Some(c.model == *name),
             (Self::Word(word), _) => Some(c.word == *word),
             (Self::Device(device), _) => Some(c.device.source == device.source),
@@ -257,7 +291,8 @@ impl Dictation {
                     "Add".into(),
                     Item::Go(Page::Edit(c.rows.len())),
                 );
-                for (i, (_, text, scope, action)) in c.rows.iter().enumerate() {
+                for (i, row) in c.rows.iter().enumerate() {
+                    let text = &row.text;
                     add(
                         &format!("Phrase {text}"),
                         text.clone(),
@@ -268,11 +303,16 @@ impl Dictation {
                         if p.page == Page::When(i) {
                             "Choose".into()
                         } else {
-                            ["Always", "When busy", "Dictating"][*scope].into()
+                            match row.scope {
+                                Scope::Always => "Always",
+                                Scope::Busy => "When busy",
+                                Scope::Dictating => "Dictating",
+                            }
+                            .into()
                         },
                         Item::Go(Page::When(i)),
                     );
-                    if let Some((_, label)) = actions().find(|a| a.0 == action) {
+                    if let Some((_, label)) = actions().find(|a| a.0 == row.action) {
                         add(
                             &format!("Action {text}"),
                             if p.page == Page::Action(i) {
@@ -290,13 +330,17 @@ impl Dictation {
                     );
                     add(&format!("Remove {text}"), "Remove".into(), Item::Remove(i));
                     if p.page == Page::When(i) {
-                        for (j, name) in WHEN.iter().enumerate() {
-                            add(name, (*name).into(), Item::When(j));
+                        for (scope, name) in [
+                            (Scope::Always, "Always"),
+                            (Scope::Busy, "While something can be stopped"),
+                            (Scope::Dictating, "While dictating"),
+                        ] {
+                            add(name, name.into(), Item::When(scope));
                         }
                     }
                     if p.page == Page::Action(i) {
                         for (key, label) in actions() {
-                            add(label, label.into(), Item::Action(key.into()));
+                            add(label, label.into(), Item::Action(key));
                         }
                     }
                 }
@@ -531,7 +575,7 @@ impl Desktop {
                 if let Page::Edit(i) = page
                     && let Some(row) = c.rows.get(i)
                 {
-                    p.query = row.1.clone();
+                    p.query.clone_from(&row.text);
                 }
                 if page == Page::Devices {
                     self.scan_inputs(true, cx);
@@ -600,46 +644,10 @@ impl Desktop {
             Item::Threshold(delta) => {
                 c.cutoff = c.cutoff.saturating_add_signed(delta).clamp(1, 100);
             }
-            Item::Remove(i) => {
-                c.rows.remove(i);
-                p.go(Page::Main);
-            }
-            Item::When(scope) => {
-                if let Page::When(i) = p.page {
-                    c.rows[i].2 = scope;
-                }
-            }
-            Item::Action(action) => {
-                if let Page::Action(i) = p.page {
-                    c.rows[i].3 = action;
-                }
-            }
-            Item::Stopp => {
-                p.go(Page::Edit(0));
-                p.query = "stopp".into();
-                self.speech_item(Item::Save, cx);
-                return;
-            }
-            Item::Save => {
-                if let Page::Edit(i) = p.page {
-                    let text = p.query.trim().to_owned();
-                    if let Some(r) = c.rows.get_mut(i) {
-                        r.1 = text;
-                    } else {
-                        let id = c
-                            .rows
-                            .iter()
-                            .map(|r| r.0)
-                            .max()
-                            .unwrap_or_default()
-                            .saturating_add(1);
-                        if c.rows.is_empty() && text.eq_ignore_ascii_case("stopp") {
-                            c.rows.push((id, text, 1, "interrupt".into()));
-                        } else {
-                            c.rows.push((id, text, 2, "cancel".into()));
-                        }
-                    }
-                    if let Err(error) = phrases(&c.rows) {
+            Item::Remove(_) | Item::When(_) | Item::Action(_) | Item::Stopp | Item::Save => {
+                match item.edit(&c.rows, p.page, &p.query) {
+                    Ok(rows) => c.rows = rows,
+                    Err(error) => {
                         v.listener.error = error;
                         return;
                     }
@@ -670,10 +678,8 @@ impl Desktop {
         }
         let (phrase, control) = match self.voice.panel.page {
             Page::Trial(i) => {
-                let Ok(list) = phrases(&self.voice.choices.rows) else {
-                    return;
-                };
-                (Some((i, list)), Control::default())
+                let rows = &self.voice.choices.rows;
+                (Some((rows[i].id, rows.detector())), Control::default())
             }
             Page::TryNames => {
                 self.voice.panel.matching = None;
@@ -747,8 +753,8 @@ impl Desktop {
                     p.heard = match reply {
                         Ok(Outcome::Text(text)) => {
                             let words = single_line(&text);
-                            if let Some((i, list)) = &phrase {
-                                let matched = list.matches(*i, &text);
+                            if let Some((id, list)) = &phrase {
+                                let matched = list.matches(*id, &text);
                                 let verdict = if matched { "Match" } else { "No match" };
                                 format!("{verdict}. Heard {words}")
                             } else if words.is_empty() {
@@ -1014,7 +1020,7 @@ impl Desktop {
             page = page.child(s.hint().child("Separate words with commas."));
         }
         let subject = match p.page {
-            Page::Trial(i) => Some(div().child(v.choices.rows[i].1.clone())),
+            Page::Trial(i) => Some(div().child(v.choices.rows[i].text.clone())),
             Page::TryNames => Some(
                 s.hint()
                     .child("Speak as you would to Master. Nothing is sent to Master or a pane."),
@@ -1073,7 +1079,7 @@ impl Desktop {
                     "Wake word".into()
                 }
                 Item::Destination => "Send speech to".into(),
-                Item::When(0) => {
+                Item::When(Scope::Always) => {
                     hint = Some("Background speech can trigger this action.".into());
                     String::new()
                 }
@@ -1223,6 +1229,23 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_add_stopp_defaults_to_interrupt() -> Result<(), String> {
+        let empty = Rows::default();
+        let preset = Item::Stopp.edit(&empty, Page::Main, "")?;
+        assert_eq!(preset[0].scope, Scope::Busy);
+        assert_eq!(preset[0].action, SpokenAction::Local(WindowKey::Interrupt));
+        let typed = Item::Save.edit(&empty, Page::Edit(0), "stopp")?;
+        assert_eq!(typed[0].scope, Scope::Dictating);
+        assert_eq!(typed[0].action, SpokenAction::Cancel);
+        assert!(Item::Save.edit(&typed, Page::Edit(1), "Stopp, stopp!").is_err());
+        let renamed = Item::Save.edit(&preset, Page::Edit(0), "hold")?;
+        assert_eq!(renamed[0].id, preset[0].id);
+        assert_eq!(renamed[0].action, preset[0].action);
+        assert!(renamed.detector().matches(preset[0].id, "hold"));
+        Ok(())
+    }
 
     #[test]
     fn unavailable_listener_needs_a_detail_line_only_while_enabled() {

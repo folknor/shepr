@@ -503,7 +503,7 @@ impl<T: EventListener> Handler for CoreHandler<'_, T> {
         };
         // alacritty clears its title (and title stack) here without sending
         // an event; report the reset so the pane's title follows.
-        self.effects.queue(TerminalEvent::ResetTitle);
+        self.effects.reset_title();
     }
 
     fn reverse_index(&mut self) {

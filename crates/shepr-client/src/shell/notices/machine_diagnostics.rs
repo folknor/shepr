@@ -1,7 +1,6 @@
 //! Machine status diagnostics. The badge handler sees every raw input event
 //! first; input content must stay out of logs and error messages here.
 
-use crate::shell::notices::ClientEndpointNoticeKind;
 use crossterm::event::MouseButton;
 use crossterm::event::MouseEventKind;
 use ratatui::style::Modifier;
@@ -9,7 +8,7 @@ use ratatui::style::Modifier;
 use crate::endpoint::ClientEndpointId;
 use crate::shell::endpoints::ClientShellEndpoint;
 use crate::shell::input::hit_test::contains;
-use crate::shell::notices::{ClientEndpointNoticeKey, ClientVisibleEndpointNotice};
+use crate::shell::notices::NoticeCause;
 use crate::shell::palette::Palette;
 use crate::shell::state::{ClientShellInput, ClientShellState};
 use ratatui::style::Style;
@@ -66,16 +65,25 @@ impl ClientShellState {
         requires_authentication: bool,
     ) {
         if !id.is_local() {
+            // Only the terminal has a scrollable detail card. Keep the native
+            // sidebar preview bounded, marking the cut within its character cap.
+            let mut chars = message.chars().map(|ch| if ch == '\t' { ' ' } else { ch });
+            let message = if self.config.native_window {
+                let mut preview: String = chars.by_ref().take(MAX_MACHINE_DIAGNOSTIC_CHARS).collect();
+                if chars.next().is_some() {
+                    for _ in 0..3 {
+                        preview.pop();
+                    }
+                    preview.push_str("...");
+                }
+                preview
+            } else {
+                chars.collect()
+            };
             self.machine_diagnostics.errors.insert(
                 id.clone(),
                 MachineDiagnostic {
-                    // RemoteText keeps tabs readable in logs, but the card renderer has no
-                    // stable tab-stop origin. Replace them before drawing and preserve lines.
-                    message: message
-                        .chars()
-                        .take(MAX_MACHINE_DIAGNOSTIC_CHARS)
-                        .map(|character| if character == '\t' { ' ' } else { character })
-                        .collect(),
+                    message,
                     requires_authentication,
                 },
             );
@@ -138,14 +146,8 @@ impl ClientShellState {
         let ClientEndpointId::Ssh(_) = &id else {
             return true;
         };
-        // An explicit click can reopen its diagnostic, but must not replace another notice.
-        let opened = self.notices.open_diagnostic(ClientVisibleEndpointNotice {
-            key: ClientEndpointNoticeKey {
-                endpoint_id: Some(id.clone()),
-                boot_id: None,
-                kind: ClientEndpointNoticeKind::Unavailable,
-                code: crate::shell::notices::NoticeCode::MachineDiagnostic,
-            },
+        let opened = self.notices.push(
+            NoticeCause::Diagnostic(id.clone()),
             // The TUI never prompts: machines connect in BatchMode and
             // interactive authentication runs only at startup, before the TUI
             // takes the terminal. Restarting the client is the way to
@@ -153,7 +155,7 @@ impl ClientShellState {
             // every pane and agent is still there when it reattaches, and an
             // in-TUI prompt would need the terminal suspended and resumed
             // around a foreground ssh for no gain.
-            title: if diagnostic.requires_authentication {
+            if diagnostic.requires_authentication {
                 format!(
                     "{}: restart shepr to authenticate",
                     id.display_label(&self.config.local_label)
@@ -161,8 +163,8 @@ impl ClientShellState {
             } else {
                 id.display_label(&self.config.local_label).to_owned()
             },
-            body: diagnostic.message.clone(),
-        });
+            diagnostic.message.clone(),
+        );
         outcome.repaint |= opened;
         true
     }
@@ -178,5 +180,60 @@ impl MachineDiagnostics {
     /// Whether `id` has a diagnostic to show.
     pub(in crate::shell) fn has(&self, id: &ClientEndpointId) -> bool {
         self.errors.contains_key(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::endpoint::EndpointFailureStatus;
+    use crate::shell::tests::{frame_rows, state_with_remote};
+    use crossterm::event::{KeyModifiers, MouseEvent};
+
+    #[test]
+    fn native_preview_marks_only_an_actual_cut() {
+        let (mut state, id) = state_with_remote();
+        state.config.native_window = true;
+        for extra in [0, 1] {
+            let message = "x".repeat(MAX_MACHINE_DIAGNOSTIC_CHARS + extra);
+            state.set_machine_diagnostic(&id, &shepr_launch::EndpointFailure::unclassified(message));
+            let preview = state.machine_diagnostics.message(&id).expect("preview");
+            assert_eq!(preview.chars().count(), MAX_MACHINE_DIAGNOSTIC_CHARS);
+            assert_eq!(preview.ends_with("..."), extra == 1);
+        }
+    }
+
+    #[test]
+    fn the_badge_reaches_the_final_cause_beyond_the_preview() {
+        let (mut state, id) = state_with_remote();
+        state.set_endpoint_status(&id, EndpointFailureStatus::Attention);
+        let message = format!("{}\nfinal cause", "x".repeat(MAX_MACHINE_DIAGNOSTIC_CHARS + 1));
+        state.set_machine_diagnostic(&id, &shepr_launch::EndpointFailure::unclassified(message));
+        state.compose(120, 40).expect("badge");
+        let badge = state
+            .drawn()
+            .machines()
+            .find(|hit| hit.location.endpoint == id)
+            .expect("machine")
+            .status_badge;
+        let mouse = |rect: ratatui::layout::Rect, kind| RawInputEvent::Mouse(MouseEvent {
+            kind,
+            column: rect.x,
+            row: rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        state.handle_raw_events(vec![mouse(badge, MouseEventKind::Down(MouseButton::Left))]);
+        let first = state.compose(120, 40).expect("first page");
+        assert!(frame_rows(&first).iter().any(|line| line.contains("v more")));
+        let rect = state.drawn().notification_toast();
+        for _ in 0..4 {
+            state.handle_raw_events(vec![mouse(rect, MouseEventKind::ScrollDown)]);
+            let frame = state.compose(120, 40).expect("next page");
+            if frame_rows(&frame).iter().any(|line| line.contains("final cause")) {
+                assert!(state.handle_raw_events(vec![mouse(rect, MouseEventKind::ScrollUp)]).repaint);
+                return;
+            }
+        }
+        panic!("last line was not reachable");
     }
 }

@@ -566,8 +566,8 @@ fn remote_sibling_text_is_filtered_before_local_output() {
 }
 
 #[test]
-fn exhausted_discovery_names_a_path_rejected_for_shell_quoting() {
-    struct QuotedInstall(Option<RejectedCandidate>);
+fn both_searches_keep_quoting_evidence_and_prefer_a_usable_install() {
+    struct QuotedInstall(Option<RejectedCandidate>, Vec<RemoteExecutable>);
     impl DiscoverySteps for QuotedInstall {
         fn path_via_account_shell(&mut self) -> io::Result<Option<RemoteExecutable>> {
             Ok(
@@ -578,10 +578,10 @@ fn exhausted_discovery_names_a_path_rejected_for_shell_quoting() {
             )
         }
         fn known_locations(&mut self) -> io::Result<Vec<RemoteExecutable>> {
-            Ok(Vec::new())
+            Ok(std::mem::take(&mut self.1))
         }
-        fn matches(&mut self, _candidate: &RemoteExecutable) -> io::Result<bool> {
-            Ok(false)
+        fn matches(&mut self, candidate: &RemoteExecutable) -> io::Result<bool> {
+            Ok(candidate.as_str() == "/bin/shepr")
         }
         fn target(&self) -> &SshTarget {
             build_target()
@@ -591,14 +591,56 @@ fn exhausted_discovery_names_a_path_rejected_for_shell_quoting() {
         }
     }
 
-    let error = DiscoveryProgress::default()
-        .advance(&mut QuotedInstall(None))
-        .expect_err("the only install needs quoting");
-    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-    let message = error.to_string();
-    assert!(message.contains("\"/home/a b/bin/shepr\""), "{message}");
-    assert!(message.contains("shell-safe"), "{message}");
+    for fleet in [false, true] {
+        let search = |mut host: QuotedInstall| {
+            if fleet {
+                fleet_search(&mut host, |_| Ok(())).map(|(candidate, ())| candidate)
+            } else {
+                DiscoveryProgress::default().advance(&mut host)
+            }
+        };
+        let error = search(QuotedInstall(None, Vec::new()))
+            .expect_err("the only install needs quoting");
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        let message = error.to_string();
+        assert!(message.contains("\"/home/a b/bin/shepr\""), "{message}");
+        assert!(message.contains("shell-safe"), "{message}");
+        let found = search(QuotedInstall(None, vec![executable("/bin/shepr")]))
+            .expect("the known location works");
+        assert_eq!(found.as_str(), "/bin/shepr");
+    }
+}
 
+#[test]
+fn fleet_keeps_the_first_answer_and_stops_on_link_failure() {
+    let host = || FakeHost::new(Some("/a/shepr"), vec!["/b/shepr"], "");
+    let (chosen, answer) = fleet_search(&mut host(), |candidate| {
+        if candidate.as_str() == "/a/shepr" {
+            Err(remote_compatibility_error("an old shepr"))
+        } else {
+            Ok(7)
+        }
+    })
+    .expect("the second answers");
+    assert_eq!(chosen.as_str(), "/b/shepr");
+    assert_eq!(answer, 7);
+
+    let mut asked = 0;
+    let error = fleet_search(&mut host(), |_| -> io::Result<()> {
+        asked += 1;
+        Err(io::Error::from(io::ErrorKind::TimedOut))
+    })
+    .expect_err("the link failed");
+    assert_eq!(asked, 1);
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+
+    let error = fleet_search(&mut FakeHost::new(None, Vec::new(), ""), |_| Ok(()))
+        .expect_err("nothing installed");
+    assert!(error.to_string().contains("no shepr is installed on build"));
+}
+
+#[test]
+fn relative_and_oversized_records_are_rejected() {
     let mut rejected = None;
     assert!(
         remote_executable_from_path_discovery_with_rejected_candidate("bin/shepr\n", &mut rejected)

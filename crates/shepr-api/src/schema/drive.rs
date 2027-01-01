@@ -101,8 +101,8 @@ pub struct DriveStatus {
     pub origin: Option<String>,
     pub pane_id: PublicPaneId,
     pub launch: DriveLaunch,
-    /// Positive evidence of a directory or exec failure. A failed pane
-    /// alone also covers losing the launch status while the child lived.
+    /// Positive evidence of a setup, directory or exec failure. A failed
+    /// pane alone also covers losing the launch status.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub launch_refused: bool,
     pub state: Option<AgentStatus>,
@@ -123,10 +123,14 @@ pub struct DriveStatus {
     pub reply_omitted: bool,
 }
 
-/// Follow-up diagnostics contain no command output, prompt or hook address.
+/// Submission diagnostics contain no command output, prompt or hook address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DriveTransport {
+    LaunchSetup { errno: Option<i32> },
+    LaunchDirectory { errno: Option<i32> },
+    LaunchExec { errno: Option<i32> },
+    LaunchUnconfirmed,
     Pending,
     HookClosed,
     HookReadFailed,
@@ -142,11 +146,16 @@ pub enum DriveTransport {
 }
 
 impl DriveTransport {
-    /// Nothing was handed over, so waiting for a receipt is pointless. Only a
-    /// missing program proves it: `SpawnFailed` can also be reported after
-    /// the child exists, and every other failure follows a possible handoff.
+    /// Positive pre-exec evidence or a missing queue program. SpawnFailed
+    /// and LaunchUnconfirmed can both follow a successful handoff.
     pub const fn never_started(self) -> bool {
-        matches!(self, Self::SpawnMissing)
+        matches!(
+            self,
+            Self::LaunchSetup { .. }
+                | Self::LaunchDirectory { .. }
+                | Self::LaunchExec { .. }
+                | Self::SpawnMissing
+        )
     }
 }
 

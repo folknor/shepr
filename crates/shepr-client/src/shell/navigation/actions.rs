@@ -6,7 +6,7 @@ use crate::endpoint::ClientEndpointId;
 use crate::shell::EndpointNotice;
 use crate::shell::ledger::{Submitted, Work};
 use crate::shell::navigation::location::{Location, LocationTarget};
-use crate::shell::notices::{BootNoticeCode, ClientEndpointNoticeKind, NoticeCode};
+use crate::shell::notices::{BootNoticeCode, NoticeCause};
 use crate::shell::overlays::Overlay;
 use crate::shell::overlays::help::HelpOverlay;
 use crate::shell::state::ClientShellMode;
@@ -57,7 +57,9 @@ impl ClientShellState {
                     return;
                 }
                 if action == shepr_termio::input::KeybindAction::Help {
-                    self.overlay = Some(Overlay::Help(HelpOverlay::default()));
+                    self.overlay = Some(Overlay::Help(HelpOverlay::new(
+                        self.config.window_help.clone(),
+                    )));
                     outcome.repaint = true;
                     return;
                 }
@@ -179,52 +181,13 @@ impl ClientShellState {
     /// took it. A helper can be missing or have failed, and the terminal gives
     /// no answer, so the text claims neither. Returns whether it is shown.
     pub(crate) fn copy_unassisted(&mut self, package: &str) -> bool {
-        self.push_endpoint_notice(
-            ClientEndpointNoticeKind::Unavailable,
-            NoticeCode::CopyUnassisted,
+        self.notices.push(
+            NoticeCause::CopyUnassisted(package.to_owned()),
             "No clipboard helper took the copy",
             format!(
                 "It went to the terminal as OSC 52, which the terminal may ignore. \
                  Check that {package} is installed and works."
             ),
-        )
-    }
-
-    pub(in crate::shell) fn push_endpoint_notice(
-        &mut self,
-        kind: ClientEndpointNoticeKind,
-        code: NoticeCode,
-        title: impl Into<String>,
-        body: impl Into<String>,
-    ) -> bool {
-        let boot_id = if kind == ClientEndpointNoticeKind::Unavailable {
-            None
-        } else {
-            self.endpoints
-                .active
-                .snapshot()
-                .map(|snapshot| snapshot.boot_id.clone())
-        };
-        self.push_endpoint_notice_at_boot(boot_id, kind, code, title, body)
-    }
-
-    pub(in crate::shell) fn push_endpoint_notice_at_boot(
-        &mut self,
-        boot_id: Option<shepr_protocol::BootId>,
-        kind: ClientEndpointNoticeKind,
-        code: NoticeCode,
-        title: impl Into<String>,
-        body: impl Into<String>,
-    ) -> bool {
-        self.notices.push(boot_id, kind, code, title, body)
-    }
-
-    pub(in crate::shell) fn receive_paste_rejection(&mut self, message: String) -> bool {
-        self.push_endpoint_notice(
-            ClientEndpointNoticeKind::Rejected,
-            NoticeCode::PasteRejected,
-            "Paste rejected",
-            message,
         )
     }
 
@@ -312,29 +275,21 @@ impl ClientShellState {
 
     /// Shows a notice an endpoint's server sent.
     pub(crate) fn receive_server_notice(&mut self, kind: &shepr_protocol::NoticeKind) -> bool {
-        let (code, title) = match kind {
-            shepr_protocol::NoticeKind::PaneInputDropped { .. }
-            | shepr_protocol::NoticeKind::PaneResuming { .. } => (
-                NoticeCode::PaneInputDropped,
-                "Pane input dropped".to_owned(),
-            ),
-            shepr_protocol::NoticeKind::PaneInputRefused { .. } => (
-                NoticeCode::PaneInputDropped,
-                "Pane input refused".to_owned(),
-            ),
-            shepr_protocol::NoticeKind::LimitExceeded(error) => match error.limit.kind() {
-                shepr_protocol::LimitKind::InputPayloadBytes => {
-                    (NoticeCode::PasteRejected, "Paste rejected".to_owned())
-                }
-                shepr_protocol::LimitKind::SurfaceMessageBytes => {
-                    (NoticeCode::OversizedSurface, "Screen too large".to_owned())
-                }
-                _ => (NoticeCode::SizeLimit, "Size limit reached".to_owned()),
+        use shepr_protocol::{LimitKind, NoticeKind};
+
+        let title = match kind {
+            NoticeKind::PaneInputDropped { .. } | NoticeKind::PaneResuming { .. } => {
+                "Pane input dropped"
+            }
+            NoticeKind::PaneInputRefused { .. } => "Pane input refused",
+            NoticeKind::LimitExceeded(error) => match error.limit.kind() {
+                LimitKind::InputPayloadBytes => "Paste rejected",
+                LimitKind::SurfaceMessageBytes => "Screen too large",
+                _ => "Size limit reached",
             },
         };
-        self.push_endpoint_notice(
-            ClientEndpointNoticeKind::Rejected,
-            code,
+        self.notices.push(
+            NoticeCause::Server(self.endpoints.presented().clone(), kind.clone()),
             title,
             kind.to_string(),
         )
@@ -354,10 +309,8 @@ impl ClientShellState {
         {
             return true;
         }
-        self.push_endpoint_notice_at_boot(
-            None,
-            ClientEndpointNoticeKind::Unavailable,
-            NoticeCode::EndpointUnavailable,
+        self.notices.push(
+            NoticeCause::Endpoint(notice.clone()),
             "Endpoint unavailable",
             notice.body(&self.config.local_label),
         )

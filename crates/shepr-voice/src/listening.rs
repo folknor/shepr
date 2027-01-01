@@ -29,7 +29,7 @@ pub enum Event {
     WakeRefused,
     Wake(Arc<Control>, u64),
     Phrase {
-        id: u64,
+        id: PhraseId,
         recording: Option<Arc<Control>>,
     },
     Progress(Arc<Control>, Progress),
@@ -122,10 +122,10 @@ impl Listening {
         voice: Voice,
         language: Language,
         wake: Option<Wake>,
-        phrases: PhraseSet,
+        phrases: impl Into<Arc<PhraseSet>>,
         busy: bool,
     ) -> Result<Self> {
-        let mut monitor = Monitor::new(Arc::clone(&voice.engine), language, phrases)?;
+        let mut monitor = Monitor::new(Arc::clone(&voice.engine), language, phrases.into())?;
         monitor.busy = busy;
         Ok(Self {
             context: None,
@@ -552,7 +552,7 @@ mod tests {
             voice,
             Language::NORWEGIAN,
             Some(wake),
-            PhraseSet::new(vec![Phrase::new(1, scope, "stopp")?])?,
+            PhraseSet::new(vec![Phrase::new(PhraseId(1), scope, "stopp")?])?,
             busy,
         )
     }
@@ -606,7 +606,7 @@ mod tests {
             l.voice.clone(),
             Language::NORWEGIAN,
             None,
-            PhraseSet::new(vec![Phrase::new(17, Scope::Busy, &text)?])?,
+            PhraseSet::new(vec![Phrase::new(PhraseId(17), Scope::Busy, &text)?])?,
             true,
         )?;
         scoped.command(Command::Room(Some(7)), &mut |_| {})?;
@@ -628,7 +628,7 @@ mod tests {
             l.voice,
             Language::NORWEGIAN,
             None,
-            PhraseSet::new(vec![Phrase::new(17, Scope::Dictating, &text)?])?,
+            PhraseSet::new(vec![Phrase::new(PhraseId(17), Scope::Dictating, &text)?])?,
             false,
         )?;
         held.command(Command::Room(Some(7)), &mut |_| {})?;
@@ -640,7 +640,7 @@ mod tests {
                 id,
                 recording: Some(control),
             } => {
-                assert_eq!(id, 17);
+                assert_eq!(id, PhraseId(17));
                 assert!(Arc::ptr_eq(&key, &control));
                 matches += 1;
                 control.cancel();

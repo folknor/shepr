@@ -20,7 +20,7 @@ pub(super) struct CopyQueue {
 impl CopyInput {
     fn bytes(&self) -> usize {
         match self {
-            CopyInput::Key(key, _) => key.generated_text.as_ref().map_or(0, String::len),
+            CopyInput::Key(key, _) => key.generated_text().map_or(0, str::len),
             CopyInput::Text(text, _) => text.len(),
         }
     }

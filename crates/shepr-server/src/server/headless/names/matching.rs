@@ -582,12 +582,6 @@ mod tests {
         let e = [entry("messagx", Kind::Program)];
         assert_eq!(run(&e, "message").0, "message");
         assert_eq!(run(&e, "program message").0, "messagx");
-        use super::super::named_profile;
-        let names = ["write-l4".to_owned(), "write_l4".to_owned()];
-        for form in ["write l4", "write L 4", "write-l fire"] {
-            assert!(named_profile(form, "write-l4", names[..1].iter()));
-            assert!(!named_profile(form, "write-l4", names.iter()));
-        }
     }
     #[test]
     fn names_ties_and_context() {

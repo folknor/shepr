@@ -1,17 +1,26 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, KeyEventKind};
 
 use shepr_term::key::TerminalKey;
 
+use crate::limits::MAX_HELD_KEYS;
+
 /// The host keyboard protocol confirmed for the input bytes being handled.
-/// `reports_all_keys` is set only alongside confirmed Kitty event reporting.
+/// ReportAll includes confirmed Kitty event reporting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct HostKeyboardInputMode {
-    pub reports_event_types: bool,
-    pub reports_all_keys: bool,
+pub enum HostKeyboardInputMode {
+    #[default]
+    Legacy,
+    EventTypes,
+    ReportAll,
 }
+
+/// Only a fresh press expecting a release leaves a candidate lease.
+/// Routing can change the shell context before the outcome is known.
+#[must_use]
+pub struct PreparedPress<Source>(Option<(InputLeaseKey<Source>, TerminalKey)>);
 
 /// A held key, identified by its source and key code. A Linux host terminal
 /// reports no physical key identity, so two physical keys with the same code
@@ -39,6 +48,7 @@ impl<Source> InputLeaseKey<Source> {
 #[derive(Debug, PartialEq, Eq)]
 pub struct ForwardedInputLease<Target> {
     pub target: Target,
+    /// The original chord prepared for release, without committed text.
     pub key: TerminalKey,
 }
 
@@ -80,10 +90,10 @@ impl<Source, Context, Target> Default for InputLeaseTable<Source, Context, Targe
 /// unmodified Enter, Tab and Backspace in legacy form unless REPORT_ALL_KEYS
 /// is active, even when it reports event types for other keys.
 fn press_takes_lease(key: &TerminalKey, host_mode: HostKeyboardInputMode) -> bool {
-    if host_mode.reports_event_types && host_mode.reports_all_keys {
+    if host_mode == HostKeyboardInputMode::ReportAll {
         return true;
     }
-    if !host_mode.reports_event_types || key.generated_text.is_some() {
+    if host_mode == HostKeyboardInputMode::Legacy || key.generated_text().is_some() {
         return false;
     }
     !key.modifiers.is_empty()
@@ -98,42 +108,55 @@ where
 {
     /// A fresh press drops the previous lease for that semantic key. A second
     /// press cannot be told apart from a new one and is never a repeat here.
-    pub fn prepare_press(&mut self, lease_key: &InputLeaseKey<Source>, key: &TerminalKey) {
-        if key.kind == crossterm::event::KeyEventKind::Press {
-            // Any fresh press supersedes the previous lease for this semantic
-            // key, including one begun under a mode that reported releases.
-            self.leases.remove(lease_key);
+    pub fn prepare_press(
+        &mut self,
+        source: Source,
+        key: &TerminalKey,
+        mode: HostKeyboardInputMode,
+    ) -> PreparedPress<Source> {
+        if key.kind() != KeyEventKind::Press {
+            return PreparedPress(None);
         }
+        let id = InputLeaseKey::new(source, key);
+        self.leases.remove(&id);
+        PreparedPress(press_takes_lease(key, mode).then(|| (id, key.release())))
     }
 
-    /// Records the lease a completed press leaves: forwarded to `target`, or
-    /// consumed by the shell, in which case its repeats are routed again only
-    /// while the input context stays the one the press began and ended in.
+    /// On exhaustion treat all held keys as lost, like focus loss. Send
+    /// their releases to the original panes before forwarding this press.
+    /// Consumed keys have no child to release. A replacement or legacy
+    /// press needs no extra slot and cannot trigger a reset.
+    #[must_use = "forward outstanding releases before sending the new press"]
     pub fn complete_press(
         &mut self,
-        lease_key: InputLeaseKey<Source>,
-        key: &TerminalKey,
+        press: PreparedPress<Source>,
         initial_context: Option<&Context>,
         resulting_context: Option<&Context>,
         target: Option<Target>,
-        host_mode: HostKeyboardInputMode,
-    ) {
-        if !press_takes_lease(key, host_mode) {
-            return;
+    ) -> Vec<ForwardedInputLease<Target>> {
+        let Some((id, release)) = press.0 else {
+            return Vec::new();
+        };
+        let mut lost = Vec::new();
+        if self.leases.len() >= MAX_HELD_KEYS {
+            for (_, lease) in self.leases.drain() {
+                if let InputLease::Forwarded(lease) = lease {
+                    lost.push(lease);
+                }
+            }
         }
         if let Some(target) = target {
-            self.insert_forwarded(lease_key, target, key.clone());
-            return;
-        }
-        if !self.leases.contains_key(&lease_key) {
+            self.insert_forwarded(id, target, release);
+        } else {
             let disposition = match (initial_context, resulting_context) {
                 (Some(initial), Some(resulting)) if initial == resulting => {
                     ConsumedInputLease::ReprocessRepeats(initial.clone())
                 }
                 _ => ConsumedInputLease::SuppressRepeats,
             };
-            self.insert_consumed(lease_key, disposition);
+            self.insert_consumed(id, disposition);
         }
+        lost
     }
 
     pub fn plan_repeat(
@@ -169,31 +192,27 @@ where
         }
     }
 
-    pub fn insert_forwarded(
+    fn insert_forwarded(
         &mut self,
         key: InputLeaseKey<Source>,
         target: Target,
-        original: TerminalKey,
+        release: TerminalKey,
     ) {
         self.leases.insert(
             key,
             InputLease::Forwarded(ForwardedInputLease {
                 target,
-                key: original,
+                key: release,
             }),
         );
     }
 
-    pub fn insert_consumed(
+    fn insert_consumed(
         &mut self,
         key: InputLeaseKey<Source>,
         disposition: ConsumedInputLease<Context>,
     ) {
         self.leases.insert(key, InputLease::Consumed(disposition));
-    }
-
-    pub fn remove(&mut self, key: &InputLeaseKey<Source>) -> Option<InputLease<Context, Target>> {
-        self.leases.remove(key)
     }
 
     pub fn remove_source(&mut self, source: Source) -> Vec<ForwardedInputLease<Target>> {
@@ -203,18 +222,8 @@ where
             .filter(|key| key.source == source)
             .copied()
             .collect::<Vec<_>>();
-        self.remove_keys(keys)
-    }
-
-    fn remove_keys(
-        &mut self,
-        keys: impl IntoIterator<Item = InputLeaseKey<Source>>,
-    ) -> Vec<ForwardedInputLease<Target>> {
         keys.into_iter()
-            .filter_map(|key| match self.leases.remove(&key) {
-                Some(InputLease::Forwarded(lease)) => Some(lease),
-                Some(InputLease::Consumed(_)) | None => None,
-            })
+            .filter_map(|key| self.remove_forwarded(&key))
             .collect()
     }
 
@@ -250,14 +259,35 @@ mod tests {
 
     type Leases = InputLeaseTable<u64, Context, u64>;
 
-    const KITTY_EVENT_TYPES: HostKeyboardInputMode = HostKeyboardInputMode {
-        reports_event_types: true,
-        reports_all_keys: false,
-    };
-    const KITTY_REPORT_ALL: HostKeyboardInputMode = HostKeyboardInputMode {
-        reports_event_types: true,
-        reports_all_keys: true,
-    };
+    const KITTY_EVENT_TYPES: HostKeyboardInputMode = HostKeyboardInputMode::EventTypes;
+    const KITTY_REPORT_ALL: HostKeyboardInputMode = HostKeyboardInputMode::ReportAll;
+
+    #[test]
+    fn missing_releases_reset_held_keys_and_focus_loss_finishes_the_new_press() {
+        let mut leases = Leases::default();
+        for i in 0..=MAX_HELD_KEYS {
+            let ch = char::from_u32(0x100 + u32::try_from(i).expect("small")).expect("scalar");
+            let key = TerminalKey::new(KeyCode::Char(ch), KeyModifiers::empty())
+                .with_generated_text(Some(ch.to_string()));
+            let press = leases.prepare_press(7, &key, KITTY_REPORT_ALL);
+            let lost = leases.complete_press(press, None, None, (i != 0).then_some(10));
+            if i < MAX_HELD_KEYS {
+                assert!(lost.is_empty());
+            } else {
+                assert_eq!(lost.len(), MAX_HELD_KEYS - 1);
+                for lease in lost {
+                    assert_eq!(lease.target, 10);
+                    assert_eq!(lease.key.kind(), KeyEventKind::Release);
+                    assert_eq!(lease.key.generated_text(), None);
+                }
+                assert_eq!(leases.len(), 1);
+                let held = leases.remove_source(7);
+                assert_eq!(held.len(), 1);
+                assert_eq!(held[0].key, key.release());
+                assert_eq!(leases.len(), 0);
+            }
+        }
+    }
 
     #[test]
     fn remove_source_returns_forwarded_and_discards_consumed_leases() {
@@ -269,13 +299,16 @@ mod tests {
         );
         let other_source = InputLeaseKey::new(8, &key);
         let mut leases = Leases::default();
-        leases.insert_forwarded(forwarded, 10, key.clone());
+        leases.insert_forwarded(forwarded, 10, key.release());
         leases.insert_consumed(consumed, ConsumedInputLease::SuppressRepeats);
-        leases.insert_forwarded(other_source, 11, key.clone());
+        leases.insert_forwarded(other_source, 11, key.release());
 
         assert_eq!(
             leases.remove_source(7),
-            vec![ForwardedInputLease { target: 10, key }]
+            vec![ForwardedInputLease {
+                target: 10,
+                key: key.release()
+            }]
         );
         assert_eq!(leases.len(), 1);
         assert!(leases.contains(&other_source));
@@ -287,12 +320,12 @@ mod tests {
         let lease_key = InputLeaseKey::new(7, &key);
         let mut leases = Leases::default();
 
-        leases.insert_forwarded(lease_key, 10, key.clone());
-        leases.prepare_press(&lease_key, &key);
+        leases.insert_forwarded(lease_key, 10, key.release());
+        let _ = leases.prepare_press(7, &key, KITTY_REPORT_ALL);
         assert!(!leases.contains(&lease_key));
 
         leases.insert_consumed(lease_key, ConsumedInputLease::SuppressRepeats);
-        leases.prepare_press(&lease_key, &key);
+        let _ = leases.prepare_press(7, &key, KITTY_REPORT_ALL);
         assert!(!leases.contains(&lease_key));
     }
 
@@ -302,9 +335,10 @@ mod tests {
             .with_generated_text(Some("/".to_owned()));
         let lease_key = InputLeaseKey::new(7, &key);
         let mut leases = Leases::default();
-        leases.insert_forwarded(lease_key, 10, key.clone());
+        leases.insert_forwarded(lease_key, 10, key.release());
 
-        leases.prepare_press(&lease_key, &key);
+        let press = leases.prepare_press(7, &key, HostKeyboardInputMode::Legacy);
+        assert!(leases.complete_press(press, None, None, Some(10)).is_empty());
         assert!(!leases.contains(&lease_key));
     }
 
@@ -315,14 +349,10 @@ mod tests {
         let context = Context::Pane;
         let mut leases = Leases::default();
 
-        leases.complete_press(
-            lease_key,
-            &key,
-            Some(&context),
-            Some(&context),
-            Some(10),
-            KITTY_EVENT_TYPES,
-        );
+        let press = leases.prepare_press(7, &key, KITTY_EVENT_TYPES);
+        assert!(leases
+            .complete_press(press, Some(&context), Some(&context), Some(10))
+            .is_empty());
         assert_eq!(
             leases.plan_repeat(lease_key, Some(&context)),
             RepeatPlan::Forwarded(10)
@@ -338,14 +368,10 @@ mod tests {
         let context = Context::Pane;
         let mut leases = Leases::default();
 
-        leases.complete_press(
-            lease_key,
-            &key,
-            Some(&context),
-            Some(&context),
-            Some(10),
-            HostKeyboardInputMode::default(),
-        );
+        let press = leases.prepare_press(7, &key, HostKeyboardInputMode::default());
+        assert!(leases
+            .complete_press(press, Some(&context), Some(&context), Some(10))
+            .is_empty());
         assert_eq!(leases.remove_forwarded(&lease_key), None);
     }
 
@@ -358,45 +384,31 @@ mod tests {
         let mut leases = Leases::default();
 
         // Plain text commits have no release with event-types alone.
-        leases.prepare_press(&lease_key, &key);
-        leases.complete_press(
-            lease_key,
-            &key,
-            Some(&context),
-            Some(&context),
-            Some(10),
-            KITTY_EVENT_TYPES,
-        );
+        let press = leases.prepare_press(7, &key, KITTY_EVENT_TYPES);
+        assert!(leases
+            .complete_press(press, Some(&context), Some(&context), Some(10))
+            .is_empty());
         assert!(!leases.contains(&lease_key));
 
         // Report-all makes even a text key's release available.
-        leases.prepare_press(&lease_key, &key);
-        leases.complete_press(
-            lease_key,
-            &key,
-            Some(&context),
-            Some(&context),
-            Some(10),
-            KITTY_REPORT_ALL,
-        );
+        let press = leases.prepare_press(7, &key, KITTY_REPORT_ALL);
+        assert!(leases
+            .complete_press(press, Some(&context), Some(&context), Some(10))
+            .is_empty());
         assert_eq!(
             leases.plan_repeat(lease_key, Some(&context)),
             RepeatPlan::Forwarded(10)
         );
         // A fresh text press in report-all mode replaces the old lease.
-        leases.prepare_press(&lease_key, &key);
+        let _ = leases.prepare_press(7, &key, KITTY_REPORT_ALL);
         assert!(!leases.contains(&lease_key));
 
         // A fresh text press supersedes the prior report-all lease, even if
         // the host mode now sends the commit as plain text.
-        leases.complete_press(
-            lease_key,
-            &key,
-            Some(&context),
-            Some(&context),
-            Some(10),
-            KITTY_EVENT_TYPES,
-        );
+        let press = leases.prepare_press(7, &key, KITTY_EVENT_TYPES);
+        assert!(leases
+            .complete_press(press, Some(&context), Some(&context), Some(10))
+            .is_empty());
         assert!(!leases.contains(&lease_key));
     }
 
@@ -415,13 +427,6 @@ mod tests {
             let key = TerminalKey::new(code, KeyModifiers::empty());
             assert!(!press_takes_lease(&key, KITTY_EVENT_TYPES));
             assert!(press_takes_lease(&key, KITTY_REPORT_ALL));
-            assert!(!press_takes_lease(
-                &key,
-                HostKeyboardInputMode {
-                    reports_event_types: false,
-                    reports_all_keys: true,
-                }
-            ));
         }
 
         assert!(press_takes_lease(
@@ -442,15 +447,10 @@ mod tests {
         let mut leases = Leases::default();
         leases.insert_consumed(lease_key, ConsumedInputLease::SuppressRepeats);
 
-        leases.prepare_press(&lease_key, &key);
-        leases.complete_press(
-            lease_key,
-            &key,
-            Some(&context),
-            Some(&context),
-            None,
-            KITTY_EVENT_TYPES,
-        );
+        let press = leases.prepare_press(7, &key, KITTY_EVENT_TYPES);
+        assert!(leases
+            .complete_press(press, Some(&context), Some(&context), None)
+            .is_empty());
         assert_eq!(
             leases.plan_repeat(lease_key, Some(&context)),
             RepeatPlan::Reprocess
@@ -463,14 +463,10 @@ mod tests {
         let lease_key = InputLeaseKey::new(7, &key);
         let mut leases = Leases::default();
 
-        leases.complete_press(
-            lease_key,
-            &key,
-            Some(&Context::Pane),
-            Some(&Context::Pane),
-            None,
-            KITTY_EVENT_TYPES,
-        );
+        let press = leases.prepare_press(7, &key, KITTY_EVENT_TYPES);
+        assert!(leases
+            .complete_press(press, Some(&Context::Pane), Some(&Context::Pane), None)
+            .is_empty());
         assert_eq!(
             leases.plan_repeat(lease_key, Some(&Context::Overlay)),
             RepeatPlan::Ignore
@@ -487,14 +483,10 @@ mod tests {
         let lease_key = InputLeaseKey::new(7, &key);
         let mut leases = Leases::default();
 
-        leases.complete_press(
-            lease_key,
-            &key,
-            Some(&Context::Pane),
-            Some(&Context::Overlay),
-            None,
-            KITTY_EVENT_TYPES,
-        );
+        let press = leases.prepare_press(7, &key, KITTY_EVENT_TYPES);
+        assert!(leases
+            .complete_press(press, Some(&Context::Pane), Some(&Context::Overlay), None)
+            .is_empty());
         assert_eq!(
             leases.plan_repeat(lease_key, Some(&Context::Overlay)),
             RepeatPlan::Ignore
@@ -509,9 +501,12 @@ mod tests {
             let mut leases = Leases::default();
             let held = InputLeaseKey::new(7, press);
             let changed = InputLeaseKey::new(7, release);
-            leases.insert_forwarded(held, 1, press.clone());
+            leases.insert_forwarded(held, 1, press.release());
             assert_eq!(leases.plan_repeat(changed, None), RepeatPlan::Forwarded(1));
-            assert_eq!(leases.remove_forwarded(&changed).expect("held").key, *press);
+            assert_eq!(
+                leases.remove_forwarded(&changed).expect("held").key,
+                press.release()
+            );
             assert!(leases.remove_forwarded(&held).is_none());
         }
     }

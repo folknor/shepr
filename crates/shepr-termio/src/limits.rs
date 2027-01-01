@@ -2,6 +2,10 @@
 
 use std::time::Duration;
 
+/// A single shell's held keys. Beyond this many simultaneous chords,
+/// assume missing releases and end outstanding presses before the next.
+pub(crate) const MAX_HELD_KEYS: usize = 128;
+
 /// Idle time before an incomplete raw terminal key sequence is flushed.
 ///
 /// A short delay keeps lone Escape responsive while allowing bytes from one

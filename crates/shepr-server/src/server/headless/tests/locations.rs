@@ -295,7 +295,7 @@ async fn the_last_workspace_closing_leaves_a_fresh_one_for_the_requester() {
     assert_ne!(replacement, closing);
     assert_eq!(location_of(&server, 7), Some(replacement));
     assert_eq!(
-        server.clients.geometry_controller(&replacement),
+        server.clients.geometry_preference(&replacement),
         Some(ClientId::test_new(7))
     );
     shutdown_test_runtimes(&mut server);
@@ -340,7 +340,7 @@ async fn automatic_creation_is_controlled_by_the_trigger_when_it_presents_a_surf
 
     let created = created_workspace(&server);
     assert_eq!(
-        server.clients.geometry_controller(&created),
+        server.clients.geometry_preference(&created),
         Some(ClientId::test_new(2)),
         "the trigger outranks the lower id"
     );
@@ -358,7 +358,7 @@ async fn automatic_creation_is_controlled_by_the_trigger_when_it_presents_a_surf
     assert_eq!(location_of(&server, 1), Some(created));
     assert_eq!(location_of(&server, 2), Some(created));
     assert_eq!(
-        server.clients.geometry_controller(&created),
+        server.clients.geometry_preference(&created),
         Some(ClientId::test_new(2))
     );
     shutdown_test_runtimes(&mut server);
@@ -388,7 +388,7 @@ async fn automatic_creation_falls_back_to_the_lowest_id_presenting_client() {
 
     let created = created_workspace(&server);
     assert_eq!(
-        server.clients.geometry_controller(&created),
+        server.clients.geometry_preference(&created),
         Some(ClientId::test_new(3))
     );
     assert_eq!(
@@ -413,7 +413,7 @@ async fn automatic_creation_with_no_presenting_client_is_headless_with_no_contro
     assert!(server.create_automatic_workspace(Some(ClientId::test_new(4))));
 
     let created = created_workspace(&server);
-    assert_eq!(server.clients.geometry_controller(&created), None);
+    assert_eq!(server.clients.geometry_preference(&created), None);
     assert_eq!(
         server.app.state().ws(0).spawn_geometry(),
         Some(server.app.headless_spawn_geometry())
@@ -495,7 +495,7 @@ async fn workspace_create_sizes_the_first_pty_for_the_requester_and_navigates_it
         Some(&created)
     );
     assert_eq!(
-        server.clients.geometry_controller(&created),
+        server.clients.geometry_preference(&created),
         Some(client_id),
         "the requester controls what it navigated to"
     );

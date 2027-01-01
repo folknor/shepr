@@ -1,9 +1,7 @@
 //! The attachment shared by both hosts. Validate supervisors before probing
 //! geometry, then handshake before the terminal host enters raw mode.
 use crate::client_loop::EventQueue;
-use crate::endpoint::connection_io::{
-    EndpointConnectionIo, LocalAttachFailure, attach_local_endpoint,
-};
+use crate::endpoint::connection_io::{AttachFailure, EndpointConnectionIo, Opening};
 use crate::errors::{ClientRunError, endpoint_setup_launch_error};
 use crate::events::ClientLoopEvent;
 use crate::host::Host;
@@ -12,7 +10,7 @@ use crate::shell_runtime::view_geometry;
 use crate::state::ClientState;
 use crate::{endpoint, shell};
 use shepr_protocol::ClientMessage;
-use std::sync::Arc;
+use std::time::Instant;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Presentation {
@@ -21,7 +19,7 @@ pub(crate) enum Presentation {
 }
 
 pub(crate) struct Prepared {
-    launch_now: std::time::Instant,
+    launch_now: Instant,
     initial: LocalAtLaunch,
     pub(crate) supervisors: endpoint::EndpointSupervisors,
     machines: Vec<shepr_config::MachineConfig>,
@@ -31,8 +29,7 @@ pub(crate) struct Prepared {
     pub(crate) initial_geometry: shepr_core::geometry::HostGeometry,
     pub(crate) event_tx: tokio::sync::mpsc::Sender<ClientLoopEvent>,
     event_rx: tokio::sync::mpsc::Receiver<ClientLoopEvent>,
-    paths: shepr_paths::AppPaths,
-    local_mismatch_guidance: Arc<str>,
+    address: shepr_paths::ServerAddress,
 }
 impl Prepared {
     /// The connectors are the fleet of this launch. The machines the shell
@@ -48,12 +45,9 @@ impl Prepared {
             shepr_protocol::ClientSurfaceSize,
         )>,
     ) -> Result<(Self, T), ClientRunError> {
-        let socket_path = paths.server_address().socket().to_path_buf();
-        let mismatch_guidance: Arc<str> =
-            shepr_launch::guidance::build_mismatch_guidance(paths.server_address()).into();
-
+        let address = paths.server_address();
         crate::logging::startup();
-        shepr_platform::structured_log!(INFO, event = endpoint.connection, outcome = Started, path = %socket_path.display(), "connecting to server");
+        shepr_platform::structured_log!(INFO, event = endpoint.connection, outcome = Started, path = %address.socket().display(), "connecting to server");
 
         let machines: Vec<_> = connectors
             .iter()
@@ -66,7 +60,7 @@ impl Prepared {
         // A machine whose connector cannot be built fails the launch here, before the Local
         // handshake and before the terminal is taken.
         // client-clock-sample-ok: supervisor creation time, before terminal ownership.
-        let launch_now = std::time::Instant::now();
+        let launch_now = Instant::now();
         let supervisors = endpoint::EndpointSupervisors::new(connectors, launch_now)
             .map_err(|error| endpoint_setup_launch_error(&error))?;
         let (event_tx, event_rx) =
@@ -78,25 +72,14 @@ impl Prepared {
         // A fleet observer starts every endpoint through the background
         // supervisor. Its hello never activates a surface, even briefly.
         let initial = if let Presentation::Surface { mouse_capture } = presentation {
-            let initial_attach = attach_local_endpoint(
-                &socket_path,
-                shepr_protocol::endpoint::EndpointClientHello {
+            let initial_attach = Opening::Foreground(address).attach(
+                endpoint::EndpointConnectOptions {
                     geometry: view_geometry(initial_geometry, shell_surface_size),
                     mouse_capture,
-                    // Local is the first shown endpoint; it can render as soon as the handshake completes.
-                    surface_active: true,
                 },
-                &mismatch_guidance,
-            )
-            .and_then(|accepted| {
-                EndpointConnectionIo::start(
-                    accepted,
-                    &event_tx,
-                    endpoint::ClientEndpointId::Local,
-                    local_generation,
-                )
-                .map_err(LocalAttachFailure::Setup)
-            });
+                &event_tx,
+                local_generation,
+            );
             let reconnect_local = local_failure_policy.reconnects_local();
             match initial_attach {
                 Ok(endpoint) => LocalAtLaunch::Attached {
@@ -105,13 +88,13 @@ impl Prepared {
                 },
                 Err(failure) if reconnect_local => {
                     match &failure {
-                        LocalAttachFailure::Connection(error) => {
+                        AttachFailure::Connection(error) => {
                             shepr_platform::structured_log!(WARN, event = client.local_probe, outcome = Unavailable, %error, "the local server is unavailable; keeping configured machines available");
                         }
-                        LocalAttachFailure::Handshake(error) => {
+                        AttachFailure::Handshake(error) => {
                             shepr_platform::structured_log!(WARN, event = client.local_handshake, outcome = Error, %error, "the local server handshake failed; keeping configured machines available");
                         }
-                        LocalAttachFailure::Setup(error) => {
+                        AttachFailure::Setup(error) => {
                             shepr_platform::structured_log!(WARN, event = client.local_transport, outcome = Error, %error, "the local server transport setup failed; keeping configured machines available");
                         }
                     }
@@ -119,7 +102,7 @@ impl Prepared {
                     // attach, not from the launch's `LaunchError`: the binary
                     // prints a launch failure taken with machines configured as a
                     // notice before the terminal is taken, and the attach here
-                    // yields its own typed `LocalAttachFailure`, so the status is
+                    // yields its own typed `AttachFailure`, so the status is
                     // not seeded from `LaunchError`.
                     LocalAtLaunch::Failed {
                         failure: failure.initial_failure(),
@@ -145,8 +128,7 @@ impl Prepared {
                 initial_geometry,
                 event_tx,
                 event_rx,
-                paths: paths.clone(),
-                local_mismatch_guidance: mismatch_guidance,
+                address: address.clone(),
             },
             host,
         ))
@@ -171,8 +153,22 @@ impl Prepared {
     where
         ClientState<H>: Host,
     {
+        // Geometry, the handshake and host setup can outlast a heartbeat.
+        // Start health and Local supervision when the reader can run.
+        // client-clock-sample-ok: activation of the first endpoint.
+        self.activate_at(state, Instant::now())
+    }
+
+    fn activate_at<H>(
+        self,
+        state: &mut ClientState<H>,
+        now: Instant,
+    ) -> (endpoint::EndpointHub, EventQueue)
+    where
+        ClientState<H>: Host,
+    {
         let Self {
-            launch_now,
+            launch_now: _,
             initial,
             mut supervisors,
             machines,
@@ -180,8 +176,7 @@ impl Prepared {
             initial_geometry,
             event_tx,
             event_rx,
-            paths,
-            local_mismatch_guidance,
+            address,
         } = self;
         let (initial, local_generation, local_launch_state) = match initial {
             LocalAtLaunch::Attached {
@@ -212,11 +207,8 @@ impl Prepared {
             state
                 .shell
                 .endpoint_connected(&endpoint::ClientEndpointId::Local, local_generation);
-            let mut registry = endpoint::EndpointRegistry::new_at(
-                attached.activate(),
-                local_generation,
-                launch_now,
-            );
+            let mut registry =
+                endpoint::EndpointRegistry::new_at(attached.activate(), local_generation, now);
             registry.send_to(
                 &endpoint::ClientEndpointId::Local,
                 &ClientMessage::ClientShellFocus {
@@ -236,12 +228,7 @@ impl Prepared {
                 LocalLaunchState::Failed(failure) => Some(Err(failure)),
                 LocalLaunchState::Unreached => None,
             };
-            supervisors.add_local(
-                paths.server_address().socket().to_path_buf(),
-                Arc::clone(&local_mismatch_guidance),
-                outcome,
-                launch_now,
-            );
+            supervisors.add_local(address, outcome, now);
         }
         match &local_launch_state {
             LocalLaunchState::Failed(failure) => {
@@ -288,4 +275,74 @@ enum LocalLaunchState {
     /// starts its first attempt at once.
     Unreached,
     Failed(shepr_launch::EndpointFailure),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::limits::{HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT};
+    use shepr_protocol::ServerMessage;
+    use shepr_protocol::endpoint::EndpointServerWelcome;
+    use shepr_test_fixtures::AppPathsFixture as _;
+    use std::io::Write as _;
+
+    #[test]
+    fn slow_host_setup_leaves_the_whole_initial_snapshot_window() {
+        let env = shepr_test_support::IsolatedEnv::new();
+        let paths = shepr_paths::AppPaths::test_at(env.socket_root());
+        std::fs::create_dir_all(paths.runtime_dir()).expect("runtime directory");
+        let socket = paths.server_address().socket();
+        let listener = shepr_platform::ipc::bind_local_listener(socket).expect("local listener");
+        let peer = std::thread::spawn(move || {
+            let mut stream = listener.accept().expect("accept Local").0;
+            shepr_protocol::preamble::read_preamble(&mut stream).expect("client preamble");
+            let ClientMessage::EndpointHello(hello) =
+                shepr_protocol::read_message(&mut stream).expect("hello")
+            else {
+                panic!("expected endpoint hello");
+            };
+            assert!(hello.surface_active);
+            stream
+                .write_all(&shepr_protocol::preamble::local_preamble())
+                .expect("server preamble");
+            shepr_protocol::write_message(
+                &mut stream,
+                &ServerMessage::EndpointWelcome(EndpointServerWelcome::accepted()),
+            )
+            .expect("welcome");
+            stream
+        });
+        let mut state = ClientState::test_new();
+        let (prepared, ()) = Prepared::connect(
+            &paths,
+            Vec::new(),
+            Presentation::Surface {
+                mouse_capture: false,
+            },
+            || {
+                Ok((
+                    (),
+                    state.reported_geometry,
+                    shepr_protocol::ClientSurfaceSize { cols: 80, rows: 24 },
+                ))
+            },
+        )
+        .expect("prepare Local");
+        let _silent_peer = peer.join().expect("accepted Local");
+        let activated = prepared.launch_now + HEARTBEAT_TIMEOUT + HEARTBEAT_INTERVAL;
+        let (mut hub, _events) = prepared.activate_at(&mut state, activated);
+        let registry = hub.registry_mut();
+        assert_eq!(
+            registry.next_service_deadline(activated),
+            Some(activated + HEARTBEAT_INTERVAL)
+        );
+        registry.tick_health(activated + HEARTBEAT_INTERVAL);
+        assert!(registry.take_failures().is_empty());
+        assert_eq!(
+            registry.next_service_deadline(activated + HEARTBEAT_INTERVAL),
+            Some(activated + HEARTBEAT_TIMEOUT)
+        );
+        registry.tick_health(activated + HEARTBEAT_TIMEOUT);
+        assert_eq!(registry.take_failures().len(), 1);
+    }
 }

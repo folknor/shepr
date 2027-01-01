@@ -15,6 +15,11 @@
 //! These stay `HeadlessServer` methods rather than a client-view component:
 //! the size rule itself is a free function over `ClientRegistry`, but applying
 //! it resizes PTYs and sends pane focus reports through `App`.
+//!
+//! Keep preference changes separate from resize results. Two viewers can
+//! present identical sizes, and a pending resize can finish without a change
+//! of viewer. The source query also runs before a screen flip is safe to
+//! apply, so asking who would size a workspace must never claim it.
 
 use super::*;
 use crate::app::{DefaultWorkspace, PaneResizeTiming, SpawnGeometry};
@@ -97,8 +102,8 @@ pub(super) enum GeometrySource {
 ///
 /// - With exactly one client presenting surfaces, every workspace is sized for
 ///   it, viewed or not, so switching workspaces never resizes a pane.
-/// - Otherwise a workspace is sized for a current viewer. Its last geometry
-///   controller wins while it still views that workspace; if it does not, the
+/// - Otherwise a workspace is sized for a current viewer. Its preferred
+///   client wins while it still views that workspace. Otherwise the
 ///   lowest-id outer-focused viewer wins, then the lowest-id current viewer.
 ///   With several clients presenting and no viewer, the workspace keeps its
 ///   size: `None`.
@@ -112,7 +117,7 @@ fn workspace_geometry_source(
     clients: &crate::server::clients::ClientRegistry,
     workspace_id: &shepr_protocol::WorkspaceId,
 ) -> Option<GeometrySource> {
-    let last_controller = clients.geometry_controller(workspace_id);
+    let preference = clients.geometry_preference(workspace_id);
     let mut sole_presenter = None;
     let mut has_multiple_presenters = false;
     let mut lowest_viewer = None;
@@ -133,7 +138,7 @@ fn workspace_geometry_source(
             {
                 lowest_focused_viewer = Some(client_id);
             }
-            if last_controller == Some(client_id) {
+            if preference == Some(client_id) {
                 // A remembered choice has effect only while its client is a
                 // current viewer; navigation can make it stale before any
                 // geometry settlement runs.
@@ -202,7 +207,7 @@ impl HeadlessServer {
             .collect()
     }
 
-    /// Brings every client location and geometry controller in line with the
+    /// Brings every client location and geometry preference in line with the
     /// session's workspaces after they changed (the bookmark and the recorded
     /// workspace geometry are repaired by the workspace set itself).
     /// Remembered indices are refreshed on every call, so an order change is
@@ -216,7 +221,7 @@ impl HeadlessServer {
             .collect::<HashSet<&shepr_protocol::WorkspaceId>>();
         let live_clients = self.clients.keys().copied().collect::<HashSet<_>>();
         self.clients
-            .retain_geometry_controllers(|workspace_id, client_id| {
+            .retain_geometry_preferences(|workspace_id, client_id| {
                 live_workspaces.contains(workspace_id) && live_clients.contains(&client_id)
             });
         let mut changed = false;
@@ -309,11 +314,8 @@ impl HeadlessServer {
     ///
     /// The workspace is sized for, and controlled by, the client
     /// `automatic_creation_source` picks from the clients as they are now.
-    /// The intended controller is assigned before the generic settlement
-    /// below, so that settlement does not hand the workspace to someone else.
-    /// Every success is followed by a reconcile (which refreshes remembered
-    /// indices), the geometry settlement and the pane focus reports. Returns
-    /// whether a workspace was created.
+    /// Repair locations before remembering that viewer, then settle geometry
+    /// and pane focus. Returns whether a workspace was created.
     pub(super) fn create_automatic_workspace(&mut self, trigger: Option<ClientId>) -> bool {
         if !self.app.state().workspaces().is_empty() {
             self.schedule.creation.reset();
@@ -343,21 +345,21 @@ impl HeadlessServer {
                 return false;
             }
         }
-        if let (Some(client_id), Some(workspace)) =
-            (source, self.app.state().workspaces().as_slice().last())
-        {
-            self.clients
-                .set_geometry_controller(workspace.id(), client_id);
-        }
-        self.settle_workspace_creation();
+        self.settle_workspace_creation(source);
         true
     }
 
-    /// Creation without navigation preserves every live location. If the
-    /// session was empty, clients with no location can now present a pane.
-    pub(super) fn settle_workspace_creation(&mut self) {
+    /// Creation without navigation preserves every live location. Automatic
+    /// creation starts from an empty session, so every location lands on the
+    /// new workspace before its chosen viewer takes precedence over fallback.
+    pub(super) fn settle_workspace_creation(&mut self, source: Option<ClientId>) {
         self.immediate_pty_sources_dirty = true;
         self.reconcile_client_shell_locations();
+        if let Some(client_id) = source
+            && let Some(workspace) = self.shell_target_for_client(client_id)
+        {
+            self.clients.prefer_geometry_viewer(workspace, client_id);
+        }
         self.reapply_controlled_shell_workspace_geometry();
         self.sync_pane_focus();
     }
@@ -457,35 +459,44 @@ impl HeadlessServer {
         ))
     }
 
-    /// The geometry a workspace's PTYs are sized for, per the PTY size rule;
-    /// `None` when the workspace keeps the size it has.
-    fn workspace_geometry(
-        &self,
+    /// Only actual layout or runtime changes owe a surface, even when the
+    /// preferred viewer changed.
+    fn apply_geometry_from(
+        &mut self,
         workspace_id: &shepr_protocol::WorkspaceId,
-    ) -> Option<SpawnGeometry> {
-        match self.workspace_geometry_source(workspace_id)? {
-            GeometrySource::Client(client_id) => self.client_geometry(client_id),
-            GeometrySource::Headless => Some(self.app.headless_spawn_geometry()),
+        source: GeometrySource,
+        timing: PaneResizeTiming,
+    ) -> bool {
+        let geometry = match source {
+            GeometrySource::Client(client_id) => {
+                let Some(geometry) = self.client_geometry(client_id) else {
+                    return false;
+                };
+                geometry
+            }
+            GeometrySource::Headless => self.app.headless_spawn_geometry(),
+        };
+        let change = self
+            .app
+            .apply_workspace_geometry(workspace_id, geometry, timing);
+        // Like a due resize, an immediate flush can change just cell pixels.
+        self.host_input_modes_dirty |= change.panes;
+        if change.recorded || change.panes {
+            self.request_recompute_of_viewers(workspace_id);
+            return true;
         }
+        false
     }
 
-    /// Applies the PTY size rule to one workspace: records the geometry on
-    /// the session and resizes its visible panes, now or once the geometry
-    /// settles (`timing`). Returns whether the recorded workspace geometry
-    /// changed.
     pub(super) fn apply_workspace_geometry(
         &mut self,
         workspace_id: &shepr_protocol::WorkspaceId,
         timing: PaneResizeTiming,
     ) -> bool {
-        if self.app.state().workspace(workspace_id).is_none() {
-            return false;
-        }
-        let Some(geometry) = self.workspace_geometry(workspace_id) else {
+        let Some(source) = self.workspace_geometry_source(workspace_id) else {
             return false;
         };
-        self.app
-            .apply_workspace_geometry(workspace_id, geometry, timing)
+        self.apply_geometry_from(workspace_id, source, timing)
     }
 
     /// Resizes the panes whose deferred resize came due (see
@@ -554,17 +565,6 @@ impl HeadlessServer {
             })
     }
 
-    /// The visible panes' PTY grid sizes, to tell whether a geometry
-    /// application resized any of them.
-    pub(super) fn visible_pane_grid_sizes(
-        &self,
-        target: &shepr_protocol::WorkspaceId,
-    ) -> Vec<shepr_core::geometry::GridSize> {
-        self.visible_pane_runtimes(target)
-            .map(shepr_mux::pane::PaneRuntime::grid_size)
-            .collect()
-    }
-
     /// Settle layout before deciding what any client is owed: lay out a
     /// workspace that has no recorded area yet, and re-apply the geometry of
     /// one where output flipped a visible pane's active screen (pane chrome
@@ -604,17 +604,8 @@ impl HeadlessServer {
             for runtime in self.visible_pane_runtimes(&workspace_id) {
                 runtime.take_screen_flip();
             }
-            let sizes_before = self.visible_pane_grid_sizes(&workspace_id);
             // A screen flip is a discrete change the child is waiting on.
-            let area_changed =
-                self.apply_workspace_geometry(&workspace_id, PaneResizeTiming::Immediate);
-            if !area_changed && self.visible_pane_grid_sizes(&workspace_id) == sizes_before {
-                continue;
-            }
-            // Only viewers of panes whose geometry changed need to recompute.
-            // This runs before the plan, so every affected client is included
-            // regardless of another viewer's delivery slot or scroll baseline.
-            self.request_recompute_of_viewers(&workspace_id);
+            self.apply_workspace_geometry(&workspace_id, PaneResizeTiming::Immediate);
         }
     }
 
@@ -636,7 +627,7 @@ impl HeadlessServer {
     /// the workspaces it does not show. Pane runtimes ignore an unchanged
     /// pane size; the result reports whether any pane size or recorded
     /// workspace geometry changed.
-    pub(super) fn apply_all_workspace_geometry(
+    fn apply_all_workspace_geometry(
         &mut self,
         local: Option<shepr_protocol::WorkspaceId>,
         timing: PaneResizeTiming,
@@ -654,20 +645,24 @@ impl HeadlessServer {
             .map(shepr_mux::workspace::Workspace::id)
         {
             index += 1;
-            let sizes_before = self.visible_pane_grid_sizes(&workspace_id);
+            let Some(source) = self.workspace_geometry_source(&workspace_id) else {
+                continue;
+            };
+            // Only a global reconciliation remembers the winning viewer.
+            // A local resize also uses Reconcile for other workspaces below,
+            // but leaves their preferences alone.
+            if timing == PaneResizeTiming::Reconcile
+                && let GeometrySource::Client(client_id) = source
+            {
+                self.clients.prefer_geometry_viewer(workspace_id, client_id);
+            }
             let workspace_timing =
                 if local == Some(workspace_id) || timing == PaneResizeTiming::Settled {
                     timing
                 } else {
                     PaneResizeTiming::Reconcile
                 };
-            let area_changed = self.apply_workspace_geometry(&workspace_id, workspace_timing);
-            let resized =
-                area_changed || self.visible_pane_grid_sizes(&workspace_id) != sizes_before;
-            if resized {
-                self.request_recompute_of_viewers(&workspace_id);
-            }
-            changed |= resized;
+            changed |= self.apply_geometry_from(&workspace_id, source, workspace_timing);
         }
         changed
     }
@@ -684,18 +679,6 @@ impl HeadlessServer {
     /// the lowest-id viewer when none is focused, then applies the view-derived
     /// PTY size rule to every workspace.
     pub(super) fn reapply_controlled_shell_workspace_geometry(&mut self) -> bool {
-        // Persist exactly the source selected by the PTY size rule. Remember
-        // only viewers: a sole presenter sizes hidden workspaces without
-        // taking their next viewer's claim away.
-        for workspace_id in self.workspace_order() {
-            if let Some(GeometrySource::Client(client_id)) =
-                self.workspace_geometry_source(&workspace_id)
-                && self.shell_target_for_client(client_id).as_ref() == Some(&workspace_id)
-            {
-                self.clients
-                    .set_geometry_controller(workspace_id, client_id);
-            }
-        }
         self.apply_all_workspace_geometry(None, PaneResizeTiming::Reconcile)
     }
 
@@ -738,7 +721,7 @@ impl HeadlessServer {
                     self.reapply_controlled_shell_workspace_geometry()
                 } else if navigated {
                     if let Some(workspace) = self.shell_target_for_client(client_id) {
-                        self.clients.claim_geometry(workspace, client_id);
+                        self.clients.prefer_geometry_viewer(workspace, client_id);
                     }
                     // Navigation must settle even when the destination remembers this owner.
                     self.reapply_controlled_shell_workspace_geometry()
@@ -765,7 +748,7 @@ impl HeadlessServer {
         let Some(workspace_id) = self.shell_target_for_client(client_id) else {
             return false;
         };
-        if !self.clients.claim_geometry(workspace_id, client_id) {
+        if !self.clients.prefer_geometry_viewer(workspace_id, client_id) {
             return false;
         }
         self.apply_all_workspace_geometry(Some(workspace_id), PaneResizeTiming::Immediate)
@@ -777,10 +760,12 @@ impl HeadlessServer {
         let Some(workspace_id) = self.shell_target_for_client(client_id) else {
             return false;
         };
-        if !self.clients.claim_unowned_geometry(workspace_id, client_id) {
+        // Connecting leaves even a stale preference intact. Navigation and
+        // departure reconcile it, while a resize only follows the live source.
+        if self.clients.geometry_preference(&workspace_id).is_some() {
             return false;
         }
-        self.apply_all_workspace_geometry(Some(workspace_id), PaneResizeTiming::Immediate)
+        self.claim_shell_workspace_geometry(client_id)
     }
 
     /// Re-applies the PTY size rule after `client_id`'s own geometry changed
@@ -849,7 +834,7 @@ mod tests {
             Some(GeometrySource::Client(second)),
             "an outer-focused viewer wins the fallback over a lower-id viewer"
         );
-        assert!(clients.claim_geometry(workspace_id, first));
+        assert!(clients.prefer_geometry_viewer(workspace_id, first));
         assert_eq!(
             workspace_geometry_source(&clients, &workspace_id),
             Some(GeometrySource::Client(first)),
@@ -890,6 +875,99 @@ mod tests {
             workspace_geometry_source(&clients, &workspace_id),
             Some(GeometrySource::Headless)
         );
+    }
+
+    #[test]
+    fn connect_preserves_a_stale_preference_until_navigation_settles_it() {
+        use crate::server::headless::tests::test_headless_server;
+        use crate::test_support::WorkspaceFixture as _;
+        use shepr_mux::workspace::Workspace;
+
+        let mut server = test_headless_server();
+        let home = Workspace::test_new("home");
+        let away = Workspace::test_new("away");
+        let home_id = home.id();
+        let away_id = away.id();
+        server
+            .app
+            .test_state_mut()
+            .test_set_workspaces(vec![home, away]);
+        server.app.test_state_mut().seed_bookmark_index(Some(0));
+
+        let first = ClientId::test_new(1);
+        let second = ClientId::test_new(2);
+        server.insert_test_client(first, client(true));
+        assert!(server.claim_client_geometry(first, GeometryClaimReason::Connect));
+        assert_eq!(server.clients.geometry_preference(&away_id), None);
+        assert!(server.place_test_client_on_workspace(first, &away_id));
+        let mut focused = client(true);
+        focused.shell_state_mut().outer_terminal_focus = crate::server::clients::OuterFocus::Focused;
+        server.insert_test_client(second, focused);
+        assert!(!server.claim_client_geometry(second, GeometryClaimReason::Connect));
+        assert_eq!(server.clients.geometry_preference(&home_id), Some(first));
+        assert_eq!(
+            server.workspace_geometry_source(&home_id),
+            Some(GeometrySource::Client(second))
+        );
+
+        // Returning before reconciliation restores the remembered viewer.
+        // Navigation must still settle the workspace left behind.
+        assert!(server.place_test_client_on_workspace(first, &home_id));
+        assert_eq!(
+            server.workspace_geometry_source(&home_id),
+            Some(GeometrySource::Client(first))
+        );
+        assert!(server.place_test_client_on_workspace(second, &away_id));
+        // Both clients have the same size, so remembering a new viewer for
+        // away does not itself owe a resize.
+        assert!(!server.claim_client_geometry(
+            first,
+            GeometryClaimReason::Command {
+                claims: true,
+                topology: false,
+                navigated: true,
+                gesture_step: false,
+            },
+        ));
+        assert_eq!(server.clients.geometry_preference(&home_id), Some(first));
+        assert_eq!(server.clients.geometry_preference(&away_id), Some(second));
+    }
+
+    #[tokio::test]
+    async fn flushing_a_cell_only_resize_reports_the_runtime_change_once() {
+        use crate::server::headless::tests::{shutdown_test_runtimes, test_headless_server};
+        use crate::test_support::{PaneRuntimeFixture as _, WorkspaceFixture as _};
+
+        let mut server = test_headless_server();
+        let workspace = shepr_mux::workspace::Workspace::test_new("cell");
+        let id = workspace.id();
+        let pane = workspace.tree().focused();
+        server
+            .app
+            .test_state_mut()
+            .test_set_workspaces(vec![workspace]);
+        server.app.insert_test_runtime(
+            pane,
+            shepr_mux::pane::PaneRuntime::test_with_screen_bytes(80, 23, b""),
+        );
+        let viewer = ClientId::test_new(1);
+        server.insert_test_client(viewer, client(true));
+        assert!(server.claim_client_geometry(viewer, GeometryClaimReason::Connect));
+        let before = server.app.test_runtime(pane).geometry();
+        let cell = shepr_core::geometry::HostCell::from_host(9, 18, true);
+        server.clients.get_mut(&viewer).expect("viewer").host_cell = cell;
+        assert!(server.apply_workspace_geometry(&id, PaneResizeTiming::Settled));
+        assert_eq!(server.app.test_runtime(pane).geometry(), before);
+        server.host_input_modes_dirty = false;
+        assert!(server.resize_shell_workspaces_sized_for(viewer, PaneResizeTiming::Immediate));
+        assert!(server.host_input_modes_dirty);
+        let after = server.app.test_runtime(pane).geometry();
+        assert_eq!(after.grid(), before.grid());
+        assert_eq!(after.cell(), cell.cell());
+        server.host_input_modes_dirty = false;
+        assert!(!server.resize_shell_workspaces_sized_for(viewer, PaneResizeTiming::Immediate));
+        assert!(!server.host_input_modes_dirty);
+        shutdown_test_runtimes(&mut server);
     }
 
     /// An agent resume gives a focused pane a fresh shell. When the launch

@@ -1,3 +1,4 @@
+use crate::shell::notices::{NoticeCause, TextRefusal};
 use crate::shell::overlays::Overlay;
 use crossterm::event::KeyEventKind;
 pub(in crate::shell) mod events;
@@ -97,7 +98,7 @@ const LOCAL_INPUT_SOURCE: u8 = 0;
 
 fn is_user_input(event: &RawInputEvent) -> bool {
     match event {
-        RawInputEvent::Key(key) => key.kind != KeyEventKind::Release,
+        RawInputEvent::Key(key) => key.kind() != KeyEventKind::Release,
         RawInputEvent::Paste(_) | RawInputEvent::PasteStalled | RawInputEvent::PasteTooLarge => {
             true
         }
@@ -244,7 +245,7 @@ fn resolve_navigate_binding(
 }
 
 fn is_modal_paste_shortcut(key: &shepr_term::key::TerminalKey) -> bool {
-    key.generated_text.as_deref().is_none_or(str::is_empty)
+    key.generated_text().is_none_or(str::is_empty)
         && matches!(key.code, KeyCode::Char('v' | 'V'))
         && key.modifiers.difference(KeyModifiers::SHIFT) == KeyModifiers::CONTROL
 }
@@ -383,16 +384,8 @@ impl ClientShellState {
                 self.route_committed_text(text, ClientPaneInputEvent::Paste, outcome, accounting);
             }
             // No text came with these, so no pane, draft or queue gets any.
-            RawInputEvent::PasteStalled => self.refuse_text(
-                "A paste has not finished. It and all input after it are dropped. \
-                 Press Ctrl+C to type again, or paste again."
-                    .to_owned(),
-                outcome,
-            ),
-            RawInputEvent::PasteTooLarge => self.refuse_text(
-                "The paste is over shepr's 16 MiB limit. Nothing was pasted.".to_owned(),
-                outcome,
-            ),
+            RawInputEvent::PasteStalled => self.refuse_text(TextRefusal::Stalled, outcome),
+            RawInputEvent::PasteTooLarge => self.refuse_text(TextRefusal::TooLarge, outcome),
             RawInputEvent::Mouse(mouse) => {
                 if for_master {
                     self.master_mouse(mouse, outcome);
@@ -538,26 +531,28 @@ impl ClientShellState {
         else {
             return;
         };
-        let lease_key = shepr_termio::input::InputLeaseKey::new(LOCAL_INPUT_SOURCE, &key);
-        self.input_leases.prepare_press(&lease_key, &key);
-        match key.kind {
+        match key.kind() {
             KeyEventKind::Press => {
+                let press = self
+                    .input_leases
+                    .prepare_press(LOCAL_INPUT_SOURCE, &key, host_keyboard_mode);
                 let initial_context = self.input_context();
                 let target = self.route_key_press(&key, outcome);
-                if let Some(target) = target.as_ref() {
-                    self.push_pane_key(*target, key.clone(), outcome, accounting);
-                }
                 let resulting_context = self.input_context();
-                self.input_leases.complete_press(
-                    lease_key,
-                    &key,
+                for lease in self.input_leases.complete_press(
+                    press,
                     Some(&initial_context),
                     Some(&resulting_context),
                     target,
-                    host_keyboard_mode,
-                );
+                ) {
+                    self.push_pane_key(lease.target, lease.key, outcome, accounting);
+                }
+                if let Some(target) = target {
+                    self.push_pane_key(target, key, outcome, accounting);
+                }
             }
             KeyEventKind::Repeat => {
+                let lease_key = shepr_termio::input::InputLeaseKey::new(LOCAL_INPUT_SOURCE, &key);
                 let context = self.input_context();
                 match self.input_leases.plan_repeat(lease_key, Some(&context)) {
                     shepr_termio::input::RepeatPlan::Forwarded(target) => {
@@ -572,14 +567,10 @@ impl ClientShellState {
                 }
             }
             KeyEventKind::Release => {
+                let lease_key = shepr_termio::input::InputLeaseKey::new(LOCAL_INPUT_SOURCE, &key);
                 if let Some(lease) = self.input_leases.remove_forwarded(&lease_key) {
-                    let release = lease
-                        .key
-                        .with_modifiers(key.modifiers)
-                        .with_kind(KeyEventKind::Release);
+                    let release = lease.key.with_modifiers(key.modifiers);
                     self.push_pane_key(lease.target, release, outcome, accounting);
-                } else {
-                    let _ = self.input_leases.remove(&lease_key);
                 }
             }
         }
@@ -591,12 +582,7 @@ impl ClientShellState {
         accounting: &mut PaneInputBatchAccounting,
     ) {
         for lease in self.input_leases.remove_source(LOCAL_INPUT_SOURCE) {
-            self.push_pane_key(
-                lease.target,
-                lease.key.with_kind(KeyEventKind::Release),
-                outcome,
-                accounting,
-            );
+            self.push_pane_key(lease.target, lease.key, outcome, accounting);
         }
         if let Some(gesture) = self.pointer.pane_mouse_gesture.take() {
             let modifiers = gesture.last_event.modifiers;
@@ -955,10 +941,11 @@ impl ClientShellState {
             return false;
         }
         self.refuse_text(
-            format!(
-                "{} bytes do not fit here. The limit is {max} bytes, and {used} are in use",
-                text.len()
-            ),
+            TextRefusal::EditorRoom {
+                bytes: text.len(),
+                used,
+                max,
+            },
             outcome,
         );
         true
@@ -966,12 +953,18 @@ impl ClientShellState {
 
     pub(in crate::shell) fn editor_full(&mut self, outcome: &mut ClientShellInput) {
         if let Some((_, max)) = self.text_editor_room() {
-            self.refuse_text(format!("The text exceeds the {max} byte limit"), outcome);
+            self.refuse_text(TextRefusal::EditorFull { max }, outcome);
         }
     }
 
-    fn refuse_text(&mut self, message: String, outcome: &mut ClientShellInput) {
-        outcome.repaint |= self.warn_in_master(&message) || self.receive_paste_rejection(message);
+    pub(in crate::shell) fn refuse_text(
+        &mut self,
+        reason: TextRefusal,
+        outcome: &mut ClientShellInput,
+    ) {
+        let message = reason.message();
+        outcome.repaint |= self.warn_in_master(&message)
+            || self.notices.push(NoticeCause::PasteRejected(reason), "Paste rejected", message);
     }
 
     pub(in crate::shell) fn push_paste_to(
@@ -1000,19 +993,24 @@ impl ClientShellState {
     ) {
         let charge = shepr_protocol::InputBatchCharge::of(&event);
         if !charge.fits() {
-            outcome.repaint |= self.receive_paste_rejection(paste_rejected_notice(
-                charge.text_bytes(),
-                shepr_protocol::MAX_INPUT_PAYLOAD,
-            ));
+            use shepr_protocol::{Limit, LimitExceeded, LimitKind, NoticeKind};
+
+            let error = if !charge.bytes_fit() {
+                LimitExceeded::new(
+                    Limit::new(LimitKind::InputPayloadBytes, shepr_protocol::MAX_INPUT_PAYLOAD),
+                    charge.text_bytes(),
+                )
+            } else {
+                LimitExceeded::new(
+                    Limit::new(LimitKind::CollectionItems, shepr_protocol::MAX_INPUT_EVENT_BATCH),
+                    charge.expanded_events(),
+                )
+            };
+            outcome.repaint |= self.receive_server_notice(&NoticeKind::LimitExceeded(error));
             return;
         }
         crate::shell::input::events::push_target_event(pane_id, event, outcome, accounting);
     }
-}
-
-/// The notice shown for a paste over the server's per-message input limit.
-fn paste_rejected_notice(size: usize, max: usize) -> String {
-    format!("Paste is {size} bytes; shepr's limit is {max} bytes")
 }
 
 #[cfg(test)]
@@ -1356,6 +1354,13 @@ master = "ctrl+v"
             "x".repeat(MAX_INPUT_PAYLOAD + 1),
         )]);
         assert!(outcome.requests.is_empty());
+
+        let same_limit = shepr_protocol::NoticeKind::LimitExceeded(shepr_protocol::LimitExceeded::new(
+            shepr_protocol::Limit::new(shepr_protocol::LimitKind::InputPayloadBytes, MAX_INPUT_PAYLOAD),
+            MAX_INPUT_PAYLOAD + 1,
+        ));
+        assert_eq!(state.visible_notice_title(), Some("Paste rejected"));
+        assert!(!state.receive_server_notice(&same_limit));
 
         let at_limit =
             state.handle_raw_events(vec![RawInputEvent::Paste("x".repeat(MAX_INPUT_PAYLOAD))]);

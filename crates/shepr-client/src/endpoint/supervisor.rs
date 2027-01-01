@@ -1,11 +1,10 @@
 use std::collections::HashMap;
 use std::io;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use super::connection_io::EndpointConnectionIo;
+use super::connection_io::{AttachFailure, EndpointConnectionIo, Opening};
 use super::{ClientEndpointId, EndpointFailureStatus};
 use crate::events::ClientLoopEvent;
 use crate::limits::{
@@ -35,10 +34,7 @@ pub(super) enum AttemptEnd {
 }
 
 enum ConnectTarget {
-    Local {
-        path: PathBuf,
-        mismatch_guidance: Arc<str>,
-    },
+    Local(shepr_paths::ServerAddress),
     // The connector keeps launch settings, managed config and executable discovery
     // across attempts. Only the worker owns it while an operation runs.
     Ssh(Box<shepr_remote::MachineSshConnector>),
@@ -303,15 +299,11 @@ impl EndpointSupervisors {
 
     pub(crate) fn add_local(
         &mut self,
-        path: PathBuf,
-        mismatch_guidance: Arc<str>,
+        address: shepr_paths::ServerAddress,
         outcome: Option<Result<ConnectionGeneration, &shepr_launch::EndpointFailure>>,
         now: Instant,
     ) {
-        let target = ConnectTarget::Local {
-            path,
-            mismatch_guidance,
-        };
+        let target = ConnectTarget::Local(address);
         self.endpoints.insert(
             ClientEndpointId::Local,
             ReconnectState::new(target, outcome, now),
@@ -358,14 +350,12 @@ impl EndpointSupervisors {
                     return;
                 }
                 let reader_event_tx = event_tx.clone();
-                let id = endpoint_id.clone();
                 let event = run_attempt(endpoint_id, generation, target, move |target| {
                     match (job, target) {
                         (Job::Connect(mode, options), target) => connect_once(
                             target,
                             mode,
                             options,
-                            id,
                             generation,
                             deadline,
                             &reader_event_tx,
@@ -525,54 +515,23 @@ fn connect_once(
     target: &mut ConnectTarget,
     mode: ConnectMode,
     options: EndpointConnectOptions,
-    endpoint_id: ClientEndpointId,
     generation: ConnectionGeneration,
     deadline: Instant,
     event_tx: &tokio::sync::mpsc::Sender<ClientLoopEvent>,
 ) -> io::Result<EndpointConnectionIo> {
+    let establish = |opening: Opening<'_>| {
+        opening
+            .attach(options, event_tx, generation)
+            .map_err(AttachFailure::into_io)
+    };
     match target {
-        ConnectTarget::Local {
-            path,
-            mismatch_guidance,
-        } => {
-            let remaining = attempt_time_remaining(deadline)?;
-            let stream = shepr_platform::ipc::connect_trusted_local_stream_within(path, remaining)
-                .map_err(|error| {
-                    // This boundary knows that an absent socket is a local server outage.
-                    if error.kind() == std::io::ErrorKind::NotFound {
-                        std::io::Error::new(
-                            error.kind(),
-                            shepr_launch::EndpointFailure::retry(
-                                shepr_launch::guidance::LOCAL_RECONNECT_HINT,
-                            ),
-                        )
-                    } else {
-                        error
-                    }
-                })?;
-            establish(
-                stream.into_local_stream(),
-                EndpointLink::Local {
-                    mismatch_guidance: mismatch_guidance.as_ref(),
-                },
-                options,
-                endpoint_id,
-                generation,
-                deadline,
-                event_tx,
-            )
+        ConnectTarget::Local(address) => establish(Opening::Reconnect(address, deadline)),
+        ConnectTarget::Ssh(connector) => {
+            let label = connector.label().clone();
+            connector.connect(deadline, mode, |connection| {
+                establish(Opening::Ssh(&label, connection, deadline))
+            })
         }
-        ConnectTarget::Ssh(connector) => connector.connect(deadline, mode, |connected| {
-            establish(
-                connected.stream()?,
-                EndpointLink::Ssh(connected),
-                options,
-                endpoint_id.clone(),
-                generation,
-                deadline,
-                event_tx,
-            )
-        }),
     }
 }
 
@@ -624,57 +583,6 @@ async fn on_blocking_thread<T: Send + 'static, R: Send + 'static>(
     result
         .await
         .map_err(|_| (None, io::Error::other("the endpoint thread panicked")))
-}
-
-fn attempt_time_remaining(deadline: Instant) -> Result<Duration, std::io::Error> {
-    // clock-io-ok: what is left of the attempt's budget bounds the socket connect.
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "endpoint connection attempt deadline passed",
-        ));
-    }
-    Ok(remaining)
-}
-
-/// Connection-owned state needed after connect: SSH owns its stream, worker and end classification,
-/// while Local carries the mismatch guidance available from its local launch check. This is
-/// separate from EndpointPolicy, which selects behavior from the endpoint identity.
-enum EndpointLink<'a> {
-    Local { mismatch_guidance: &'a str },
-    Ssh(shepr_remote::MachineSshConnection),
-}
-
-/// Handshakes over a fresh endpoint stream and hands the connection to the loop.
-fn establish(
-    stream: shepr_platform::ipc::LocalStream,
-    link: EndpointLink<'_>,
-    options: EndpointConnectOptions,
-    endpoint_id: ClientEndpointId,
-    generation: ConnectionGeneration,
-    deadline: Instant,
-    event_tx: &tokio::sync::mpsc::Sender<ClientLoopEvent>,
-) -> io::Result<EndpointConnectionIo> {
-    // The link carries the remote connection's ownership and end classification, or Local's mismatch guidance.
-    let (remote_connection, mismatch_guidance) = match link {
-        EndpointLink::Local { mismatch_guidance } => (None, Some(mismatch_guidance)),
-        EndpointLink::Ssh(connection) => (Some(connection), None),
-    };
-    let attached = crate::endpoint::connection_io::attach_endpoint_stream(
-        stream,
-        shepr_protocol::endpoint::EndpointClientHello {
-            geometry: options.geometry,
-            mouse_capture: options.mouse_capture,
-            // A recovery connection stays hidden until a move requests its surface.
-            surface_active: false,
-        },
-        endpoint_id.policy(),
-        Some(deadline),
-        mismatch_guidance,
-        remote_connection,
-    )?;
-    EndpointConnectionIo::start(attached, event_tx, endpoint_id, generation)
 }
 
 /// Endpoint reconnect backoff: attempt one uses the initial delay, and each
@@ -1197,27 +1105,23 @@ mod tests {
 
     /// With configured machines the launch check's refusal cannot fail the launch,
     /// so the Local endpoint's own diagnostic carries it: both builds, the
-    /// forced stop and the plain attach command.
+    /// stop command and the plain attach command.
     #[test]
     fn a_local_build_mismatch_names_the_restart_guidance() {
         let _env = shepr_test_support::IsolatedEnv::new();
         let paths = shepr_paths::AppPaths::resolve().expect("isolated paths resolve");
         let now = Instant::now();
         let mut supervisors = EndpointSupervisors::new(Vec::new(), now).expect("test precondition");
-        let guidance: Arc<str> =
-            shepr_launch::guidance::build_mismatch_guidance(paths.server_address()).into();
-        supervisors.add_local(paths.server_address().socket().into(), guidance, None, now);
+        supervisors.add_local(paths.server_address().clone(), None, now);
         let Phase::Scheduled {
-            target: ConnectTarget::Local {
-                mismatch_guidance, ..
-            },
+            target: ConnectTarget::Local(address),
             ..
         } = &supervisors.endpoints[&ClientEndpointId::Local].phase
         else {
             panic!("Local must have a Local target");
         };
 
-        let error = different_build().class(Some(&**mismatch_guidance));
+        let error = different_build().class(Some(address));
         assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
         let diagnostic = shepr_launch::EndpointFailure::from_error(&error);
         assert!(diagnostic.disposition().needs_attention());
@@ -1252,8 +1156,7 @@ mod tests {
         let now = Instant::now();
         let mut supervisors = supervisors_for(&env, &[], now);
         supervisors.add_local(
-            PathBuf::from("local.sock"),
-            Arc::from(""),
+            short_runtime_paths().server_address().clone(),
             Some(Err(&EndpointFailure::incompatible("old"))),
             now,
         );
@@ -1269,8 +1172,7 @@ mod tests {
         let now = Instant::now();
         let mut supervisors = supervisors_for(&env, &[machine()], now);
         supervisors.add_local(
-            PathBuf::from("local.sock"),
-            Arc::from(""),
+            short_runtime_paths().server_address().clone(),
             Some(Ok(generation(1))),
             now,
         );
@@ -1448,8 +1350,7 @@ mod tests {
         let id = ClientEndpointId::Ssh(machine().label);
         let mut supervisors = supervisors_for(&env, &[machine()], now);
         supervisors.add_local(
-            PathBuf::from("local.sock"),
-            Arc::from(""),
+            short_runtime_paths().server_address().clone(),
             Some(Ok(generation(1))),
             now,
         );

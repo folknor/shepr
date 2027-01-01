@@ -237,8 +237,8 @@ pub(crate) enum ClientSurfaceChange {
 /// each connection, and so does what the connection is owed (its render
 /// state's settle point and surface debt); nothing here or in the
 /// app mirrors one client's view as a session-wide one. The registry holds two
-/// arbitrations between clients: which one controls each workspace's PTY
-/// geometry, and which presenting shell most recently recorded user activity
+/// arbitrations between clients: which viewer each workspace remembers for PTY
+/// sizing, and which presenting shell most recently recorded user activity
 /// (the foreground client).
 /// Connection or surface activation, outer focus gain, pane interaction, and
 /// endpoint commands record activity; a surface resize only changes geometry.
@@ -250,7 +250,7 @@ pub(crate) struct ClientRegistry {
     /// collecting or sorting.
     connections: BTreeMap<ClientId, ClientConnection>,
     foreground_client_id: Option<ClientId>,
-    geometry_controllers: HashMap<WorkspaceId, ClientId>,
+    geometry_preferences: HashMap<WorkspaceId, ClientId>,
     next_activity_stamp: u64,
 }
 
@@ -259,7 +259,7 @@ impl Default for ClientRegistry {
         Self {
             connections: BTreeMap::new(),
             foreground_client_id: None,
-            geometry_controllers: HashMap::new(),
+            geometry_preferences: HashMap::new(),
             next_activity_stamp: 1,
         }
     }
@@ -410,7 +410,7 @@ impl ClientRegistry {
         client_id: ClientId,
         held_inputs: Vec<(shepr_protocol::PublicPaneId, ClientShellHeldInput)>,
     ) -> ClientDeparture {
-        self.remove_geometry_controllers_for(client_id);
+        self.remove_geometry_preferences_for(client_id);
         let foreground_changed = if self.foreground_client_id == Some(client_id) {
             self.promote_latest_remaining()
         } else {
@@ -447,60 +447,40 @@ impl ClientRegistry {
         // control sender, so the writer exits on the barrier even then.
         self.connections.clear();
         self.foreground_client_id = None;
-        self.geometry_controllers.clear();
+        self.geometry_preferences.clear();
     }
 
-    pub(crate) fn geometry_controller(&self, workspace_id: &WorkspaceId) -> Option<ClientId> {
-        self.geometry_controllers.get(workspace_id).copied()
+    pub(crate) fn geometry_preference(&self, workspace_id: &WorkspaceId) -> Option<ClientId> {
+        self.geometry_preferences.get(workspace_id).copied()
     }
 
-    pub(crate) fn set_geometry_controller(
-        &mut self,
-        workspace_id: WorkspaceId,
-        client_id: ClientId,
-    ) -> Option<ClientId> {
-        if !self.is_presenting(&client_id) {
-            return None;
-        }
-        self.geometry_controllers.insert(workspace_id, client_id)
-    }
-
-    pub(crate) fn claim_geometry(
+    /// Remember only a presenting viewer. Navigation can leave the preference
+    /// behind, so workspace_geometry_source checks it again on every read.
+    /// A sole presenter can size a hidden workspace without claiming it.
+    pub(crate) fn prefer_geometry_viewer(
         &mut self,
         workspace_id: WorkspaceId,
         client_id: ClientId,
     ) -> bool {
-        if !self.is_presenting(&client_id) {
+        if !self.get(&client_id).is_some_and(|client| {
+            client.presents_surface()
+                && client.shell_state().location.focused_workspace_id() == Some(&workspace_id)
+        }) {
             return false;
         }
-        self.geometry_controllers.insert(workspace_id, client_id) != Some(client_id)
+        self.geometry_preferences.insert(workspace_id, client_id) != Some(client_id)
     }
 
-    pub(crate) fn claim_unowned_geometry(
-        &mut self,
-        workspace_id: WorkspaceId,
-        client_id: ClientId,
-    ) -> bool {
-        if !self.is_presenting(&client_id) {
-            return false;
-        }
-        if self.geometry_controllers.contains_key(&workspace_id) {
-            return false;
-        }
-        self.geometry_controllers.insert(workspace_id, client_id);
-        true
-    }
-
-    pub(crate) fn retain_geometry_controllers(
+    pub(crate) fn retain_geometry_preferences(
         &mut self,
         mut keep: impl FnMut(&WorkspaceId, ClientId) -> bool,
     ) {
-        self.geometry_controllers
+        self.geometry_preferences
             .retain(|workspace_id, client_id| keep(workspace_id, *client_id));
     }
 
-    pub(crate) fn remove_geometry_controllers_for(&mut self, client_id: ClientId) {
-        self.geometry_controllers
+    fn remove_geometry_preferences_for(&mut self, client_id: ClientId) {
+        self.geometry_preferences
             .retain(|_, controller_id| *controller_id != client_id);
     }
 }
@@ -1005,9 +985,16 @@ mod tests {
         assert_eq!(registry.foreground_client_id(), Some(first_id));
         assert!(!registry.promote_to_foreground(second_id));
         let workspace_id: WorkspaceId = shepr_test_fixtures::id("w1");
-        assert!(registry.claim_geometry(workspace_id, first_id));
-        assert!(!registry.claim_unowned_geometry(workspace_id, first_id));
-        assert_eq!(registry.geometry_controller(&workspace_id), Some(first_id));
+        assert!(!registry.prefer_geometry_viewer(workspace_id, first_id));
+        registry
+            .get_mut(&first_id)
+            .expect("foreground")
+            .shell_state_mut()
+            .location
+            .navigate(workspace_id, 0);
+        assert!(registry.prefer_geometry_viewer(workspace_id, first_id));
+        assert!(!registry.prefer_geometry_viewer(workspace_id, first_id));
+        assert_eq!(registry.geometry_preference(&workspace_id), Some(first_id));
 
         let pane = shepr_protocol::PublicPaneId::new(
             &workspace_id,
@@ -1032,7 +1019,8 @@ mod tests {
         assert!(departure.foreground_changed);
         assert_eq!(departure.held_inputs.len(), 1);
         assert_eq!(departure.held_inputs[0].0, pane);
-        assert_eq!(registry.geometry_controller(&workspace_id), None);
+        assert!(!registry.prefer_geometry_viewer(workspace_id, first_id));
+        assert_eq!(registry.geometry_preference(&workspace_id), None);
         assert!(!registry.promote_latest_remaining());
         assert_eq!(registry.foreground_client_id(), None);
         assert!(matches!(

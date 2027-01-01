@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use shepr_api::schema::master::Action;
+use shepr_api::schema::master::{Action, StartProfile};
 use shepr_test_support::ScratchDir;
 
 impl Service {
@@ -16,8 +16,7 @@ impl Service {
 
 pub(super) fn start() -> Action {
     Action::Start {
-        profile: None,
-        resolved: None,
+        profile: Default::default(),
         show: false,
         agent: Default::default(),
         machine: "desk".into(),
@@ -27,7 +26,7 @@ pub(super) fn start() -> Action {
 }
 
 pub(super) fn service(dir: &ScratchDir) -> Service {
-    let directory = dir.path().join("master");
+    let directory = MasterPaths::new(dir.path());
     let config = dir.join("routes.toml");
     std::fs::write(
         &config,
@@ -56,8 +55,8 @@ palette='blue'
         location: Arc::new(Location {
             client_config: Some(config),
             limits: Default::default(),
-            drive: |loc| Ok(loc.directory.join("shepr")),
-            directory,
+            drive: |loc| Ok(loc.paths.root().join("shepr")),
+            paths: directory,
             ttl: 55,
             strict: false,
             model: None,
@@ -945,7 +944,7 @@ async fn strict_cards_bind_display_to_prompt_and_wait_at_limit() {
     let reply = dir.join("reply");
     let capture = dir.join("capture");
     let _cli = fixture::stand_in(
-        &s.location.directory,
+        s.location.paths.root(),
         "shepr",
         &[
             Step::PrintFile(reply.clone()),
@@ -1181,8 +1180,7 @@ fn missing_machine_stops_even_the_first_order_before_discovery() {
     // Inject the proposal in place of the model call.
     s.job = None;
     let order = |machine: &str| Action::Start {
-        profile: None,
-        resolved: None,
+        profile: Default::default(),
         show: false,
         agent: Default::default(),
         machine: machine.into(),
@@ -1230,13 +1228,14 @@ async fn deploy_cards_recheck_and_consume_one_attempt() {
     };
     let routes = routes::Routes::load(&dir.join("routes.toml")).expect("routes");
     let (progress, rx) = watch::channel(String::new());
+    let probe = s.location.paths.attempt("probe", 1);
     assert!(
         process::execute(
             &s.location,
             action.clone(),
             &routes,
             &progress,
-            &dir.join("probe")
+            &probe
         )
         .await
         .is_err()
@@ -1327,7 +1326,7 @@ async fn deploy_cards_recheck_and_consume_one_attempt() {
             action.clone(),
             &routes,
             &progress,
-            &dir.join("probe")
+            &probe
         )
         .await
         .is_err()
@@ -1388,7 +1387,7 @@ async fn deploy_cards_recheck_and_consume_one_attempt() {
             proposal.clone(),
             &routes,
             &progress,
-            &dir.join(expected),
+            &s.location.paths.attempt(expected, 1),
         )
         .await
         .expect("double");
@@ -1404,7 +1403,7 @@ async fn deploy_cards_recheck_and_consume_one_attempt() {
             project: "fern".into(),
             target: "green".into(),
         };
-        let result = process::execute(&s.location, read, &routes, &progress, &dir.join("probe"))
+        let result = process::execute(&s.location, read, &routes, &progress, &probe)
             .await
             .expect("query");
         assert!(
@@ -1412,7 +1411,7 @@ async fn deploy_cards_recheck_and_consume_one_attempt() {
         );
     }
     assert_eq!(
-        shepr_paths::deploy_tail(&dir.join("probe"), 1024).expect("private"),
+        probe.tail(1024).expect("private"),
         "sample started"
     );
 }
@@ -1486,11 +1485,7 @@ async fn deploy_survives_worker_stop_and_recovery_never_launches() {
         },
     };
     original.history.record(attempt()).expect("approved");
-    let record = shepr_paths::deploy_record(
-        &original.location.directory,
-        &original.history.summary().id,
-        1,
-    );
+    let record = original.location.paths.attempt(&original.history.summary().id, 1);
     let (tx, mut rx) = watch::channel(String::new());
     tokio::select! {
         result=deploy::publish(&original.location,&home,"fern","green",&tx,&record)=>panic!("early exit {:?}",result.err()),
@@ -1506,7 +1501,7 @@ async fn deploy_survives_worker_stop_and_recovery_never_launches() {
     assert!(next.draft().contains("running"));
     drop(next);
     tokio::time::timeout(Duration::from_secs(5), async {
-        while shepr_paths::deploy_running(&record.with_extension("running")).expect("lease") {
+        while shepr_paths::deploy_running(&record.running()).expect("lease") {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -1518,12 +1513,12 @@ async fn deploy_survives_worker_stop_and_recovery_never_launches() {
     assert!(matches!(&event,Event::DeployResult{text} if text.contains("succeeded")));
     last.finish(event).expect("record");
     assert!(
-        shepr_paths::deploy_tail(&record, 1024)
+        record.tail(1024)
             .expect("private")
             .contains("watering complete")
     );
     assert!(
-        !fs::read_to_string(last.location.directory.join("conversation.jsonl"))
+        !fs::read_to_string(last.location.paths.conversation())
             .expect("history")
             .contains("watering")
     );
@@ -1533,9 +1528,9 @@ async fn deploy_survives_worker_stop_and_recovery_never_launches() {
             .is_err()
     );
     last.history.record(attempt()).expect("interrupted");
-    let stale = shepr_paths::deploy_record(&last.location.directory, &last.history.summary().id, 3);
+    let stale = last.location.paths.attempt(&last.history.summary().id, 3);
     fs::write(
-        stale.with_extension("running"),
+        stale.running(),
         std::process::id().to_string(),
     )
     .expect("reused pid");
@@ -1952,8 +1947,7 @@ fn listed_and_live_profiles_agree_and_a_changed_review_stops_launch() {
     let local = root.join(".hrafnar.toml");
     let proposal = |agent, catalog: &Catalog| {
         let action = Action::Start {
-            profile: Some("light".into()),
-            resolved: None,
+            profile: StartProfile::Named("light".into()),
             show: false,
             agent,
             machine: "desk".into(),
@@ -2006,7 +2000,7 @@ fn listed_and_live_profiles_agree_and_a_changed_review_stops_launch() {
     fs::write(&local, "").expect("no conflict");
     let Event::Approval {
         action: Action::Start {
-            resolved: Some(review),
+            profile: StartProfile::Reviewed(review),
             ..
         },
     } = proposal(request.agent, &Catalog::inventory(&home))
@@ -2061,17 +2055,22 @@ PRIVATE="must stay private"
     let action:Action=serde_json::from_value(json!({"drive":"start","profile":"write-l4","agent":"codex","machine":"dm6","project":"straumr","text":task})).expect("proposal");
     let listing =
         report(json!({"machine":"dm6","workspaces":[],"projects":["straumr"],"catalog":catalog}));
+    let mut echo = json!(action);
+    echo["profile"] = json!({"name":"write-l4","model":"stale"});
+    let echoed = serde_json::from_value(echo).expect("previous review");
+    for candidate in [action.clone(), echoed] {
+        assert!(matches!(
+            policy::check(
+                Event::Approval { action: candidate },
+                &[Event::Owner { text: task.into() }, listing.clone()],
+                false,
+                &mut None,
+                false
+            ),
+            Event::Notice { .. }
+        ));
+    }
     let proposal = Event::Approval { action };
-    assert!(matches!(
-        policy::check(
-            proposal.clone(),
-            &[Event::Owner { text: task.into() }, listing.clone()],
-            false,
-            &mut None,
-            false
-        ),
-        Event::Notice { .. }
-    ));
     for spoken in ["write l4", "write L 4", "write-l fire"] {
         let owner = Event::Owner {
             text: order.replace("write-l4", spoken),
@@ -2086,7 +2085,7 @@ PRIVATE="must stay private"
             ),
             Event::Approval {
                 action: Action::Start {
-                    resolved: Some(_),
+                    profile: StartProfile::Reviewed(_),
                     ..
                 }
             }
@@ -2123,8 +2122,7 @@ PRIVATE="must stay private"
         agent,
         project,
         text,
-        profile,
-        resolved,
+        profile: StartProfile::Reviewed(review),
         ..
     } = action
     else {
@@ -2138,8 +2136,8 @@ PRIVATE="must stay private"
             .display()
             .to_string(),
         text,
-        profile,
-        expected_profile: resolved,
+        profile: Some(review.name.clone()),
+        expected_profile: Some(review),
     };
     let (id, args) = super::super::drive::test_arguments(&p, &catalog);
     let program = stand_in(&home, "codex", &[Step::PrintArgs]);
@@ -2305,7 +2303,7 @@ async fn interrupt_leaves_the_detached_deploy_lease_alone() {
             },
         })
         .expect("record");
-    let lock = shepr_paths::deploy_record(&s.location.directory, &id, 1).with_extension("running");
+    let lock = s.location.paths.attempt(&id, 1).running();
     let lease = shepr_platform::create_private_file(&lock).expect("lease");
     lease.try_lock().expect("supervisor");
     s.resume_deploy();
@@ -2363,7 +2361,7 @@ async fn bz_reads_are_local_and_issue_text_requires_review_before_sending() {
         action,
         svc.turn.routes.as_deref().expect("routes"),
         &watch::channel(String::new()).0,
-        dir.path(),
+        &svc.location.paths.attempt("probe", 1),
     )
     .await
     .expect("bz");
@@ -2516,9 +2514,8 @@ async fn non_owner_refuses_status_and_orders_without_opening_history() {
         assert!(error.into_message().contains("speilegg"));
         assert!(app.master.is_none());
         assert!(
-            !app.paths
-                .data_dir()
-                .join("master")
+            !MasterPaths::new(app.paths.data_dir())
+                .root()
                 .try_exists()
                 .expect("stat")
         );
@@ -2643,9 +2640,9 @@ fn journal_checks_header_and_checkpoint_without_echoing_rows() {
 
     let dir = ScratchDir::new("master-header");
     let app = service(&dir);
-    let directory = app.location.directory.clone();
+    let directory = app.location.paths.clone();
     drop(app);
-    let path = directory.join("conversation.jsonl");
+    let path = directory.conversation();
     let header = "\"master-0123456789abcdef\"\n";
     let fixture = concat!(
         "[1,{\"kind\":\"owner\",\"text\":\"hello\"}]\n",
@@ -2680,9 +2677,9 @@ fn odd_checkpoints_from_other_builds_keep_the_conversation() {
 
     let dir = ScratchDir::new("master-old-rows");
     let app = service(&dir);
-    let directory = app.location.directory.clone();
+    let directory = app.location.paths.clone();
     drop(app);
-    let path = directory.join("conversation.jsonl");
+    let path = directory.conversation();
     for (session, usable) in [
         ("{\"id\":\"native\",\"report\":{},\"cursor\":99}", true),
         ("{\"id\":\"native\",\"report\":{},\"cursor\":0}", true),
@@ -2732,9 +2729,9 @@ fn queue_pressure_and_worker_loss_have_distinct_replies() {
 async fn a_conversation_that_cannot_be_opened_says_why() {
     let dir = ScratchDir::new("master-unopened");
     let app = service(&dir);
-    let directory = app.location.directory.clone();
+    let directory = app.location.paths.clone();
     drop(app);
-    std::fs::write(directory.join("conversation.jsonl"), "{private\n").expect("damage");
+    std::fs::write(directory.conversation(), "{private\n").expect("damage");
     let (tx, mut rx) = mpsc::channel::<super::Request>(1);
     let (reply, answer) = std::sync::mpsc::channel::<ApiResult>();
     let reply = Box::new(move |result| reply.send(result).expect("client"));
@@ -2757,8 +2754,8 @@ fn torn_decisions_restore_only_whole_transitions() {
     ] {
         let dir = ScratchDir::new("master-transition");
         let mut app = service(&dir);
-        let directory = app.location.directory.clone();
-        let path = directory.join("conversation.jsonl");
+        let directory = app.location.paths.clone();
+        let path = directory.conversation();
         let text = "order".to_owned();
         if decision == "held" {
             app.history.hold(text.clone(), vec![]).expect("hold");
@@ -2851,7 +2848,7 @@ fn an_advisory_before_a_proposal_still_reaches_the_model() {
     app.history
         .record(Event::Running { action: start() })
         .expect("commit");
-    let directory = app.location.directory.clone();
+    let directory = app.location.paths.clone();
     assert_eq!(app.history.session().cursor, 2);
     drop(app);
     let mut history = History::open(&directory).expect("restore");

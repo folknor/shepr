@@ -86,12 +86,13 @@ and ignore the primary one. shepr cannot observe either.
   that pane when it can read it.
 - **In the native window.** Use Ctrl+Shift+V or Shift+Insert to paste.
   Ctrl+V also pastes into prompt editors. The window uses the desktop
-  clipboard and primary selection directly. Configured pane shortcuts
-  take priority. In Master use Ctrl+V. Dictation Copy writes only the
-  clipboard. Successful pane dictation pastes without changing either
-  selection. The server can press Enter immediately at an empty, ready
-  Claude or Codex prompt. Soon after other input to that pane it only
-  pastes. Master dictation can also send immediately
+  clipboard and primary selection directly. If several pane copies arrive
+  before the window reads them, only the latest reaches the desktop.
+  Configured pane shortcuts take priority. In Master use Ctrl+V.
+  Dictation Copy writes only the clipboard. Successful pane dictation
+  pastes without changing either selection. The server can press Enter
+  immediately at an empty, ready Claude or Codex prompt. Soon after other
+  input to that pane it only pastes. Master dictation can also send immediately
   (see `shepr man drive`).
 - **Into shepr's own prompts.** In Master, copy-mode search and overlay prompts,
   `ctrl+v` reads through the same clipboard route selected when shepr starts.

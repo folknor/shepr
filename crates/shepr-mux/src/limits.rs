@@ -130,6 +130,8 @@ pub(crate) const MAX_WORD_MOTION_ROWS: usize = 1024;
 
 // OSC evidence retained or logged from untrusted terminal output.
 
+/// Space sampled OSC evidence across the whole server, even with many panes.
+pub(crate) const OSC_EVIDENCE_INTERVAL: Duration = Duration::from_millis(100);
 /// Largest OSC body the OSC debug log reports; a longer one is skipped, which
 /// bounds the log entries built from untrusted terminal output.
 pub(crate) const MAX_OSC_BODY_BYTES: usize = 4096;

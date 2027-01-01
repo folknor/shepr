@@ -1,4 +1,5 @@
-use std::os::fd::OwnedFd;
+use std::io;
+use std::process::ExitStatus;
 use std::sync::Arc;
 
 use shepr_pty::backend::PaneChild;
@@ -23,25 +24,11 @@ pub(super) fn spawn(
     child_liveness: Arc<ChildLiveness>,
     arbiter: Arc<PaneExitArbiter>,
 ) {
-    let pidfd = child_liveness
-        .leader()
-        .and_then(|leader| match leader.try_clone_pidfd() {
-            Ok(pidfd) => Some(pidfd),
-            Err(err) => {
-                tracing::debug!(
-                    pane = %pane_id,
-                    pid = %child.process_id(),
-                    error = %err,
-                    "could not duplicate child pidfd; falling back to child polling"
-                );
-                None
-            }
-        });
     // Wrapped before the task exists, so a watcher dropped before its first
     // poll still hands the child to a reaper thread.
     let child = UnreapedChild(Some(child));
     tokio::spawn(async move {
-        let result = wait_for_child_exit(child, pidfd).await;
+        let result = wait_for_child_exit(pane_id, child).await;
         // clock-io-ok: the time the child's death was observed, which a
         // checkpoint compares with an agent's exit just before it.
         let ended_at = std::time::Instant::now();
@@ -99,12 +86,6 @@ pub(super) fn reap_after_startup_failure(
 /// can still be collected unless the system cannot create a reaper thread.
 struct UnreapedChild(Option<PaneChild>);
 
-impl UnreapedChild {
-    fn take(&mut self) -> Option<PaneChild> {
-        self.0.take()
-    }
-}
-
 impl Drop for UnreapedChild {
     fn drop(&mut self) {
         let Some(mut child) = self.0.take() else {
@@ -138,46 +119,39 @@ impl Drop for UnreapedChild {
     }
 }
 
-async fn wait_for_child_exit(
-    mut child: UnreapedChild,
-    pidfd: Option<OwnedFd>,
-) -> std::io::Result<std::process::ExitStatus> {
-    let Some(pidfd) = pidfd else {
-        return wait_for_child_exit_by_polling(child).await;
+async fn wait_for_child_exit(pane_id: PaneId, mut child: UnreapedChild) -> io::Result<ExitStatus> {
+    let Some(owned) = child.0.as_mut() else {
+        return Err(io::Error::other("pane child was already reaped"));
     };
-    // SAFETY: the `OwnedFd` keeps its one descriptor open, and `as_raw_fd`
-    // returns it, until the `AsyncFd` drops it.
-    let async_pidfd = match unsafe { tokio::io::unix::AsyncFd::register(pidfd) } {
-        Ok(async_pidfd) => async_pidfd,
-        Err(err) => {
-            tracing::debug!(
-                error = %err,
-                "could not register child pidfd; falling back to child polling"
-            );
-            return wait_for_child_exit_by_polling(child).await;
+    match reap_when_ready(owned).await {
+        Ok(status) => {
+            child.0 = None;
+            Ok(status)
         }
-    };
-    if let Err(err) = async_pidfd.readable().await {
-        tracing::debug!(
-            error = %err,
-            "child pidfd readiness failed; falling back to child polling"
-        );
-        return wait_for_child_exit_by_polling(child).await;
+        Err((stage, error)) => {
+            tracing::debug!(
+                pane = %pane_id,
+                pid = %owned.process_id(),
+                stage,
+                %error,
+                "child pidfd failed; falling back to child polling"
+            );
+            wait_for_child_exit_by_polling(child).await
+        }
     }
+}
 
-    let Some(mut owned_child) = child.take() else {
-        return Err(std::io::Error::other("pane child was already reaped"));
-    };
-    match owned_child.wait_pidfd() {
-        Ok(status) => Ok(status),
-        Err(err) => {
-            tracing::debug!(
-                error = %err,
-                "waitid on child pidfd failed; falling back to child polling"
-            );
-            wait_for_child_exit_by_polling(UnreapedChild(Some(owned_child))).await
-        }
-    }
+async fn reap_when_ready(child: &mut PaneChild) -> Result<ExitStatus, (&'static str, io::Error)> {
+    let pidfd = child.watch_pidfd().map_err(|err| ("duplicate", err))?;
+    // SAFETY: ChildPidfd owns one fixed descriptor until deregistration.
+    // Reaping through get_inner_mut only writes the borrowed child status.
+    let mut registered = unsafe { tokio::io::unix::AsyncFd::register(pidfd) }
+        .map_err(|err| ("register", err.into_parts().1))?;
+    let mut ready = registered
+        .readable_mut()
+        .await
+        .map_err(|err| ("readiness", err))?;
+    ready.get_inner_mut().reap().map_err(|err| ("waitid", err))
 }
 
 async fn wait_for_child_exit_by_polling(

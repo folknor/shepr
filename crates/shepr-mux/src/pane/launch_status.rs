@@ -8,8 +8,8 @@
 //!
 //! - an error record: the launch failed at that stage;
 //! - `ChdirOk` then EOF while the child lives: exec committed (`Launched`);
-//! - a child exit or pane ending before confirmation: unconfirmed, handled as
-//!   an ordinary pane death;
+//! - a child exit or pane ending before confirmation: unconfirmed, with the
+//!   last observation retained for the pane placeholder;
 //! - a status channel failure while the child lives: failed, so the caller
 //!   tears down a process it can no longer observe safely.
 //!
@@ -68,9 +68,9 @@ pub enum LaunchOutcome {
     /// The child reported why it could not start the shell.
     Failed(PaneStartFailure),
     /// Exec was not confirmed: the child is gone without a report, or the
-    /// pane ended before the launch settled. The pane's death follows and is
-    /// an ordinary one.
-    Unconfirmed,
+    /// pane ended before the launch settled. Even a successful exec can
+    /// exit this quickly, so this cannot establish a refusal.
+    Unconfirmed(std::io::Error),
     /// The launch status channel failed while the child still lived, so the
     /// child never opens observation (`ChildLiveness`) and a death follows
     /// only if it exits by itself. The caller must retire the runtime, which
@@ -209,7 +209,10 @@ async fn coordinate<Claim>(
             RecordedEnding::Observed { child_exit_confirmed: false, .. } => {
                 tokio::time::timeout(settle_after_end, settling)
                     .await
-                    .unwrap_or_else(|_| unconfirmed(pane_id, "pane ended before launch settlement"))
+                    .unwrap_or_else(|_| {
+                        let error = std::io::Error::other("pane ended before launch settlement");
+                        unconfirmed(pane_id, error)
+                    })
             }
         },
         settlement = &mut settling => settlement,
@@ -333,6 +336,9 @@ async fn settle(
             );
         },
         () = child_exited => {
+            // A failed socket, connect or hello has no routed channel on
+            // which to report errno. A delayed router looks the same, so
+            // name only the missing handshake, never a specific syscall.
             // A child that connected before it exited is already queued at
             // the listener; give its routing a moment. A listener delayed
             // past this bound loses that child's failure report: the launch
@@ -346,7 +352,7 @@ async fn settle(
                     return status_unavailable(
                         std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
-                            "pane launch status channel did not arrive before the child wait ended",
+                            "no pane launch handshake after the child wait ended",
                         ),
                     );
                 }
@@ -398,7 +404,10 @@ async fn settle(
                 // the ordinary death path; the window is too small to pay a
                 // grace delay on every launch.
                 return if child_liveness.has_exited() {
-                    unconfirmed(pane_id, "child exited before exec could be confirmed")
+                    unconfirmed(
+                        pane_id,
+                        std::io::Error::other("child exited before exec could be confirmed"),
+                    )
                 } else {
                     LaunchOutcome::Launched {
                         cwd: crate::UsableCwd::entered(path),
@@ -423,12 +432,12 @@ async fn settle(
     }
 }
 
-fn unconfirmed(pane_id: PaneId, error: impl std::fmt::Display) -> LaunchOutcome {
+fn unconfirmed(pane_id: PaneId, error: std::io::Error) -> LaunchOutcome {
     shepr_platform::structured_log!(
         WARN, event = pane.launch_status, outcome = Unavailable,
         pane = %pane_id, %error, "pane launch could not be confirmed"
     );
-    LaunchOutcome::Unconfirmed
+    LaunchOutcome::Unconfirmed(error)
 }
 
 fn directory_failure(path: PathBuf, error: std::io::Error) -> PaneStartFailure {
@@ -468,7 +477,7 @@ mod tests {
                     Told::Settled(match settlement.outcome {
                         LaunchOutcome::Launched { .. } => "launched",
                         LaunchOutcome::Failed(_) => "failed",
-                        LaunchOutcome::Unconfirmed => "unconfirmed",
+                        LaunchOutcome::Unconfirmed(_) => "unconfirmed",
                         LaunchOutcome::StatusUnavailable(_) => "status-unavailable",
                     })
                 }

@@ -98,7 +98,7 @@ impl ConfirmCloseOverlay {
 
     pub(super) fn on_key(&mut self, key: &TerminalKey) -> OverlayEffect {
         match key.code {
-            KeyCode::Enter if key.kind == crossterm::event::KeyEventKind::Press => {
+            KeyCode::Enter if key.kind() == crossterm::event::KeyEventKind::Press => {
                 OverlayEffect::Command(OverlayCommand::CloseWorkspace(self.workspace_id))
             }
             KeyCode::Esc => OverlayEffect::Command(OverlayCommand::CancelClose {

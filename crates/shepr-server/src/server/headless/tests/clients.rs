@@ -33,7 +33,7 @@ async fn a_failed_health_pong_leaves_no_ghost_client() {
     server.clients.set_foreground_client_id(Some(client_id));
     server
         .clients
-        .set_geometry_controller(workspace_id, client_id);
+        .prefer_geometry_viewer(workspace_id, client_id);
     assert_eq!(reader.send(&ServerMessage::HealthPong), Delivery::Closed);
     tokio::time::timeout(Duration::from_millis(100), server.outbox_wake.notified())
         .await
@@ -42,7 +42,7 @@ async fn a_failed_health_pong_leaves_no_ghost_client() {
     assert!(server.reap_closed_clients());
     assert!(!server.clients.contains_key(&client_id));
     assert_eq!(server.clients.foreground_client_id(), None);
-    assert_eq!(server.clients.geometry_controller(&workspace_id), None);
+    assert_eq!(server.clients.geometry_preference(&workspace_id), None);
     assert_eq!(server.clients.app_client_count(), 0);
 }
 

@@ -9,17 +9,17 @@ use shepr_protocol::ServerMessage;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 use tracing::debug;
 
-pub(crate) struct AcceptedEndpoint {
+struct AcceptedEndpoint {
     stream: LocalStream,
     remote_connection: Option<Arc<shepr_remote::MachineSshConnection>>,
 }
 
 /// How a connection ended: a machine's SSH connection classifies its own end
 /// (its SSH diagnostic wins over `error`), and a local stream's error stands.
-/// Blocks for the SSH worker's bounded join, so only reader and attempt threads
-/// call it.
+/// The reader can block for the SSH worker's bounded join.
 fn connection_end(
     connection: Option<&shepr_remote::MachineSshConnection>,
     error: io::Error,
@@ -30,13 +30,19 @@ fn connection_end(
     }
 }
 
-pub(crate) enum LocalAttachFailure {
+pub(crate) enum AttachFailure {
     Connection(io::Error),
     Handshake(io::Error),
     Setup(io::Error),
 }
 
-impl LocalAttachFailure {
+impl AttachFailure {
+    pub(super) fn into_io(self) -> io::Error {
+        match self {
+            Self::Connection(error) | Self::Handshake(error) | Self::Setup(error) => error,
+        }
+    }
+
     pub(crate) fn initial_failure(&self) -> Option<shepr_launch::EndpointFailure> {
         match self {
             Self::Connection(_) => None,
@@ -54,46 +60,101 @@ impl LocalAttachFailure {
     }
 }
 
-pub(crate) fn attach_local_endpoint(
-    path: &std::path::Path,
-    hello: shepr_protocol::endpoint::EndpointClientHello,
-    mismatch_guidance: &str,
-) -> Result<AcceptedEndpoint, LocalAttachFailure> {
-    let stream = shepr_platform::ipc::connect_trusted_local_stream(path)
-        .map_err(LocalAttachFailure::Connection)?
-        .into_local_stream();
-    attach_endpoint_stream(
-        stream,
-        hello,
-        endpoint::EndpointPolicy::Local,
-        None,
-        Some(mismatch_guidance),
-        None,
-    )
-    .map_err(LocalAttachFailure::Handshake)
-}
-
-pub(crate) fn attach_endpoint_stream(
-    mut stream: LocalStream,
-    hello: shepr_protocol::endpoint::EndpointClientHello,
-    endpoint_policy: endpoint::EndpointPolicy,
-    deadline: Option<std::time::Instant>,
-    mismatch_guidance: Option<&str>,
-    remote_connection: Option<shepr_remote::MachineSshConnection>,
-) -> io::Result<AcceptedEndpoint> {
-    if let Err(error) =
-        handshake::do_handshake_for_endpoint(&mut stream, hello, endpoint_policy, deadline)
-    {
-        return Err(connection_end(
-            remote_connection.as_ref(),
-            error.class(mismatch_guidance),
+fn reconnect_local_stream(
+    address: &shepr_paths::ServerAddress,
+    deadline: Instant,
+) -> io::Result<LocalStream> {
+    // clock-io-ok: what is left of the attempt's budget bounds the socket connect.
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "endpoint connection attempt deadline passed",
         ));
     }
-    let remote_connection = remote_connection.map(Arc::new);
-    Ok(AcceptedEndpoint {
-        stream,
-        remote_connection,
-    })
+    match shepr_platform::ipc::connect_trusted_local_stream_within(address.socket(), remaining) {
+        Ok(stream) => Ok(stream.into_local_stream()),
+        // An absent socket during recovery means the local server is down.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(io::Error::new(
+            error.kind(),
+            shepr_launch::EndpointFailure::retry(shepr_launch::guidance::LOCAL_RECONNECT_HINT),
+        )),
+        Err(error) => Err(error),
+    }
+}
+
+/// The launch surface opens immediately. Every supervised attempt starts
+/// hidden and shares its connect deadline with the handshake. Only the local
+/// address can supply restart guidance, and only SSH can classify a bridge end.
+pub(crate) enum Opening<'a> {
+    Foreground(&'a shepr_paths::ServerAddress),
+    Reconnect(&'a shepr_paths::ServerAddress, Instant),
+    Ssh(
+        &'a endpoint::MachineLabel,
+        shepr_remote::MachineSshConnection,
+        Instant,
+    ),
+}
+
+impl Opening<'_> {
+    pub(crate) fn attach(
+        self,
+        options: endpoint::EndpointConnectOptions,
+        event_tx: &tokio::sync::mpsc::Sender<ClientLoopEvent>,
+        generation: shepr_protocol::ConnectionGeneration,
+    ) -> Result<EndpointConnectionIo, AttachFailure> {
+        let hello = shepr_protocol::endpoint::EndpointClientHello {
+            geometry: options.geometry,
+            mouse_capture: options.mouse_capture,
+            surface_active: matches!(&self, Self::Foreground(_)),
+        };
+        let (mut stream, policy, deadline) = match &self {
+            Self::Foreground(address) => (
+                shepr_platform::ipc::connect_trusted_local_stream(address.socket())
+                    .map_err(AttachFailure::Connection)?
+                    .into_local_stream(),
+                endpoint::EndpointPolicy::Local,
+                None,
+            ),
+            Self::Reconnect(address, deadline) => (
+                reconnect_local_stream(address, *deadline).map_err(AttachFailure::Connection)?,
+                endpoint::EndpointPolicy::Local,
+                Some(*deadline),
+            ),
+            Self::Ssh(_, connection, deadline) => (
+                connection.stream().map_err(AttachFailure::Connection)?,
+                endpoint::EndpointPolicy::Machine,
+                Some(*deadline),
+            ),
+        };
+        handshake::do_handshake_for_endpoint(&mut stream, hello, policy, deadline).map_err(
+            |error| {
+                AttachFailure::Handshake(match &self {
+                    Self::Foreground(address) | Self::Reconnect(address, _) => {
+                        error.class(Some(address))
+                    }
+                    Self::Ssh(_, connection, _) => connection.ended(error.class(None)),
+                })
+            },
+        )?;
+        let (endpoint_id, remote_connection) = match self {
+            Self::Ssh(label, connection, _) => (
+                endpoint::ClientEndpointId::Ssh(label.clone()),
+                Some(Arc::new(connection)),
+            ),
+            Self::Foreground(_) | Self::Reconnect(_, _) => (endpoint::ClientEndpointId::Local, None),
+        };
+        EndpointConnectionIo::start(
+            AcceptedEndpoint {
+                stream,
+                remote_connection,
+            },
+            event_tx,
+            endpoint_id,
+            generation,
+        )
+        .map_err(AttachFailure::Setup)
+    }
 }
 
 /// Owns both halves of one accepted connection, for launch and supervised attaches alike.
@@ -106,7 +167,7 @@ pub(crate) struct EndpointConnectionIo {
 }
 
 impl EndpointConnectionIo {
-    pub(crate) fn start(
+    fn start(
         accepted: AcceptedEndpoint,
         event_tx: &tokio::sync::mpsc::Sender<ClientLoopEvent>,
         endpoint_id: endpoint::ClientEndpointId,

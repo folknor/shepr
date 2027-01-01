@@ -670,14 +670,14 @@ mod tests {
         assert!(
             key(&k, Kind::Release)
                 .expect("release")
-                .generated_text
+                .generated_text()
                 .is_none()
         );
         k.modifiers.control = true;
         let shortcut = key(&k, Kind::Press).expect("shortcut");
         assert_eq!(shortcut.code, Code::Char('a').to_host());
         assert_eq!(shortcut.modifiers, Mods::CONTROL.to_host());
-        assert!(shortcut.generated_text.is_none());
+        assert!(shortcut.generated_text().is_none());
     }
 
     #[test]
@@ -716,7 +716,7 @@ mod tests {
         );
         k.key = "f12".into();
         assert_eq!(
-            key(&k, Kind::Repeat).expect("function").kind,
+            key(&k, Kind::Repeat).expect("function").kind(),
             Kind::Repeat.to_host()
         );
         k.modifiers.control = true;

@@ -394,7 +394,7 @@ fn foreground_job_does_not_read_remote_memory_for_uninterruptible_members() {
     let process = member
         .facts_from(group, |_| panic!("must not read argv"), |_| Some(before))
         .expect("unchanged member");
-    assert_eq!(process.argv, None);
+    assert_eq!(process.argv, Err(ArgvError::Unavailable));
 }
 
 #[test]
@@ -404,7 +404,7 @@ fn flat_process_facts_reject_reuse_or_changed_comm_during_argv_read() {
     let read = |after| {
         member
             .clone()
-            .facts_from(group, |_| Some(vec!["codex".into()]), |_| Some(after))
+            .facts_from(group, |_| Ok(vec!["codex".into()]), |_| Some(after))
     };
     assert_eq!(
         read(before.clone()).expect("stable").instance,
@@ -440,12 +440,12 @@ fn remote_memory_reads_reject_dead_and_uninterruptible_states() {
 fn process_argv_refuses_empty_and_oversized_input() {
     assert_eq!(
         parse_process_argv(b"\0claude\0"),
-        Some(vec![String::new(), "claude".to_owned()])
+        Ok(vec![String::new(), "claude".to_owned()])
     );
     for bytes in [b"sh\0-c\0\0codex\0".as_slice(), b"sh\0-c\0\0codex"] {
         assert_eq!(
             parse_process_argv(bytes),
-            Some(vec![
+            Ok(vec![
                 "sh".into(),
                 "-c".into(),
                 String::new(),
@@ -455,15 +455,15 @@ fn process_argv_refuses_empty_and_oversized_input() {
     }
     assert_eq!(
         parse_process_argv(b"node\0\0"),
-        Some(vec!["node".to_owned(), String::new()])
+        Ok(vec!["node".to_owned(), String::new()])
     );
-    assert_eq!(parse_process_argv(&[]), None);
-    assert_eq!(parse_process_argv(&[0, 0]), None);
+    assert_eq!(parse_process_argv(&[]), Err(ArgvError::Unavailable));
+    assert_eq!(parse_process_argv(&[0, 0]), Err(ArgvError::Unavailable));
     let oversized = vec![b'a'; PROCESS_CMDLINE_BYTE_LIMIT + 1];
-    assert_eq!(parse_process_argv(&oversized), None);
+    assert_eq!(parse_process_argv(&oversized), Err(ArgvError::Oversized(vec![])));
     assert_eq!(
         parse_process_argv(&oversized[..PROCESS_CMDLINE_BYTE_LIMIT]),
-        Some(vec!["a".repeat(PROCESS_CMDLINE_BYTE_LIMIT)])
+        Ok(vec!["a".repeat(PROCESS_CMDLINE_BYTE_LIMIT)])
     );
 }
 
@@ -503,7 +503,7 @@ fn proc_stat_parsing_handles_spaces_in_comm() {
 fn process_argv_parses_nul_separated_arguments() {
     assert_eq!(
         parse_process_argv(b"codex\0--resume\0session\0"),
-        Some(vec!["codex".into(), "--resume".into(), "session".into()])
+        Ok(vec!["codex".into(), "--resume".into(), "session".into()])
     );
 }
 
@@ -548,4 +548,18 @@ fn a_literal_deleted_suffix_needs_the_same_directory_identity() {
     use std::os::fd::AsRawFd;
     let fd = format!("/proc/self/fd/{}", pinned.as_raw_fd());
     assert_eq!(cwd_from_link(Path::new(&fd)), None);
+}
+
+#[test]
+fn oversized_argv_keeps_only_whole_arguments() {
+    let mut bytes = b"python3\0-I\0-c\0payload".to_vec();
+    bytes.resize(PROCESS_CMDLINE_BYTE_LIMIT + 1, b'x');
+    assert_eq!(
+        parse_process_argv(&bytes),
+        Err(ArgvError::Oversized(vec!["python3".into(), "-I".into(), "-c".into()]))
+    );
+    assert_eq!(
+        parse_process_argv(b"node\0bin/\xff\0"),
+        Err(ArgvError::NonUtf8)
+    );
 }

@@ -1,18 +1,20 @@
-//! The opt-in OSC debug log: which OSC bodies the terminal saw, for local
+//! The opt-in OSC debug log samples terminal OSC bodies for local
 //! evidence capture while debugging agent title/status behaviour. Passive:
 //! nothing here affects terminal rendering or detection state. The bodies come
 //! from the terminal core's scanner (`Terminal::set_osc_body_capture`), so the
-//! log shows the sequences the terminal saw and nothing else.
+//! debug budget is independent of the scanner limit.
 
 use std::fmt;
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use shepr_core::layout::PaneId;
 
-use crate::limits::{MAX_OSC_BODY_BYTES, MAX_OSC_DEBUG_CHARS};
+use crate::limits::{MAX_OSC_BODY_BYTES, MAX_OSC_DEBUG_CHARS, OSC_EVIDENCE_INTERVAL};
 
 /// The OSC commands the debug log reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum OscDebugCommand {
+enum OscDebugCommand {
     /// OSC 0: icon name and window title.
     IconAndTitle,
     /// OSC 2: window title.
@@ -31,7 +33,7 @@ impl OscDebugCommand {
         })
     }
 
-    pub(super) const fn number(self) -> &'static str {
+    const fn number(self) -> &'static str {
         match self {
             Self::IconAndTitle => "0",
             Self::Title => "2",
@@ -48,14 +50,14 @@ impl fmt::Display for OscDebugCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct OscDebugEvent {
-    pub(super) command: OscDebugCommand,
-    pub(super) payload: String,
+    command: OscDebugCommand,
+    payload: Option<String>,
 }
 
-static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static ENABLED: OnceLock<bool> = OnceLock::new();
 
 /// Validate the server-only capture flag before any pane is constructed.
-/// Evidence logs at info level: opting in is its privacy and volume control.
+/// INFO records the command. TRACE can include private child output.
 /// Pane children never see the variable (`pane::launch` scrubs it).
 pub fn init_osc_evidence_capture() -> std::io::Result<()> {
     let enabled = shepr_core::env::read_flag(shepr_core::env::EnvVar::SheprDebugOscEvidence)
@@ -78,42 +80,82 @@ pub fn init_osc_evidence_capture() -> std::io::Result<()> {
     }
 }
 
-/// Pane construction only consumes the startup setting. Parser-only test
-/// terminals, which have no server startup, default to capture off.
+/// Server bootstrap validates the setting before restoring any PTY.
+/// Standalone terminals have no bootstrap. Leave capture off without
+/// initializing the cell or sampling the environment on a parser thread.
 pub(super) fn enabled() -> bool {
-    ENABLED.get().copied().unwrap_or(false)
+    capture_enabled(&ENABLED)
 }
 
-/// The reportable events among the OSC bodies a terminal collected. A body
-/// past `MAX_OSC_BODY_BYTES` is not reported.
-pub(super) fn events(bodies: &[Vec<u8>]) -> Vec<OscDebugEvent> {
-    bodies
-        .iter()
-        .filter(|body| body.len() <= MAX_OSC_BODY_BYTES)
-        .filter_map(|body| parse_event(body))
-        .collect()
+fn capture_enabled(setting: &OnceLock<bool>) -> bool {
+    setting.get().copied().unwrap_or(false)
 }
 
-/// Logs each event at info level when the opt-in capture is enabled.
-pub(super) fn log(pane_id: PaneId, events: &[OscDebugEvent]) {
-    for event in events {
-        shepr_platform::structured_log!(
-            INFO, event = agent.osc, outcome = Ok,
-            pane = %pane_id,
-            osc_command = %event.command,
-            osc_payload = ?event.payload,
-            "agent OSC evidence observed"
-        );
+/// Drop competing samples instead of waiting under the terminal lock.
+/// One busy child can consume the budget, but cannot multiply it by opening
+/// more panes. No payload is formatted for discarded events.
+pub(super) fn sample(bodies: &[Vec<u8>]) -> Option<OscDebugEvent> {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if bodies.is_empty() {
+        return None;
+    }
+    // clock-io-ok: throttle diagnostic captures at the terminal boundary.
+    let now = Instant::now();
+    let mut last = LAST.try_lock().ok()?;
+    let (command, payload) = admit(bodies, &mut last, now)?;
+    drop(last);
+    let content = tracing::enabled!(tracing::Level::TRACE);
+    Some(event(command, payload, content))
+}
+
+fn admit<'a>(
+    bodies: &'a [Vec<u8>],
+    last: &mut Option<Instant>,
+    now: Instant,
+) -> Option<(OscDebugCommand, &'a [u8])> {
+    if last.is_some_and(|at| now.saturating_duration_since(at) < OSC_EVIDENCE_INTERVAL) {
+        return None;
+    }
+    let sample = bodies.iter().find_map(|body| parse_event(body))?;
+    *last = Some(now);
+    Some(sample)
+}
+
+fn parse_event(body: &[u8]) -> Option<(OscDebugCommand, &[u8])> {
+    if body.len() > MAX_OSC_BODY_BYTES {
+        return None;
+    }
+    let separator = body.iter().position(|byte| *byte == b';')?;
+    let command = OscDebugCommand::parse(&body[..separator])?;
+    Some((command, &body[separator + 1..]))
+}
+
+fn event(command: OscDebugCommand, payload: &[u8], content: bool) -> OscDebugEvent {
+    OscDebugEvent {
+        command,
+        payload: content.then(|| sanitized_payload(payload)),
     }
 }
 
-fn parse_event(body: &[u8]) -> Option<OscDebugEvent> {
-    let separator = body.iter().position(|byte| *byte == b';')?;
-    let command = OscDebugCommand::parse(&body[..separator])?;
-    Some(OscDebugEvent {
-        command,
-        payload: sanitized_payload(&body[separator + 1..]),
-    })
+pub(super) fn log(pane_id: PaneId, sample: Option<&OscDebugEvent>) {
+    let Some(event) = sample else {
+        return;
+    };
+    shepr_platform::structured_log!(
+        INFO, event = agent.osc, outcome = Ok,
+        pane = %pane_id,
+        osc_command = %event.command,
+        "agent OSC evidence observed"
+    );
+    if let Some(payload) = &event.payload {
+        shepr_platform::structured_log!(
+            TRACE, event = agent.osc, outcome = Ok,
+            pane = %pane_id,
+            osc_command = %event.command,
+            osc_payload = ?payload,
+            "agent OSC content sampled"
+        );
+    }
 }
 
 fn sanitized_payload(payload: &[u8]) -> String {
@@ -145,14 +187,42 @@ mod tests {
             terminal.write(chunk);
             bodies.extend(terminal.take_effects().osc_bodies);
         }
-        events(&bodies)
+        bodies
+            .iter()
+            .filter_map(|body| parse_event(body))
+            .map(|(command, payload)| super::event(command, payload, true))
+            .collect()
     }
 
     fn event(command: OscDebugCommand, payload: &str) -> OscDebugEvent {
         OscDebugEvent {
             command,
-            payload: payload.to_string(),
+            payload: Some(payload.to_string()),
         }
+    }
+
+    #[test]
+    fn omitted_startup_leaves_capture_off_and_the_setting_unclaimed() {
+        let setting = OnceLock::new();
+        assert!(!capture_enabled(&setting));
+        setting.set(true).expect("startup can still initialize");
+        assert!(capture_enabled(&setting));
+    }
+
+    #[test]
+    fn private_markers_are_absent_from_metadata_and_repeats_are_dropped() {
+        let now = Instant::now();
+        let mut last = None;
+        let bodies = vec![b"2;private marker".to_vec(); 100];
+        let (command, bytes) = admit(&bodies, &mut last, now).expect("first sample");
+        assert_eq!(super::event(command, bytes, false).payload, None);
+        assert!(admit(&bodies, &mut last, now).is_none());
+        let (command, bytes) = admit(&bodies, &mut last, now + OSC_EVIDENCE_INTERVAL)
+            .expect("next sample");
+        assert_eq!(
+            super::event(command, bytes, true).payload.as_deref(),
+            Some("private marker")
+        );
     }
 
     #[test]
@@ -215,11 +285,10 @@ mod tests {
     fn truncates_long_payloads() {
         let payload = "x".repeat(MAX_OSC_DEBUG_CHARS + 1);
         let body = format!("2;{payload}").into_bytes();
-        let events = events(&[body]);
-        assert_eq!(events.len(), 1);
+        let (command, bytes) = parse_event(&body).expect("within body limit");
         assert_eq!(
-            events[0].payload,
-            format!("{}...", "x".repeat(MAX_OSC_DEBUG_CHARS))
+            super::event(command, bytes, true).payload,
+            Some(format!("{}...", "x".repeat(MAX_OSC_DEBUG_CHARS)))
         );
     }
 }

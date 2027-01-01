@@ -108,6 +108,22 @@ impl Command {
     }
 }
 
+/// Help is the bound subset of Commands. Its order is fixed for the session,
+/// so a row keeps its original index when the shell filters the list.
+pub(crate) fn help_rows(keys: &shepr_config::WindowBindings) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    if let Some(prefix) = keys.prefix {
+        rows.push(("Prefix".into(), shepr_config::format_key_chord(prefix)));
+    }
+    rows.extend(
+        Command::list(keys, None)
+            .into_iter()
+            .filter(|command| !command.keys.is_empty())
+            .map(|command| (command.label, command.keys)),
+    );
+    rows
+}
+
 #[derive(Default)]
 pub(super) struct Menus {
     popup: popup::Popup,
@@ -116,7 +132,8 @@ pub(super) struct Menus {
     query: String,
     selected: usize,
     scroll: ScrollHandle,
-    revealed: Option<usize>,
+    // A filter can replace the shortcut at the same visible index.
+    revealed: Option<(usize, Option<usize>)>,
 }
 
 impl Menus {
@@ -141,9 +158,10 @@ impl Menus {
             .filter(|(_, label, keys)| matches_query(label, keys, &self.query))
     }
 
-    fn reveal(&mut self, index: Option<usize>) {
-        if self.revealed != index {
-            self.revealed = index;
+    fn reveal(&mut self, index: Option<usize>, help_id: Option<usize>) {
+        let target = index.map(|i| (i, help_id));
+        if self.revealed != target {
+            self.revealed = target;
             if let Some(i) = index {
                 self.scroll.scroll_to_item(i);
             }
@@ -542,7 +560,8 @@ impl Desktop {
         };
         let empty;
         if let (Some(model), Some(destination)) = (model, destination) {
-            self.menus.reveal(model.selected);
+            let help_id = model.selected.and_then(|i| model.rows.get(i)?.help_id());
+            self.menus.reveal(model.selected, help_id);
             panel = panel.child(heading(model.title.clone()));
             if !model.body.is_empty() {
                 panel = panel.child(
@@ -568,10 +587,11 @@ impl Desktop {
                 let item = choice.clone();
                 list = list.child(
                     row(
-                        i,
+                        item.help_id().unwrap_or(i),
                         item.label.clone(),
                         item.detail.clone(),
-                        item.disabled_reason.is_none() && model.selected == Some(i),
+                        (help_id.is_some() || item.disabled_reason.is_none())
+                            && model.selected == Some(i),
                     )
                     .aria_label(item.accessible_name())
                     .aria_disabled(item.disabled_reason.is_some())
@@ -619,7 +639,7 @@ impl Desktop {
                 .collect();
             self.menus.selected = self.menus.selected.min(enabled.len().saturating_sub(1));
             let selected = enabled.get(self.menus.selected).copied();
-            self.menus.reveal(selected);
+            self.menus.reveal(selected, None);
             panel = panel.child(heading("Commands".into())).child(field(
                 &self.settings,
                 window,
@@ -813,6 +833,44 @@ mod tests {
         let width = |l: &Layout| crate::Plan::new(l, viewport, true, true).panes.size.width;
         assert_eq!(width(&compact_layout(&layout)), viewport.width);
         assert_eq!(width(&layout), px(350.));
+    }
+
+    #[test]
+    fn help_uses_bound_commands_including_holds_and_expanded_prefixes() {
+        let root = std::path::Path::new("/nonexistent/shepr-test-config");
+        let paths = shepr_paths::AppPaths::rooted_at(root, Some(root), None).expect("paths");
+        let mut config = shepr_config::ClientConfig::default();
+        for (name, keys) in [
+            ("prefix", "ctrl+a"),
+            ("toggle_speech", "prefix+s"),
+            ("microphone", ""),
+            ("focus_agent", "prefix+2"),
+        ] {
+            config
+                .window_keys
+                .insert(name.into(), shepr_config::BindingConfig::one(keys));
+        }
+        let config = shepr_config::ValidatedClientConfig::validate(&config, None, paths)
+            .expect("window shortcuts");
+        let rows = help_rows(&config.window_keys);
+        for (label, keys) in [
+            ("Prefix", "ctrl+a"),
+            ("Speak here (hold or double tap)", "alt"),
+            ("Speak to Master (hold or double tap)", "alt+shift"),
+            ("Toggle hands-free speech", "ctrl+a s"),
+            ("Focus agent 2", "ctrl+a 2"),
+            ("Navigation: open", "enter"),
+        ] {
+            assert!(
+                rows.iter().any(|(name, key)| name == label && key == keys),
+                "{label}"
+            );
+        }
+        assert!(rows.iter().all(|(label, keys)| {
+            !keys.is_empty()
+                && label != "Choose microphone"
+                && label != "Toggle hands-free Master speech"
+        }));
     }
 
     #[test]

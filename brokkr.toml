@@ -546,7 +546,7 @@ message = "for a path only compared or rendered use /nonexistent/...; use Scratc
 # set because the rule must inspect the string literals passed to path methods.
 [[textlint]]
 name = "profile-file-paths-come-from-shepr-paths"
-pattern = '\.(?:join|with_file_name)\s*\(\s*"(?:session\.lock|shepr-server\.log|shepr-client\.log|session\.json|session-snapshots|session-backups|shepr\.sock|launch\.lock|server-boot\.log|client(?:\.toml)?|server\.toml|shepr-dev)"'
+pattern = '\.(?:join|with_file_name)\s*\(\s*"(?:session\.lock|shepr-server\.log|shepr-client\.log|session\.json|session-snapshots|session-backups|shepr\.sock|launch\.lock|server-boot\.log|client(?:\.toml)?|server\.toml|shepr-dev|master|conversation\.jsonl)"|\.join\s*\(\s*format!\s*\(\s*"deploy-\{|\.with_extension\s*\(\s*"(?:running|pending|exit|out)"'
 paths = ["crates/**/*.rs", "src/**/*.rs"]
 exclude = ["crates/shepr-paths/src/**"]
 message = "compose profile-owned file paths through shepr_paths so each filename and layout has one owner"

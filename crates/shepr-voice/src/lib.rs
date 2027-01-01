@@ -30,7 +30,7 @@ pub use limits::{MAX_RECORDINGS, MAX_SAMPLES, SAMPLE_RATE};
 pub use listening::{Command, Event, Listening};
 pub use microphone::{MicrophoneStep, capture_devices};
 pub use models::*;
-pub use phrases::{Phrase, PhraseSet, Scope};
+pub use phrases::{Phrase, PhraseId, PhraseSet, Scope};
 
 /// Share a fresh one with the worker for each press. Cancellation takes
 /// precedence over release, including while the final decode runs.

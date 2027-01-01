@@ -48,6 +48,19 @@ struct Preferences {
     reports: preferences::Reports,
 }
 
+fn write_clipboard(display: &Display, cx: &App) {
+    if let Some(text) = display.take_clipboard() {
+        cx.write_clipboard(
+            gpui::ClipboardKind::Standard,
+            gpui::ClipboardItem::new_string(text.clone()),
+        );
+        cx.write_clipboard(
+            gpui::ClipboardKind::Primary,
+            gpui::ClipboardItem::new_string(text),
+        );
+    }
+}
+
 struct Desktop {
     prefix: bool,
     // Consume repeats through key-up, including X11 synthetic presses.
@@ -176,24 +189,13 @@ impl Desktop {
         })
         .detach();
         let display = updates.borrow_and_update().clone();
+        write_clipboard(&display, cx);
         cx.spawn(async move |this, cx| {
             while updates.changed().await.is_ok() {
                 let display = updates.borrow_and_update().clone();
                 if this
                     .update(cx, |this, cx| {
-                        if let Some(clipboard) = &display.clipboard
-                            && let Ok(mut slot) = clipboard.lock()
-                            && let Some(text) = slot.take()
-                        {
-                            cx.write_clipboard(
-                                gpui::ClipboardKind::Standard,
-                                gpui::ClipboardItem::new_string(text.clone()),
-                            );
-                            cx.write_clipboard(
-                                gpui::ClipboardKind::Primary,
-                                gpui::ClipboardItem::new_string(text),
-                            );
-                        }
+                        write_clipboard(&display, cx);
                         let next = display.surface.as_ref().map(|s| &s.destination);
                         let shown = this.display.surface.as_ref().map(|s| &s.destination);
                         if next != shown {
@@ -746,11 +748,15 @@ impl Desktop {
                     if let Some(mut label) = marked {
                         label.paint(window, cx);
                     }
-                    if let Ok(mut receipt) = shown.receipt.lock()
-                        && let Some(commit) = receipt.take()
+                    if let Some(commit) = shown.take_receipt()
+                        && actions
+                            .send(Action::Dispatch(shepr_client::WindowAction::Drawn(commit)))
+                            .is_err()
                     {
-                        let _result = actions
-                            .send(Action::Dispatch(shepr_client::WindowAction::Drawn(commit)));
+                        shepr_platform::structured_log!(
+                            WARN, event = window.paint_receipt, outcome = Error,
+                            "could not queue the painted surface receipt"
+                        );
                     }
                     painted.replace(Some(shown));
                 },
@@ -835,7 +841,7 @@ impl Desktop {
             root = root.child(messages);
         }
         if let Some(question) = &d.question {
-            root = root.child(question.clone());
+            root = root.child(question.message().to_owned());
             let mut row = div().flex().gap_3();
             for (label, decision) in [
                 ("Keep running", RestartDecision::Keep),
@@ -853,9 +859,13 @@ impl Desktop {
                         .bg(rgb(0x304353))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.display.question.as_ref() == Some(&prompt) {
-                                this.display.question = None;
-                                let _result =
-                                    this.actions.send(Action::Decide(prompt.clone(), decision));
+                                if this
+                                    .actions
+                                    .send(Action::Decide(prompt.clone(), decision))
+                                    .is_ok()
+                                {
+                                    this.display.question = None;
+                                }
                                 cx.notify();
                             }
                         }))

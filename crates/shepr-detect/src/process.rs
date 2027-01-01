@@ -5,7 +5,7 @@
 use shepr_agent::{
     AGENT_EXECUTABLE_SUFFIXES, Agent, normalized_agent_lookup_name, parse_agent_label,
 };
-use shepr_platform::{ForegroundProcess, Pid, ProcessInstance, is_shell_process_name};
+use shepr_platform::{ArgvError, ForegroundProcess, Pid, ProcessInstance, is_shell_process_name};
 use std::cmp::Reverse;
 
 /// A nested foreground member lends its leader status to its outer agent.
@@ -77,10 +77,15 @@ pub(super) struct Identified {
 }
 
 fn process_identity(process: &ForegroundProcess) -> Option<Identified> {
-    let instance = Some(process.instance);
+    // A complete leading script operand survives a long prompt. Never
+    // resolve a prefix on disk or use it to rule out trailing Letta flags.
+    let (argv, instance) = match &process.argv {
+        Ok(args) => (Some(args.as_slice()), Some(process.instance)),
+        Err(ArgvError::Oversized(prefix)) => (Some(prefix.as_slice()), None),
+        Err(_) => (None, None),
+    };
     if let Some(runtime) = Runtime::classify(&process.name)
-        && let Some(identified) =
-            wrapped_agent_from_runtime_argv(runtime, process.argv.as_deref(), instance)
+        && let Some(identified) = wrapped_agent_from_runtime_argv(runtime, argv, instance)
     {
         return Some(identified);
     }
@@ -92,20 +97,17 @@ fn process_identity(process: &ForegroundProcess) -> Option<Identified> {
         });
     }
 
-    if let Some(runtime) = process
-        .argv
-        .as_deref()
+    if let Some(runtime) = argv
         .and_then(|argv| argv.first())
         .and_then(|name| Runtime::classify(name))
         && matches!(runtime, Runtime::Node | Runtime::Bun)
-        && let Some(identified) =
-            wrapped_agent_from_runtime_argv(runtime, process.argv.as_deref(), instance)
+        && let Some(identified) = wrapped_agent_from_runtime_argv(runtime, argv, instance)
         && matches!(identified.agent, Agent::Qwen | Agent::Cline | Agent::Letta)
     {
         return Some(identified);
     }
 
-    argv0_agent(process.argv.as_deref(), instance)
+    argv0_agent(argv, instance)
 }
 
 pub(super) fn identify_process(process: &ForegroundProcess) -> Option<Identified> {
@@ -426,8 +428,10 @@ fn letta_first_arg_after_backend_selection(args: &[String]) -> Option<&str> {
 }
 
 fn is_interactive_letta_process(process: &ForegroundProcess) -> bool {
-    let Some(argv) = process.argv.as_deref() else {
-        return true;
+    let argv = match process.argv.as_deref() {
+        Ok(argv) => argv,
+        Err(ArgvError::Unavailable) => return true,
+        Err(ArgvError::Oversized(_) | ArgvError::NonUtf8) => return false,
     };
 
     let cli_args = letta_entrypoint_index(argv, Some(process.instance))
@@ -490,13 +494,11 @@ fn resolved_agent_from_path_token(
         return None;
     }
 
-    let resolved = if path.is_absolute() {
-        std::fs::canonicalize(path).ok()?
-    } else {
-        instance?.resolve_relative_path(path)?
-    };
-    let basename = resolved.file_name()?.to_str()?;
-    parse_agent_label(basename).map(|agent| Identified {
+    // A failed alias lookup supplies no positive evidence. An arbitrary
+    // missing path is common in argv and cannot by itself veto the entire
+    // ancestry line. Prefix-only recognition has no resolver.
+    let agent = instance?.identify_argv_path(path, parse_agent_label)?;
+    Some(Identified {
         agent,
         via: IdentifiedVia::ResolvedSymlink,
     })
@@ -573,7 +575,7 @@ mod tests {
                 start_ticks: 0,
             },
             name: name.to_string(),
-            argv: Some(argv.iter().map(|arg| (*arg).to_string()).collect()),
+            argv: Ok(argv.iter().map(|arg| (*arg).to_string()).collect()),
         }
     }
 
@@ -1380,6 +1382,7 @@ mod tests {
         child.kill().expect("kill the stand-in process");
         child.wait().expect("reap the stand-in process");
 
+        assert_eq!(agent_from_path_token("bin/agent", Some(child_instance)), None);
         assert_eq!(wrong_instance, None);
         assert_eq!(resolved_via_target, Some(Agent::Cursor));
         assert_eq!(resolved_via_dot, Some(Agent::Cursor));
@@ -1409,13 +1412,18 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).expect("symlink should be created");
 
         let argv0 = link.to_string_lossy().into_owned();
+        let pid = Pid::new(std::process::id()).expect("self");
+        let mut process = foreground_process(pid.get(), "MainThread", &[&argv0]);
+        process.instance = ProcessInstance::current(pid).expect("live self");
+        let stale = ProcessInstance {
+            start_ticks: process.instance.start_ticks.wrapping_add(1),
+            ..process.instance
+        };
+        assert_eq!(agent_from_path_token(&argv0, Some(stale)), None);
+        assert_eq!(agent_from_path_token(&argv0, None), None);
         let job = ForegroundJob {
-            process_group_id: pgid(42),
-            processes: vec![foreground_process(
-                42,
-                "MainThread",
-                &[&argv0, "--use-system-ca", "/tmp/index.js"],
-            )],
+            process_group_id: Pgid::led_by(pid),
+            processes: vec![process],
         };
 
         assert_eq!(
@@ -1586,6 +1594,7 @@ mod tests {
                         && process
                             .argv
                             .as_deref()
+                            .ok()
                             .and_then(|argv| argv.first())
                             .is_some_and(|argv0| argv0 == "codex")
                 }),

@@ -519,6 +519,9 @@ impl Terminal {
 
     /// Collect every queued effect at one boundary. The returned value can be
     /// dropped when the caller intentionally discards all effects.
+    /// Drain each read or timeout batch. A tick and the following write
+    /// share one ordered batch in the pane. Replies and clipboard stores
+    /// accumulate until collected and cannot be coalesced like titles.
     pub fn take_effects(&mut self) -> TerminalEffects {
         self.effects.take()
     }
@@ -536,9 +539,8 @@ impl Terminal {
                 }
             }
             ScanEvent::CellSizeQuery => {
-                // The pitch of the extent the child was told, so its cell
-                // size times its grid matches that extent even when the
-                // extent was clamped.
+                // Mouse coordinates use this same integer pitch. A clamped
+                // extent can have trailing pixels outside the last cell.
                 if let Some(extent) = self.pixel_extent() {
                     let (cell_width, cell_height) = extent.cell_pitch();
                     let reply = format!("\x1b[6;{cell_height};{cell_width}t");

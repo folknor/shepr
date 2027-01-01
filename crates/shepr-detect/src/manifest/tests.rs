@@ -1,6 +1,14 @@
 use super::*;
 use shepr_vt::{Progress, ProgressState};
 
+fn explain_loaded_manifest(
+    agent: Agent,
+    input: DetectionInput<'_>,
+    loaded: &CompiledManifest,
+) -> DetectionExplain {
+    explain_with_manifest(agent, input, Some(loaded))
+}
+
 // Synthetic manifests use the Codex label; behavior tests supply their own rules.
 fn local_manifest(state: &str, contains: &str) -> String {
     format!(
@@ -1304,6 +1312,10 @@ contains = ["overlay-marker"]
                 rule_id: "overlay".into()
             })
         );
+        assert_eq!(result.fallback_reason, None);
+        assert_eq!(result.evaluated_rules[0].id, "activity");
+        assert_eq!(result.evaluated_rules[1].id, "overlay");
+        assert!(result.evaluated_rules.iter().all(|rule| rule.matched));
         assert!(!result.verdict.visible_idle());
         assert!(!result.verdict.visible_blocker());
         assert!(manifests.detect(screen).skip_state_update());

@@ -175,8 +175,7 @@ mod tests {
         let start = Action::Start {
             machine: "desk".into(),
             show: true,
-            profile: None,
-            resolved: None,
+            profile: Default::default(),
             agent: Default::default(),
             project: "project".into(),
             text: "go".into(),

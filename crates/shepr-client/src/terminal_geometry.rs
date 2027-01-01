@@ -462,19 +462,16 @@ mod tests {
         let geometry = bounded_cell_geometry(HostGeometry::new(
             GridSize::clamped(80, 24),
             HostCell::from_host(
-                shepr_protocol::MAX_CELL_SIZE_PX + 1,
-                shepr_protocol::MAX_CELL_SIZE_PX + 2,
+                CellPx::MAX_DIMENSION + 1,
+                CellPx::MAX_DIMENSION + 2,
                 true,
             ),
         ));
         assert_eq!(
             geometry.cell(),
             HostCell::Estimated(
-                CellPx::new(
-                    shepr_protocol::MAX_CELL_SIZE_PX,
-                    shepr_protocol::MAX_CELL_SIZE_PX,
-                )
-                .expect("the bound is a usable cell")
+                CellPx::new(CellPx::MAX_DIMENSION, CellPx::MAX_DIMENSION)
+                    .expect("the bound is a usable cell")
             )
         );
         assert!(!geometry.cell().is_exact());

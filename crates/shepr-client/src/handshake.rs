@@ -97,9 +97,9 @@ fn hello_write_error(error: shepr_protocol::FramingError) -> HandshakeError {
 impl HandshakeError {
     /// Classifies a failed handshake for the endpoint status. The launch's first Local
     /// handshake runs before any supervisor attempt and goes through here too, so both report
-    /// alike. `mismatch_guidance` is the Local endpoint's way out of a build mismatch;
-    /// a configured machine has none here, its bridge reports its own.
-    pub(crate) fn class(self, mismatch_guidance: Option<&str>) -> std::io::Error {
+    /// alike. Only Local has an address for restart guidance. A machine's
+    /// bridge reports its own.
+    pub(crate) fn class(self, local: Option<&shepr_paths::ServerAddress>) -> std::io::Error {
         use shepr_launch::EndpointFailure;
         use shepr_protocol::FramingError;
         let (kind, failure) = match self {
@@ -135,20 +135,19 @@ impl HandshakeError {
                 std::io::ErrorKind::Unsupported,
                 EndpointFailure::incompatible(error.to_string()),
             ),
-            HandshakeError::Preamble(shepr_protocol::preamble::PreambleError::DifferentBuild(
-                peer,
-            )) if mismatch_guidance.is_some() => (
-                std::io::ErrorKind::Unsupported,
-                EndpointFailure::different_build(shepr_launch::guidance::local_handshake_mismatch(
-                    peer.build_id,
-                    mismatch_guidance.unwrap_or_default(),
-                )),
-            ),
             HandshakeError::Preamble(
-                error @ shepr_protocol::preamble::PreambleError::DifferentBuild(_),
+                shepr_protocol::preamble::PreambleError::DifferentBuild(peer),
             ) => (
                 std::io::ErrorKind::Unsupported,
-                EndpointFailure::different_build(error.to_string()),
+                EndpointFailure::different_build(match local {
+                    Some(address) => shepr_launch::guidance::local_handshake_mismatch(
+                        peer.build_id,
+                        &shepr_launch::guidance::build_mismatch_guidance(address),
+                    ),
+                    None => {
+                        shepr_protocol::preamble::PreambleError::DifferentBuild(peer).to_string()
+                    }
+                }),
             ),
             HandshakeError::Preamble(shepr_protocol::preamble::PreambleError::UnexpectedEof)
             | HandshakeError::Protocol(FramingError::UnexpectedEof) => (

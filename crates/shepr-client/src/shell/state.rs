@@ -1,6 +1,6 @@
 //! Client shell state. `TextEditor`, `TypedText` and shell endpoint requests
 //! redact their contents in `Debug`; other types here may carry typed or pasted
-//! text (queued keys and clipboard bytes), so log ids, lengths or kinds instead.
+//! text (such as queued keys), so log ids, lengths or kinds instead.
 
 use crate::shell::ledger::ClientShellEndpointRequest;
 
@@ -22,9 +22,13 @@ use crate::shell::sidebar::agent_sidebar::AgentPanelSort;
 
 /// User-entered text stored in shell state, with redacted debug output.
 #[derive(Clone, Default, PartialEq, Eq)]
-pub(in crate::shell) struct TypedText(String);
+pub(crate) struct TypedText(String);
 
 impl TypedText {
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.0.into_bytes()
+    }
+
     pub(in crate::shell) fn as_str(&self) -> &str {
         &self.0
     }
@@ -94,7 +98,8 @@ pub(crate) enum ClientShellAction {
         boot_id: shepr_protocol::BootId,
         request: Box<ClientShellEndpointRequest>,
     },
-    ClipboardWrite(Vec<u8>),
+    // Keep the selection redacted until the hub hands it to the clipboard writer.
+    ClipboardWrite(TypedText),
     /// Pick an endpoint, and the navigation inside it the pick names.
     ActivateEndpoint(Location),
     /// The operator's Connect on a configured machine with no server: start
@@ -415,12 +420,7 @@ impl ClientShellState {
 
     /// The pane surface size under the client's layout.
     pub(crate) fn surface_size(&self, cols: u16, rows: u16) -> ClientSurfaceSize {
-        let surface = self.layout(cols, rows).pane_surface;
-        ClientSurfaceSize {
-            cols: surface.width.max(1),
-            rows: surface.height.max(1),
-        }
-        .clamped()
+        ClientShellConfig::surface_size(self.layout(cols, rows).pane_surface)
     }
 
     /// The presented surface: what is on screen, possibly held while unpaired. Input
@@ -619,5 +619,16 @@ impl ClientShellState {
     pub(in crate::shell) fn invalidate_pane_surface(&mut self) {
         self.presentation = Presentation::default();
         self.pointer.host_mouse_pixels = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_action_redacts_the_selection() {
+        let action = ClientShellAction::ClipboardWrite("private selection".into());
+        assert_eq!(format!("{action:?}"), "ClipboardWrite(TypedText([redacted]))");
     }
 }

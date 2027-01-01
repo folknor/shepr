@@ -158,9 +158,9 @@ pub(super) const PROC_CHILDREN_READ_BUFFER_BYTES: usize = 4096;
 /// variable sought could lie past the cut.
 pub(super) const PROCESS_ENVIRON_BYTE_LIMIT: usize = 4 * 1024 * 1024;
 
-/// Bytes of one `/proc/<pid>/cmdline` the foreground probe reads. A longer argv
-/// is not returned at all, so one process with a huge command line cannot turn
-/// every detection probe into an unbounded procfs read and allocation.
+/// Bytes of one `/proc/<pid>/cmdline` available to recognition. A single
+/// overflow byte distinguishes complete argv from a bounded prefix. Only
+/// whole arguments inside the limit survive in that prefix.
 pub(super) const PROCESS_CMDLINE_BYTE_LIMIT: usize = 16 * 1024;
 
 pub(super) const METER_CONNECT: Duration = Duration::from_millis(100);

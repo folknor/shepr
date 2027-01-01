@@ -334,7 +334,7 @@ fn highlighted_search_match_copies_after_in_flight_repeat() {
         .actions;
     assert!(matches!(
         &clipboard[..],
-        [ClientShellAction::ClipboardWrite(bytes)] if bytes == b"needle"
+        [ClientShellAction::ClipboardWrite(text)] if text.as_str() == "needle"
     ));
 }
 
@@ -457,10 +457,7 @@ fn shell_targets_unconsumed_input_and_keeps_prefix_local() {
 fn pane_key_release_keeps_the_press_target() {
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&ClientConfig::default()));
     state.set_snapshot(Box::new(snapshot()));
-    state.host_keyboard_mode = shepr_termio::input::HostKeyboardInputMode {
-        reports_event_types: true,
-        reports_all_keys: false,
-    };
+    state.host_keyboard_mode = shepr_termio::input::HostKeyboardInputMode::EventTypes;
 
     let press = state.handle_input_bytes(b"\x1b[99;5u");
     let release = state.handle_input_bytes(b"\x1b[99;5:3u");
@@ -496,10 +493,7 @@ fn text_key_release_follows_its_press_only_while_the_host_reports_all_keys() {
     let press_bytes = b"\x1b[104;1;104u";
     let release_bytes = b"\x1b[104;1:3u";
 
-    state.host_keyboard_mode = shepr_termio::input::HostKeyboardInputMode {
-        reports_event_types: true,
-        reports_all_keys: true,
-    };
+    state.host_keyboard_mode = shepr_termio::input::HostKeyboardInputMode::ReportAll;
     let press = state.handle_input_bytes(press_bytes);
     assert!(matches!(
         &press.requests[..],
@@ -527,10 +521,7 @@ fn text_key_release_follows_its_press_only_while_the_host_reports_all_keys() {
         "the leased release goes to the pane that got the press"
     );
 
-    state.host_keyboard_mode = shepr_termio::input::HostKeyboardInputMode {
-        reports_event_types: true,
-        reports_all_keys: false,
-    };
+    state.host_keyboard_mode = shepr_termio::input::HostKeyboardInputMode::EventTypes;
     let _ = state.handle_input_bytes(press_bytes);
     let release = state.handle_input_bytes(release_bytes);
     assert!(
@@ -553,26 +544,17 @@ fn focus_loss_only_synthesizes_releases_promised_by_the_input_mode() {
         ),
         (
             TerminalKey::new(KeyCode::Enter, KeyModifiers::empty()),
-            shepr_termio::input::HostKeyboardInputMode {
-                reports_event_types: true,
-                reports_all_keys: false,
-            },
+            shepr_termio::input::HostKeyboardInputMode::EventTypes,
             false,
         ),
         (
             TerminalKey::new(KeyCode::Left, KeyModifiers::empty()),
-            shepr_termio::input::HostKeyboardInputMode {
-                reports_event_types: true,
-                reports_all_keys: false,
-            },
+            shepr_termio::input::HostKeyboardInputMode::EventTypes,
             true,
         ),
         (
             TerminalKey::new(KeyCode::Enter, KeyModifiers::empty()),
-            shepr_termio::input::HostKeyboardInputMode {
-                reports_event_types: true,
-                reports_all_keys: true,
-            },
+            shepr_termio::input::HostKeyboardInputMode::ReportAll,
             true,
         ),
     ];
@@ -624,10 +606,7 @@ fn queued_keys_use_their_captured_mode_after_report_all_changes() {
     state.set_snapshot(Box::new(snapshot()));
     // The loop may have since enabled report-all, but these bytes were read
     // before that mode write and carry the earlier event-types-only snapshot.
-    state.host_keyboard_mode = shepr_termio::input::HostKeyboardInputMode {
-        reports_event_types: true,
-        reports_all_keys: true,
-    };
+    state.host_keyboard_mode = shepr_termio::input::HostKeyboardInputMode::ReportAll;
     let press = state.handle_host_input(
         vec![crate::events::ParsedHostInput {
             event: RawInputEvent::Key(
@@ -635,10 +614,7 @@ fn queued_keys_use_their_captured_mode_after_report_all_changes() {
                     .with_generated_text(Some("h".to_owned())),
             ),
             pixel_mouse: None,
-            keyboard_mode: shepr_termio::input::HostKeyboardInputMode {
-                reports_event_types: true,
-                reports_all_keys: false,
-            },
+            keyboard_mode: shepr_termio::input::HostKeyboardInputMode::EventTypes,
         }],
         std::time::Instant::now(),
     );

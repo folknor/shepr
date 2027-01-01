@@ -14,6 +14,7 @@ use shepr_term::key::TerminalKey;
 use shepr_term::scroll::ListScroll;
 use shepr_termio::input::fixed_keys::{FixedKey, KeyBinding, ModifierMatch, command_for};
 use shepr_termio::text_editor::TextEditor;
+use std::sync::Arc;
 
 use super::widgets::{button, panel, panel_inner, popup};
 use super::{HelpView, OverlayContext, OverlayEffect, OverlayPaint, OverlayScroll, text_editor};
@@ -180,8 +181,18 @@ fn help_lines(keybinds: &LiveKeybindConfig, query: &str, palette: &Palette) -> V
     lines
 }
 
+/// GPUI scrolls its own list. The shell only asks it to reveal an item
+/// among the filtered matches. IDs index the immutable launch roster.
+#[derive(Debug)]
+pub(in crate::shell) struct WindowHelp {
+    pub(in crate::shell) rows: Arc<[(String, String)]>,
+    pub(in crate::shell) matches: Vec<usize>,
+    pub(in crate::shell) selected: usize,
+}
+
 #[derive(Debug, Default)]
 pub(in crate::shell) struct HelpOverlay {
+    pub(in crate::shell) window: Option<WindowHelp>,
     query: TextEditor,
     search_focused: bool,
     /// Written back by `Overlay::commit_scroll` with the scroll a frame resolved.
@@ -191,12 +202,44 @@ pub(in crate::shell) struct HelpOverlay {
 }
 
 impl HelpOverlay {
+    pub(in crate::shell) fn new(rows: Option<Arc<[(String, String)]>>) -> Self {
+        Self {
+            window: rows.map(|rows| WindowHelp {
+                matches: (0..rows.len()).collect(),
+                selected: 0,
+                rows,
+            }),
+            ..Self::default()
+        }
+    }
+
+    fn refilter(&mut self) {
+        self.scroll = 0;
+        if let Some(window) = &mut self.window {
+            let query = self.query.as_str().to_lowercase();
+            window.selected = 0;
+            window.matches.clear();
+            for (id, (label, keys)) in window.rows.iter().enumerate() {
+                if query.is_empty()
+                    || label.to_lowercase().contains(&query)
+                    || keys.to_lowercase().contains(&query)
+                {
+                    window.matches.push(id);
+                }
+            }
+        }
+    }
+
     /// Lays Help out and resolves its scroll: the stored scroll clamped to the drawn range.
     pub(super) fn layout(
         &self,
         screen: Rect,
         ctx: &OverlayContext<'_>,
     ) -> Option<(HelpView, OverlayScroll)> {
+        // A native panel has no wrapped terminal lines or scroll to commit.
+        if self.window.is_some() {
+            return None;
+        }
         let q = popup(screen, MAX_HELP_OVERLAY_WIDTH, MAX_HELP_OVERLAY_HEIGHT)?;
         let i = panel_inner(q)?;
         if i.width < MIN_HELP_OVERLAY_INNER_WIDTH || i.height < MIN_HELP_OVERLAY_INNER_HEIGHT {
@@ -334,9 +377,16 @@ impl HelpOverlay {
         }
     }
 
-    /// Scrolls by `delta` rows, clamped to the drawn range when a Help view is on screen. Without
-    /// one the value stays unclamped, and the next resolution clamps it.
+    /// Native movement counts matches. Terminal movement counts wrapped lines
+    /// and defers clamping to the next frame if no terminal view fits.
     fn scroll_by(&mut self, delta: isize, view: Option<&HelpView>) {
+        if let Some(window) = &mut self.window {
+            window.selected = window
+                .selected
+                .saturating_add_signed(delta)
+                .min(window.matches.len().saturating_sub(1));
+            return;
+        }
         let next = self.scroll.saturating_add_signed(delta);
         self.scroll = view.map_or(next, |view| next.min(view.scroll.max_start()));
     }
@@ -353,7 +403,7 @@ impl HelpOverlay {
                 }
                 if edit.is_handled() {
                     if edit.changed() {
-                        self.scroll = 0;
+                        self.refilter();
                     }
                     return OverlayEffect::Changed;
                 }
@@ -362,7 +412,7 @@ impl HelpOverlay {
                 Some(HelpCommand::Back) => {
                     self.search_focused = false;
                     self.query.clear();
-                    self.scroll = 0;
+                    self.refilter();
                 }
                 Some(HelpCommand::Close) => return OverlayEffect::Close,
                 Some(HelpCommand::ScrollUp) => self.scroll_by(-1, view),
@@ -381,11 +431,13 @@ impl HelpOverlay {
         }
         match help_command_for_main(key) {
             Some(HelpCommand::Close) => return OverlayEffect::Close,
-            Some(HelpCommand::Top) => self.scroll = 0,
-            // Without a drawn Help there is no range to scroll to; the next resolution clamps
-            // whatever is stored.
+            Some(HelpCommand::Top) => self.refilter(),
             Some(HelpCommand::Bottom) => {
-                self.scroll = view.map_or(usize::MAX, |view| view.scroll.max_start());
+                if let Some(window) = &mut self.window {
+                    window.selected = window.matches.len().saturating_sub(1);
+                } else {
+                    self.scroll = view.map_or(usize::MAX, |view| view.scroll.max_start());
+                }
             }
             Some(HelpCommand::ScrollUp) => self.scroll_by(-1, view),
             Some(HelpCommand::ScrollDown) => self.scroll_by(1, view),
@@ -393,7 +445,7 @@ impl HelpOverlay {
             Some(HelpCommand::PageDown) => self.scroll_by(8, view),
             Some(HelpCommand::Search) => {
                 self.search_focused = true;
-                self.scroll = 0;
+                self.refilter();
             }
             Some(HelpCommand::Back | HelpCommand::Edit) | None => {}
         }
@@ -404,6 +456,10 @@ impl HelpOverlay {
     /// outside the popup, which closes. A press while a drag is recorded means its release was
     /// lost, so the drag is dropped first, the way the shell settles a chrome drag.
     pub(super) fn on_mouse(&mut self, mouse: MouseEvent, view: Option<&HelpView>) -> OverlayEffect {
+        if self.window.is_some() {
+            // GPUI owns wheel scrolling and outside clicks on the native panel.
+            return OverlayEffect::Unchanged;
+        }
         let point = (mouse.column, mouse.row);
         match mouse.kind {
             MouseEventKind::ScrollUp => {
@@ -443,7 +499,7 @@ impl HelpOverlay {
                     if self.search_focused {
                         self.search_focused = false;
                         self.query.clear();
-                        self.scroll = 0;
+                        self.refilter();
                         OverlayEffect::Changed
                     } else {
                         OverlayEffect::Close
@@ -487,7 +543,7 @@ impl HelpOverlay {
             return false;
         }
         if self.query.insert(text) {
-            self.scroll = 0;
+            self.refilter();
         }
         true
     }
@@ -514,6 +570,7 @@ impl HelpOverlay {
         self.search_focused
     }
 
+    #[cfg(test)]
     pub(in crate::shell) fn scroll(&self) -> usize {
         self.scroll
     }

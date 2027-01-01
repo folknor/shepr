@@ -22,9 +22,9 @@ pub use encode::{KeyEncodeModes, KeyEncoding, KeyboardProtocol, encode_terminal_
 pub struct TerminalKey {
     pub code: KeyCode,
     pub modifiers: KeyModifiers,
-    pub kind: KeyEventKind,
+    kind: KeyEventKind,
     pub shifted_codepoint: Option<char>,
-    pub generated_text: Option<String>,
+    generated_text: Option<String>,
 }
 
 impl TerminalKey {
@@ -35,6 +35,33 @@ impl TerminalKey {
             kind: KeyEventKind::Press,
             shifted_codepoint: None,
             generated_text: None,
+        }
+    }
+
+    // Kind and text change only through the builders so a release can
+    // never carry a commit, whichever order the decoder supplies them in.
+    pub fn kind(&self) -> KeyEventKind {
+        self.kind
+    }
+
+    pub fn generated_text(&self) -> Option<&str> {
+        self.generated_text.as_deref()
+    }
+
+    pub fn generated_text_capacity(&self) -> usize {
+        self.generated_text.as_ref().map_or(0, String::capacity)
+    }
+
+    pub fn into_generated_text(self) -> Option<String> {
+        self.generated_text
+    }
+
+    /// Retain a future release without cloning the press's text.
+    pub fn release(&self) -> Self {
+        Self {
+            kind: KeyEventKind::Release,
+            generated_text: None,
+            ..*self
         }
     }
 

@@ -814,16 +814,24 @@ impl ClientShellState {
                 return;
             }
         }
-        if self.notices.visible().is_some()
-            && mouse.kind == MouseEventKind::Down(MouseButton::Left)
-            && crate::shell::input::hit_test::contains(
-                self.presentation.shown().notification_toast(),
-                point,
-            )
-        {
-            self.notices.advance();
-            outcome.repaint = true;
-            return;
+        // Consume the hit even if the next write failed and the card
+        // under the pointer has already been replaced in memory.
+        if let Some((revision, rect)) = self.presentation.shown().notice_at(point) {
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    outcome.repaint |= self.notices.dismiss_if_current(revision);
+                    return;
+                }
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                    outcome.repaint |= self.notices.scroll(
+                        revision,
+                        rect,
+                        mouse.kind == MouseEventKind::ScrollDown,
+                    );
+                    return;
+                }
+                _ => {}
+            }
         }
         if mouse.kind == MouseEventKind::Drag(MouseButton::Left) {
             match self.pointer.chrome_drag.as_ref() {

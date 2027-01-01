@@ -548,10 +548,12 @@ impl HostModes {
     /// writes and is ignored when the query did not confirm Kitty support.
     pub(super) fn keyboard_input_mode(&self) -> shepr_termio::input::HostKeyboardInputMode {
         let state = self.state();
-        shepr_termio::input::HostKeyboardInputMode {
-            reports_event_types: state.keyboard_event_types_confirmed,
-            reports_all_keys: state.keyboard_event_types_confirmed
-                && state.keyboard.reports_all_keys(),
+        if !state.keyboard_event_types_confirmed {
+            shepr_termio::input::HostKeyboardInputMode::Legacy
+        } else if state.keyboard.reports_all_keys() {
+            shepr_termio::input::HostKeyboardInputMode::ReportAll
+        } else {
+            shepr_termio::input::HostKeyboardInputMode::EventTypes
         }
     }
 
@@ -975,10 +977,7 @@ mod tests {
         modes.set_keyboard_event_types_confirmed(true);
         assert_eq!(
             modes.keyboard_input_mode(),
-            shepr_termio::input::HostKeyboardInputMode {
-                reports_event_types: true,
-                reports_all_keys: false,
-            }
+            shepr_termio::input::HostKeyboardInputMode::EventTypes
         );
 
         let mut output = Vec::new();
@@ -988,10 +987,13 @@ mod tests {
             .expect("mode write");
         assert_eq!(
             modes.keyboard_input_mode(),
-            shepr_termio::input::HostKeyboardInputMode {
-                reports_event_types: true,
-                reports_all_keys: true,
-            }
+            shepr_termio::input::HostKeyboardInputMode::ReportAll
+        );
+
+        modes.set_keyboard_event_types_confirmed(false);
+        assert_eq!(
+            modes.keyboard_input_mode(),
+            shepr_termio::input::HostKeyboardInputMode::Legacy
         );
     }
 

@@ -44,6 +44,24 @@ pub(crate) const LOCAL: &[(W, &str, bool)] = &[
     (W::Microphone, "Choose microphone", true),
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Interrupt {
+    Focused,
+    Master,
+    Agent,
+}
+
+impl Interrupt {
+    pub(crate) fn from_key(key: W) -> Option<Self> {
+        match key {
+            W::Interrupt => Some(Self::Focused),
+            W::InterruptMaster => Some(Self::Master),
+            W::InterruptAgent => Some(Self::Agent),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) fn master_command(name: W) -> bool {
     matches!(
         name,
@@ -92,12 +110,13 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if let Some(selector) = Interrupt::from_key(name) {
+            self.interrupt_work(selector, cx);
+            return;
+        }
         match name {
             W::Commands if self.display.destination().is_none_or(|d| d.terminal) => {
                 self.open_commands(cx);
-            }
-            W::Interrupt | W::InterruptMaster | W::InterruptAgent => {
-                self.interrupt_work(name.name(), cx);
             }
             W::Master => self.show_master(!self.master.open, cx),
             W::Picture => self.save_picture(window, cx),
