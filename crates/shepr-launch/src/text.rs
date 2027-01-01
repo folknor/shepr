@@ -5,6 +5,20 @@ use std::fmt;
 pub struct RemoteText(String);
 
 impl RemoteText {
+    /// A path or version occupies one field. Keep printable Unicode, but
+    /// never show an altered path as if it were the actual name.
+    pub fn single_line(value: &str) -> Self {
+        if value.is_empty()
+            || value
+                .chars()
+                .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+        {
+            Self("unknown".into())
+        } else {
+            Self(value.to_owned())
+        }
+    }
+
     /// Accepts text from a remote command or another untrusted diagnostic source.
     /// Newlines and tabs stay readable, carriage returns are dropped, and other
     /// control characters become `?` so they cannot start terminal sequences.

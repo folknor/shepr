@@ -6,8 +6,8 @@ pub use master::{Limit, limit, master_accounts};
 use shepr_protocol::usage::{CodexReset, Health, Provider, Reading, Scope, Window};
 pub use summary::{Figure, Report, Standing, explanation, login_problem, report};
 
-pub const RESET_SOURCE: &str = "codex-resets.com";
 pub const CODEX_RESETS_URL: &str = "https://codex-resets.com";
+pub const RESET_SOURCE: &str = CODEX_RESETS_URL.split_at("https://".len()).1;
 
 pub(crate) fn countdown(minutes: u64) -> String {
     match minutes {
@@ -239,6 +239,13 @@ pub fn scope_label(scope: Scope) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_link_matches_the_documented_origin() {
+        let link = format!("[Codex Resets]({CODEX_RESETS_URL})");
+        assert!(include_str!("../../../docs/layout.md").contains(&link));
+        assert_eq!(CODEX_RESETS_URL, format!("https://{RESET_SOURCE}"));
+    }
 
     #[test]
     fn codex_reset_never_claims_a_refill_when_the_countdown_ends() {

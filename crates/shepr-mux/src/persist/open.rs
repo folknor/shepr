@@ -193,7 +193,7 @@ fn open_and_summarize(
 
     let opened = OpenedSession {
         workspaces: WorkspaceSet::restored(workspace_ids, workspaces, active),
-        terminal_runtimes: PaneRuntimeRegistry::from(terminal_runtimes),
+        terminal_runtimes,
         host_theme: host_theme.unwrap_or_default(),
         persister,
         restore_notice,

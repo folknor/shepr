@@ -37,7 +37,7 @@ fn plain_page_keys_host_scroll_for_shell_like_decckm_with_bracketed_paste() {
 fn text_cell(text: &str) -> OwnedTextCell {
     OwnedTextCell {
         wide: shepr_vt::CellWide::Narrow,
-        graphemes: text.chars().map(u32::from).collect(),
+        graphemes: text.chars().collect(),
     }
 }
 
@@ -124,7 +124,7 @@ fn wide_text_cells(text: &str) -> [OwnedTextCell; 2] {
     [
         OwnedTextCell {
             wide: shepr_vt::CellWide::Wide,
-            graphemes: text.chars().map(u32::from).collect(),
+            graphemes: text.chars().collect(),
         },
         OwnedTextCell {
             wide: shepr_vt::CellWide::SpacerTail,
@@ -508,6 +508,46 @@ fn retained_text_big_word_motions_cross_rows_and_blank_lines() {
             row: AbsRow(2),
             col: 2
         })
+    );
+}
+
+#[test]
+fn live_readers_share_a_wide_wrap_but_keep_their_own_boundaries() {
+    let mut terminal = shepr_vt::Terminal::new(
+        shepr_core::geometry::PaneGeometry::cells_only(5, 3),
+        shepr_core::scrollback::ScrollbackBudget::new(0),
+    );
+    terminal.write("abcd\u{754c}xyz".as_bytes());
+    let mut line = String::new();
+    terminal_screen_row_into(&terminal, ScreenRow(0), &mut String::new(), &mut line);
+    assert_eq!(line, "abcd");
+    assert_eq!(
+        terminal
+            .selection_text(Point::new(ScreenRow(0), 3), Point::new(ScreenRow(1), 1))
+            .expect("retained selection"),
+        "d\u{754c}"
+    );
+
+    let generation = terminal.screen_generation();
+    let pane = PaneTerminal::new(terminal);
+    let start = Point::new(AbsRow(0), 0);
+    let request = terminal_text_search(
+        "d\u{754c}",
+        true,
+        TerminalSearchDirection::Forward,
+        start,
+        None,
+        1,
+    );
+    let (window, _) = pane
+        .search_text_window(generation, request)
+        .expect("live rows");
+    assert_eq!(window.total, 1);
+    assert_eq!(window.matches[0].start, Point::new(AbsRow(0), 3));
+    assert_eq!(window.matches[0].end, Point::new(AbsRow(1), 1));
+    assert_eq!(
+        pane.word_motion_target(start, TerminalWordMotion::NextEnd),
+        Some(Point::new(AbsRow(1), 4))
     );
 }
 

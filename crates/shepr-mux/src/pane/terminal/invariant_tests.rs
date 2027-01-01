@@ -109,7 +109,7 @@ impl Harness {
         let terminal = &core.terminal;
         let last_row = terminal.total_rows().saturating_sub(1);
         terminal
-            .read_text_screen(
+            .selection_text(
                 Point::new(ScreenRow(0), 0),
                 Point::new(ScreenRow(last_row), terminal.cols().saturating_sub(1)),
             )

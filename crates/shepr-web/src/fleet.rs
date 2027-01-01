@@ -6,7 +6,7 @@ use shepr_client::{WindowSession, WindowTarget};
 use shepr_protocol::{
     ClientKeyCode as Key, ClientKeyKind, ClientPaneInputEvent as Input, ContentRevision,
     MAX_INPUT_PAYLOAD, PublicPaneId, WireModifiers,
-    command::{CommandKind, Observation, ObserverAction, ObserverRequest},
+    command::{CommandKind, FollowEvidence, Observation, ObserverAction, ObserverRequest},
     names,
 };
 use std::sync::Arc;
@@ -14,13 +14,22 @@ use tokio::{sync::mpsc, time::Instant};
 
 use crate::limits::READ as READ_LIMIT;
 
+/// A held first frame leaves the original evidence in place. Only a text
+/// reply can bind the revision and enable takeover.
+enum Cursor {
+    Open,
+    Follow(FollowEvidence),
+    Pinned {
+        runtime: u64,
+        revision: ContentRevision,
+    },
+}
+
 struct View {
     id: u64,
     target: WindowTarget,
     pane: PublicPaneId,
-    runtime: Option<u64>,
-    evidence: Option<ObserverAction>,
-    revision: Option<ContentRevision>,
+    cursor: Cursor,
     control: bool,
     intent: u64,
     read: Option<(u64, Instant)>,
@@ -59,18 +68,16 @@ fn open(session: &WindowSession, msg: &Value) -> Option<View> {
     {
         return None;
     }
-    let evidence = if msg["link"].is_null() {
-        None
+    let cursor = if msg["link"].is_null() {
+        Cursor::Open
     } else {
-        Some(link(&msg["link"], target.boot_id())?)
+        Cursor::Follow(link(&msg["link"], target.boot_id())?)
     };
     Some(View {
         id: msg["view"].as_u64()?,
         target,
         pane,
-        evidence,
-        runtime: None,
-        revision: None,
+        cursor,
         control: false,
         intent: 0,
         read: None,
@@ -78,21 +85,20 @@ fn open(session: &WindowSession, msg: &Value) -> Option<View> {
     })
 }
 
-fn link(evidence: &Value, boot: &str) -> Option<ObserverAction> {
+fn link(evidence: &Value, boot: &str) -> Option<FollowEvidence> {
     if let Some(expected) = evidence.get("boot_id") {
-        if expected != boot {
+        if expected != boot || evidence.get("submission").is_some() {
             return None;
         }
-        Some(ObserverAction::Follow {
+        Some(FollowEvidence::Existing {
+            boot: boot.to_owned(),
             origin: serde_json::from_value(evidence["origin"].clone()).ok()?,
-            agent: Some(serde_json::from_value(evidence["agent"].clone()).ok()?),
+            agent: serde_json::from_value(evidence["agent"].clone()).ok()?,
         })
+    } else if evidence.get("agent").is_some() || evidence.get("origin").is_some() {
+        None
     } else {
-        let origin = evidence["submission"].as_str()?.to_owned();
-        (!origin.is_empty()).then_some(ObserverAction::Follow {
-            origin: Some(origin),
-            agent: None,
-        })
+        FollowEvidence::start(evidence["submission"].as_str()?)
     }
 }
 
@@ -105,13 +111,29 @@ impl View {
         })
     }
 
-    fn send(&self, session: &mut WindowSession, id: u64, action: ObserverAction) -> bool {
+    fn send(&self, session: &mut WindowSession, id: u64, input: Option<Input>) -> bool {
+        let (runtime, action) = match (&self.cursor, input) {
+            (Cursor::Pinned { runtime, .. }, Some(event)) => {
+                (Some(*runtime), ObserverAction::Input(event))
+            }
+            (_, Some(_)) => return false,
+            (Cursor::Open, None) => (None, ObserverAction::Read(None)),
+            (Cursor::Follow(evidence), None) => {
+                let Some(action) = evidence.action(self.target.boot_id()) else {
+                    return false;
+                };
+                (None, action)
+            }
+            (Cursor::Pinned { runtime, revision }, None) => {
+                (Some(*runtime), ObserverAction::Read(Some(*revision)))
+            }
+        };
         session.observe(
             &self.target,
             ObserverRequest {
                 id,
                 pane_id: self.pane,
-                runtime: self.runtime,
+                runtime,
                 action,
             },
         )
@@ -127,9 +149,7 @@ impl View {
                     revision,
                     text,
                 }) => {
-                    self.evidence = None;
-                    self.runtime = Some(runtime);
-                    self.revision = Some(revision);
+                    self.cursor = Cursor::Pinned { runtime, revision };
                     Some(
                         json!({"type":"fleet","op":"text","runtime":runtime.to_string(),"view":view,"text":text}),
                     )
@@ -377,7 +397,7 @@ impl Browser {
         let v = self
             .view
             .as_mut()
-            .filter(|v| v.id == id && v.live(session) && v.runtime.is_some())?;
+            .filter(|v| v.id == id && v.live(session) && matches!(v.cursor, Cursor::Pinned { .. }))?;
         if op == "take" {
             let intent = msg["intent"].as_u64().filter(|n| *n > v.intent)?;
             v.intent = intent;
@@ -393,7 +413,7 @@ impl Browser {
         if v.control
             && v.pending.len() < crate::limits::PANE_INPUTS
             && let Some(event) = input(msg)
-            && v.send(session, self.sequence, ObserverAction::Input(event))
+            && v.send(session, self.sequence, Some(event))
         {
             v.pending.push((self.sequence, input_id));
             return None;
@@ -410,16 +430,7 @@ impl Browser {
             self.close(session);
             return Some(error(id, "Pane read unanswered. Open it again."));
         }
-        if !v.live(session)
-            || (v.read.is_none()
-                && !v.send(
-                    session,
-                    self.sequence,
-                    v.evidence
-                        .clone()
-                        .unwrap_or(ObserverAction::Read(v.revision)),
-                ))
-        {
+        if !v.live(session) || (v.read.is_none() && !v.send(session, self.sequence, None)) {
             let id = v.id;
             self.close(session);
             return Some(error(id, "Pane disconnected. Open it again."));
@@ -569,6 +580,8 @@ mod tests {
         let previous = json!({"agent":"claude","boot_id":"old","origin":null});
         assert!(link(&previous, "new").is_none());
         assert!(link(&previous, "old").is_some());
+        let mixed = json!({"submission":"start","agent":"claude"});
+        assert!(link(&mixed, "new").is_none());
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use std::io;
 
 use shepr_launch::RemoteFailureClass;
-use shepr_launch::local_server::{self, BuildCheck, LaunchError, SERVER_READY_TIMEOUT};
+use shepr_launch::local_server::{self, BuildCheck, SERVER_READY_TIMEOUT};
 use shepr_launch::status::{RuntimeStatus, ServerPresence};
 
 use crate::relay::{RemoteBridgeOutcome, answer_remote_bridge, forward_remote_bridge_stdio};
@@ -124,8 +124,11 @@ fn run_remote_client_bridge_with_answer(
 /// classification record.
 fn attached_server_status(paths: &shepr_paths::AppPaths) -> io::Result<RuntimeStatus> {
     let presence = local_server::server_presence(paths).map_err(|error| {
-        let error = LaunchError::Io(error);
-        classified_bridge_failure(error.remote_failure_class(), error.kind(), &error)
+        classified_bridge_failure(
+            RemoteFailureClass::launch_io(error.kind()),
+            error.kind(),
+            &error,
+        )
     })?;
     let socket = paths.server_address().socket().display();
     match presence {

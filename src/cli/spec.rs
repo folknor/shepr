@@ -40,11 +40,6 @@ pub(super) fn command() -> Command {
         .subcommand(drive_command())
         .subcommand(man_command())
         .subcommand(
-            Command::new(COMMAND_CLIENT)
-                .hide(true)
-                .about("Connect to a running server"),
-        )
-        .subcommand(
             Command::new(COMMAND_REMOTE_CLIENT_BRIDGE)
                 .hide(true)
                 .about("Relay a remote client connection over stdio")
@@ -600,7 +595,7 @@ mod tests {
         let spec = super::command();
         let mut paths = Vec::new();
         collect_leaf_subcommand_paths(&spec, &mut Vec::new(), &mut paths);
-        let launch_only = ["client", "remote-client-bridge", "remote-wait-for-server"];
+        let launch_only = ["remote-client-bridge", "remote-wait-for-server"];
         let mut classified = 0;
 
         for path in paths {
@@ -646,22 +641,22 @@ mod tests {
     #[test]
     fn spec_has_only_the_kept_command_groups() {
         let cmd = super::command();
+        // Only the SSH client launches hidden top-level commands.
         let mut names = cmd
             .get_subcommands()
-            .map(Command::get_name)
+            .map(|command| (command.get_name(), command.is_hide_set()))
             .collect::<Vec<_>>();
         names.sort_unstable();
         assert_eq!(
             names,
             [
-                "client",
-                "detect",
-                "drive",
-                "man",
-                "remote-client-bridge",
-                "remote-wait-for-server",
-                "status",
-                "stop",
+                ("detect", false),
+                ("drive", false),
+                ("man", false),
+                ("remote-client-bridge", true),
+                ("remote-wait-for-server", true),
+                ("status", false),
+                ("stop", false),
             ]
         );
     }

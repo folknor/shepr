@@ -2,61 +2,51 @@
 
 use crate::seq;
 
-/// A DEC private mode supported by the terminal adapter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-// The discriminant indexes the corresponding entry in the emulator's mode table.
-#[repr(usize)]
-pub enum DecMode {
-    ApplicationCursorKeys,
-    ColumnMode,
-    Origin,
-    LineWrap,
-    X10Mouse,
-    CursorBlink,
-    ShowCursor,
-    MousePressRelease,
-    MouseButtonMotion,
-    MouseAnyMotion,
-    FocusEvents,
-    MouseUtf8,
-    MouseSgr,
-    MouseAlternateScroll,
-    MouseSgrPixels,
-    UrgencyHints,
-    AlternateScreen,
-    BracketedPaste,
-    SynchronizedOutput,
-    ColorSchemeReport,
-    InBandResize,
+macro_rules! dec_modes {
+    ($($mode:ident => $number:literal,)*) => {
+        /// A DEC private mode supported by the terminal adapter.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[repr(usize)]
+        pub enum DecMode {
+            $($mode,)*
+        }
+
+        impl DecMode {
+            /// In discriminant order, for checking the emulator's indexed table.
+            pub const ALL: &'static [Self] = &[$(Self::$mode,)*];
+
+            /// The DEC private mode number used in escape sequences.
+            pub const fn number(self) -> u16 {
+                match self {
+                    $(Self::$mode => $number,)*
+                }
+            }
+        }
+    };
 }
 
-impl DecMode {
-    /// The DEC private mode number used in escape sequences.
-    pub const fn number(self) -> u16 {
-        match self {
-            Self::ApplicationCursorKeys => 1,
-            Self::ColumnMode => 3,
-            Self::Origin => 6,
-            Self::LineWrap => 7,
-            Self::X10Mouse => 9,
-            Self::CursorBlink => 12,
-            Self::ShowCursor => 25,
-            Self::MousePressRelease => 1000,
-            Self::MouseButtonMotion => 1002,
-            Self::MouseAnyMotion => 1003,
-            Self::FocusEvents => 1004,
-            Self::MouseUtf8 => 1005,
-            Self::MouseSgr => 1006,
-            Self::MouseAlternateScroll => 1007,
-            Self::MouseSgrPixels => 1016,
-            Self::UrgencyHints => 1042,
-            Self::AlternateScreen => 1049,
-            Self::BracketedPaste => 2004,
-            Self::SynchronizedOutput => 2026,
-            Self::ColorSchemeReport => 2031,
-            Self::InBandResize => 2048,
-        }
-    }
+dec_modes! {
+    ApplicationCursorKeys => 1,
+    ColumnMode => 3,
+    Origin => 6,
+    LineWrap => 7,
+    X10Mouse => 9,
+    CursorBlink => 12,
+    ShowCursor => 25,
+    MousePressRelease => 1000,
+    MouseButtonMotion => 1002,
+    MouseAnyMotion => 1003,
+    FocusEvents => 1004,
+    MouseUtf8 => 1005,
+    MouseSgr => 1006,
+    MouseAlternateScroll => 1007,
+    MouseSgrPixels => 1016,
+    UrgencyHints => 1042,
+    AlternateScreen => 1049,
+    BracketedPaste => 2004,
+    SynchronizedOutput => 2026,
+    ColorSchemeReport => 2031,
+    InBandResize => 2048,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

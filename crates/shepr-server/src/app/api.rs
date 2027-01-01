@@ -78,15 +78,13 @@ impl App {
         (result, !self.state.shell_projection_is_current(before))
     }
 
-    /// `start_geometry` sizes the workspace a drive start creates.
     pub(crate) fn handle_api_request_with_render(
         &mut self,
         request: shepr_api::schema::AppRequest,
-        start_geometry: super::SpawnGeometry,
         evidence: Option<&crate::claude::ReportProof>,
     ) -> Outcome {
         let (response, view_changed) = self.observe_projection_change(|app| {
-            app.handle_api_request_after_internal_events_drained(request, start_geometry, evidence)
+            app.handle_api_request_after_internal_events_drained(request, evidence)
         });
         Outcome {
             response,
@@ -97,7 +95,6 @@ impl App {
     fn handle_api_request_after_internal_events_drained(
         &mut self,
         request: shepr_api::schema::AppRequest,
-        start_geometry: super::SpawnGeometry,
         evidence: Option<&crate::claude::ReportProof>,
     ) -> ApiResult {
         use shepr_api::schema::AppMethod;
@@ -108,12 +105,16 @@ impl App {
             AppMethod::PaneClaudeLimits(params) => {
                 self.handle_claude_limits(params, evidence, login)
             }
-            AppMethod::Master(_) => Err(shepr_api::error::ApiError::new(
-                shepr_api::error::ApiErrorCode::ServerUnavailable,
-                "master requires the headless dispatcher",
-            )),
+            // Both need loop-owned preparation. In particular, the app cannot
+            // interpret a missing lookup result as a request for defaults.
+            AppMethod::Master(_) | AppMethod::DriveStart(_) => Err(
+                shepr_api::error::ApiError::new(
+                    shepr_api::error::ApiErrorCode::ServerUnavailable,
+                    "request requires the headless dispatcher",
+                )
+                .refused(),
+            ),
             AppMethod::DriveList(_) => Ok(self.drive_list()),
-            AppMethod::DriveStart(params) => self.drive_start(params, None, start_geometry),
             AppMethod::DrivePrompt(params) => self.drive_prompt(&params),
             AppMethod::DriveRead(target) => self.drive_read(&target.pane_id),
             AppMethod::DriveObserve(report) => self.drive_observe(report, evidence),
@@ -259,11 +260,7 @@ impl App {
         let id = request.id.clone();
         shepr_api::error::encode_result(
             id,
-            self.handle_api_request_after_internal_events_drained(
-                request,
-                self.headless_spawn_geometry(),
-                None,
-            ),
+            self.handle_api_request_after_internal_events_drained(request, None),
         )
     }
 

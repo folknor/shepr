@@ -1,4 +1,4 @@
-use shepr_core::env::{EnvVar, SHARED_APP_DIR_NAME};
+use shepr_core::env::{EnvVar, SHARED_APP_DIR_NAME, SHEPR_ENV_IN_PANE};
 
 include!(concat!(env!("OUT_DIR"), "/build_profile.rs"));
 
@@ -46,11 +46,9 @@ impl BuildProfile {
     }
 
     fn from_marker(value: &str) -> Option<Self> {
-        match value {
-            "release" => Some(Self::Release),
-            "dev" => Some(Self::Dev),
-            _ => None,
-        }
+        [Self::Release, Self::Dev]
+            .into_iter()
+            .find(|profile| profile.marker() == value)
     }
 
     /// The directory name this profile uses under the XDG runtime directory
@@ -61,15 +59,6 @@ impl BuildProfile {
             Self::Dev => "shepr-dev",
         }
     }
-}
-
-/// Whether this process runs in a pane of a server of its own build profile,
-/// by the same marker rule that refuses the TUI there. An unreadable or
-/// unknown marker reads as not such a pane; path resolution reports it.
-pub fn in_own_profile_pane() -> bool {
-    let mut problems = Vec::new();
-    let marker = PaneMarker::read(&mut problems);
-    problems.is_empty() && marker.owner(BuildProfile::current()) == PaneOwner::SameProfile
 }
 
 /// The relationship between this process and the server named by its pane
@@ -86,24 +75,36 @@ pub(crate) enum PaneOwner {
 /// guides socket selection when a script sets the marker without `SHEPR_ENV`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PaneMarker {
-    pub(crate) in_pane: bool,
+    in_pane: bool,
     pub(crate) owner_profile: Option<BuildProfile>,
 }
 
 impl PaneMarker {
-    pub(crate) fn read(problems: &mut Vec<String>) -> Self {
+    pub(crate) fn read() -> Result<Self, crate::PathsError> {
+        let mut problems = Vec::new();
         let in_pane = match shepr_core::env::read_text(EnvVar::SheprEnv) {
-            Ok(value) => value.as_deref() == Some(shepr_core::env::SHEPR_ENV_IN_PANE),
+            Ok(None) => false,
+            Ok(Some(value)) if value == SHEPR_ENV_IN_PANE => true,
+            Ok(Some(_)) => {
+                problems.push(format!(
+                    "{} must be `{SHEPR_ENV_IN_PANE}` or unset",
+                    EnvVar::SheprEnv
+                ));
+                false
+            }
             Err(error) => {
                 problems.push(error.to_string());
                 false
             }
         };
-        let owner_profile = Self::read_profile(problems);
-        Self {
+        let owner_profile = Self::read_profile(&mut problems);
+        if !problems.is_empty() {
+            return Err(crate::PathsError::new(problems));
+        }
+        Ok(Self {
             in_pane,
             owner_profile,
-        }
+        })
     }
 
     pub(crate) fn read_profile(problems: &mut Vec<String>) -> Option<BuildProfile> {
@@ -112,8 +113,10 @@ impl PaneMarker {
                 Some(profile) => Some(profile),
                 None => {
                     problems.push(format!(
-                        "{} must be `release` or `dev`, got `{marker}`",
-                        EnvVar::SheprBuildProfile
+                        "{} must be `{}` or `{}`, got `{marker}`",
+                        EnvVar::SheprBuildProfile,
+                        BuildProfile::Release.marker(),
+                        BuildProfile::Dev.marker()
                     ));
                     None
                 }
@@ -143,6 +146,14 @@ impl PaneMarker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pane_profiles_round_trip_through_their_markers() {
+        for profile in [BuildProfile::Release, BuildProfile::Dev] {
+            assert_eq!(BuildProfile::from_marker(profile.marker()), Some(profile));
+        }
+        assert_eq!(BuildProfile::from_marker("debug"), None);
+    }
 
     #[test]
     fn cargo_profile_names_map_to_build_profiles() {

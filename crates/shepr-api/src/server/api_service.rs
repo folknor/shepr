@@ -333,12 +333,11 @@ fn route_request<'a>(
             );
         }
         MethodRoute::Socket(SocketMethod::Observed(expected)) => {
-            if expected.boot_id != *boot_id || !expected.build_id.is_this_build() || !gate.is_open()
-            {
+            if expected.boot_id != *boot_id || !expected.build_id.is_this_build() {
                 return Route::Immediate(refusal_response_json(
                     &id,
                     crate::error::ApiErrorCode::InvalidRequest,
-                    "server changed or is starting".to_owned(),
+                    "server changed".to_owned(),
                 ));
             }
             let MethodRoute::App(operation) = expected.operation.into_route() else {
@@ -358,6 +357,18 @@ fn route_request<'a>(
             &id,
             crate::error::ApiErrorCode::ServerUnavailable,
             shepr_protocol::ShutdownReason::Stopping.to_string(),
+        ));
+    }
+
+    // The listener binds before restore, but nothing drains the app queue
+    // until afterwards. A socket timeout cannot retract a queued launch.
+    // Refuse every app method here, including raw hooks and observed calls,
+    // before taking an app slot or capturing a report probe.
+    if !gate.is_open() {
+        return Route::Immediate(refusal_response_json(
+            &id,
+            crate::error::ApiErrorCode::ServerUnavailable,
+            "server is starting".to_owned(),
         ));
     }
 
@@ -615,6 +626,20 @@ mod tests {
         crate::ServerStopSignal::default()
     }
 
+    struct Ready;
+
+    impl super::super::client_protocol::ClientProtocolHandler for Ready {
+        fn serve(&self, _: LocalStream, _: ConnectionSlot, _: Instant) {
+            unreachable!()
+        }
+    }
+
+    fn open_gate() -> ClientGate {
+        let gate = ClientGate::default();
+        gate.open(Arc::new(Ready));
+        gate
+    }
+
     /// The boot of the server these tests stand in for.
     fn this_boot() -> shepr_protocol::BootId {
         shepr_protocol::BootId::from_process_clock(1, Ok(Duration::ZERO))
@@ -666,7 +691,7 @@ mod tests {
             api_tx,
             server_stop,
             &this_boot(),
-            &ClientGate::default(),
+            &open_gate(),
         )
     }
 
@@ -910,7 +935,7 @@ mod tests {
                     &tx,
                     &running(),
                     &this_boot(),
-                    &ClientGate::default(),
+                    &open_gate(),
                 )
             });
             let msg = rx.recv().await.expect("app request");
@@ -1001,6 +1026,49 @@ mod tests {
     }
 
     #[test]
+    fn restore_leaves_no_start_or_hook_queued_when_the_gate_opens() {
+        let gate = ClientGate::default();
+        let stop = running();
+        // Hold restore open with no app consumer for the entire exchange.
+        let (tx, mut rx) = mpsc::channel(3);
+        let mut requests = vec![
+            serde_json::from_str::<Request>(
+                r#"{"id":"start","method":"drive.start","params":{"project":"p","text":"hello"}}"#,
+            )
+            .expect("start"),
+            serde_json::from_str::<Request>(
+                r#"{"id":"hook","method":"pane.report_agent","params":{"pane_id":"w1:p1","state":"working","source":"shepr:claude"}}"#,
+            )
+            .expect("hook"),
+        ];
+        if shepr_protocol::BuildIdentity::for_this_build().is_this_build() {
+            requests.push(detect_capture("detect").observed(this_boot()));
+        }
+        for request in &requests {
+            let answer = handle_request(request.clone(), &tx, &stop, &gate);
+            let refusal: ErrorResponse = serde_json::from_str(&answer.body).expect("refusal");
+            assert_eq!(refusal.id.as_ref(), Some(&request.id));
+            assert_eq!(
+                refusal.error.code,
+                crate::error::ApiErrorCode::ServerUnavailable
+            );
+            assert_eq!(refusal.error.stage, crate::error::FailureStage::Refused);
+        }
+
+        gate.open(Arc::new(Ready));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        for request in requests {
+            assert!(matches!(
+                route_request(request, &stop, &this_boot(), &gate, &|| None),
+                Route::App(_)
+            ));
+        }
+    }
+
+    #[test]
     fn replacement_rejects_observed_operation_before_dispatch() {
         let wire = serde_json::to_string(&Request::server_summary().observed(this_boot()))
             .expect("serialize guarded summary");
@@ -1010,14 +1078,7 @@ mod tests {
             Ok(Duration::ZERO),
         );
         let stop = running();
-        struct Ready;
-        impl super::super::client_protocol::ClientProtocolHandler for Ready {
-            fn serve(&self, _: LocalStream, _: ConnectionSlot, _: Instant) {
-                unreachable!()
-            }
-        }
-        let gate = ClientGate::default();
-        gate.open(Arc::new(Ready));
+        let gate = open_gate();
         let route = |request| route_request(request, &stop, &replacement, &gate, &|| None);
         assert!(matches!(route(request.clone()), Route::Immediate(_)));
         let Method::Observed(params) = &mut request.method else {
@@ -1296,12 +1357,7 @@ mod tests {
     fn request_dispatches_to_app_channel() {
         let (tx, mut rx) = mpsc::channel(1);
         let thread = std::thread::spawn(move || {
-            handle_request(
-                detect_capture("req_2"),
-                &tx,
-                &running(),
-                &ClientGate::default(),
-            )
+            handle_request(detect_capture("req_2"), &tx, &running(), &open_gate())
         });
 
         let msg = rx.blocking_recv().expect("test precondition");

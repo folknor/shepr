@@ -252,6 +252,47 @@ pub struct UnusableAgentSession {
     pub error: String,
 }
 
+/// The only interpretation of the two optional fields for restore. In
+/// particular, an in-memory snapshot and a decoded file make the same choice.
+pub(super) enum SavedAgent<'a> {
+    Plain,
+    Waiting(shepr_agent::Agent),
+    Resumable(&'a PersistedAgentSession),
+    Damaged {
+        agent: Option<shepr_agent::Agent>,
+        source: Option<&'a str>,
+        error: &'a str,
+    },
+}
+
+impl PaneSnapshot {
+    pub(super) fn saved_agent(&self) -> SavedAgent<'_> {
+        if let Some(unusable) = &self.unusable_agent_session {
+            return SavedAgent::Damaged {
+                agent: self.agent.or_else(|| {
+                    let source = unusable.source.as_deref()?;
+                    shepr_agent::AgentSource::parse(source).map(shepr_agent::AgentSource::agent)
+                }),
+                source: unusable.source.as_deref(),
+                error: &unusable.error,
+            };
+        }
+        match (&self.agent_session, self.agent) {
+            // Capture writes either field alone. A redundant matching kind
+            // is harmless. On disagreement offer only a shell for the named
+            // agent and leave the disputed conversation in the backup.
+            (Some(session), Some(agent)) if session.agent() != agent => SavedAgent::Damaged {
+                agent: Some(agent),
+                source: Some(session.source().as_str()),
+                error: "saved agent disagrees with session source",
+            },
+            (Some(session), _) => SavedAgent::Resumable(session),
+            (None, Some(agent)) => SavedAgent::Waiting(agent),
+            (None, None) => SavedAgent::Plain,
+        }
+    }
+}
+
 /// The on-disk schema of a pane record: every key a save writes is required
 /// (an absent agent session is an omitted key), and nothing else is admitted.
 #[derive(Deserialize)]
@@ -279,18 +320,10 @@ impl<'de> Deserialize<'de> for PaneSnapshot {
             agent,
             agent_session,
         } = SavedPaneSnapshot::deserialize(deserializer)?;
-        // A usable session owns its kind, even if an older file also
-        // supplied a conflicting kind. Only recover hints for a lost session.
-        let (agent, agent_session, unusable_agent_session) = match agent_session {
-            None => (agent, None, None),
-            Some(Ok(session)) => (None, Some(session), None),
-            Some(Err(unusable)) => {
-                let kind = agent.or_else(|| {
-                    let source = unusable.source.as_deref()?;
-                    shepr_agent::AgentSource::parse(source).map(shepr_agent::AgentSource::agent)
-                });
-                (kind, None, Some(unusable))
-            }
+        let (agent_session, unusable_agent_session) = match agent_session {
+            None => (None, None),
+            Some(Ok(session)) => (Some(session), None),
+            Some(Err(unusable)) => (None, Some(unusable)),
         };
         Ok(Self {
             cwd,
@@ -322,15 +355,26 @@ fn deserialize_agent_session<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(value.map(|value| {
-        let source = value
-            .get("source")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
-        serde_json::from_value(value).map_err(|error| UnusableAgentSession {
+    // Serde replays every map entry for each untagged alternative. Going
+    // through a JSON Value first would silently pick the last duplicate
+    // source or reference field before the typed decoder could reject it.
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Session {
+        Valid(PersistedAgentSession),
+        WithSource { source: String },
+        Other(serde::de::IgnoredAny),
+    }
+
+    Ok(Option::<Session>::deserialize(deserializer)?.map(|saved| {
+        let source = match saved {
+            Session::Valid(session) => return Ok(session),
+            Session::WithSource { source } => Some(source),
+            Session::Other(_) => None,
+        };
+        Err(UnusableAgentSession {
             source,
-            error: error.to_string(),
+            error: "invalid or unsupported saved agent session".into(),
         })
     }))
 }
@@ -659,7 +703,10 @@ mod tests {
                 "agent_session": {"source": "shepr:codex", "session_ref": 42},
             }))
             .expect("damage is local to the session");
-            assert_eq!(pane.agent, kind.or(Some(shepr_agent::Agent::Codex)));
+            let super::SavedAgent::Damaged { agent, .. } = pane.saved_agent() else {
+                panic!("expected a damaged session");
+            };
+            assert_eq!(agent, kind.or(Some(shepr_agent::Agent::Codex)));
             assert!(pane.unusable_agent_session.is_some());
             assert!(pane.agent_session.is_none());
         }

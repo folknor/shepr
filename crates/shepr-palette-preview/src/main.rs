@@ -88,7 +88,7 @@ fn render_options(options: &Options) -> Result<String, String> {
         Some(theme) => (theme, "from the arguments"),
         None => {
             queried = query::query_terminal_theme().map_err(|error| error.to_string())?;
-            (&queried, "reported by this terminal")
+            (&queried.0, queried.1)
         }
     };
     let preview = render::Preview {

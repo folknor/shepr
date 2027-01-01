@@ -139,8 +139,8 @@ impl HandshakeError {
                 peer,
             )) if mismatch_guidance.is_some() => (
                 std::io::ErrorKind::Unsupported,
-                EndpointFailure::different_build(local_build_mismatch(
-                    &peer.build_id.to_string(),
+                EndpointFailure::different_build(shepr_launch::guidance::local_handshake_mismatch(
+                    peer.build_id,
                     mismatch_guidance.unwrap_or_default(),
                 )),
             ),
@@ -179,17 +179,6 @@ impl HandshakeError {
 /// The shell status line and machine notice title supply the endpoint label;
 /// keep only the failing phase here so it is not repeated in the displayed error.
 const HANDSHAKE_CONTEXT: &str = "handshake failed";
-
-/// The Local endpoint's build-mismatch diagnostic, on one line for the
-/// endpoint status: both builds, then the guidance the launch
-/// check prints when no configured machines keep the client running.
-fn local_build_mismatch(running: &str, guidance: &str) -> String {
-    format!(
-        "build mismatch: the local server runs shepr build {running}; this client is build {}. {}",
-        shepr_protocol::BUILD_ID,
-        guidance.replace('\n', " ")
-    )
-}
 
 /// The handshake under Local's endpoint policy, for tests.
 #[cfg(test)]

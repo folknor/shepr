@@ -70,7 +70,6 @@ pub(crate) struct Space {
     pub focused: bool,
     pub state: Option<AgentStatus>,
     detail: String,
-    panes: usize,
 }
 
 impl Space {
@@ -146,17 +145,6 @@ fn collision_names(rows: &[shepr_protocol::ClientShellWorkspace]) -> HashMap<Wor
 }
 
 impl Navigation {
-    pub(crate) fn command_counts(&self) -> (usize, usize, usize) {
-        let machine = self.machines.iter().find(|m| m.selected);
-        let spaces = machine.map_or(&[][..], |m| m.spaces.as_slice());
-        let panes = spaces.iter().find(|s| s.focused).map_or(0, |s| s.panes);
-        (
-            spaces.len(),
-            panes,
-            self.agents.iter().filter(|a| !a.stale).count(),
-        )
-    }
-
     pub(crate) fn next_blocked(&self) -> Option<WindowAction> {
         let current = self
             .agents
@@ -337,10 +325,6 @@ impl Navigation {
             if let Some(snapshot) = endpoint.snapshot {
                 let panes: HashMap<_, _> = snapshot.panes.iter().map(|p| (p.pane_id, p)).collect();
                 machine.panes.extend(panes.keys().copied());
-                let mut counts = HashMap::<_, usize>::new();
-                for id in panes.keys() {
-                    *counts.entry(*id.workspace_id()).or_default() += 1;
-                }
                 let mut names = HashMap::new();
                 let mut collisions = collision_names(&snapshot.workspaces);
                 for w in &snapshot.workspaces {
@@ -369,7 +353,6 @@ impl Navigation {
                         agent: None,
                         state: None,
                         detail,
-                        panes: counts.get(&w.workspace_id).copied().unwrap_or_default(),
                     });
                 }
                 for a in &snapshot.agents {

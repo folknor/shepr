@@ -163,36 +163,11 @@ impl ClientShellState {
             action,
             KeybindAction::PreviousWorkspace | KeybindAction::NextWorkspace
         ) {
-            let workspaces =
-                crate::shell::navigation::workspace_navigation::workspace_navigation_targets(
-                    &self.endpoints,
-                );
-            if workspaces.is_empty() {
-                return true;
+            if let Some((endpoint, workspace)) =
+                self.workspace_step(action == KeybindAction::PreviousWorkspace)
+            {
+                self.focus_or_activate(Location::workspace(endpoint.clone(), workspace), outcome);
             }
-            let focused = self
-                .endpoints
-                .active
-                .snapshot()
-                .and_then(|snapshot| snapshot.focused_workspace_id.as_ref());
-            let current = workspaces.iter().position(|target| {
-                target.location.endpoint == *self.endpoints.presented()
-                    && target.location.workspace_id().as_ref() == focused
-            });
-            let delta = if action == KeybindAction::PreviousWorkspace {
-                -1
-            } else {
-                1
-            };
-            let Some(next) = crate::shell::navigation::aggregate_navigation::cycle_index(
-                workspaces.len(),
-                current,
-                delta,
-            ) else {
-                return true;
-            };
-            let target = &workspaces[next];
-            self.focus_or_activate(target.location.clone(), outcome);
             return true;
         }
         if matches!(

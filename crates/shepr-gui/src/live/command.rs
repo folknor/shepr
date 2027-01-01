@@ -1,6 +1,6 @@
 //! The layout command runs before GPUI and waits for the requested
 //! revision from each live window. A saved file alone proves no acceptance.
-use super::{DEFAULT, Files, limits, read, revision};
+use super::{DEFAULT, Edit, Files, limits, read, revision};
 use shepr_api::schema::master::{Edit, LayoutTool};
 use std::{
     io::{self, Read, Write},
@@ -31,10 +31,10 @@ fn command(args: &[std::ffi::OsString]) -> io::Result<String> {
                 files.check(&source)?;
                 return Ok("ok".into());
             }
-            Ok(files.change(Some(source), None)?.0)
+            Ok(files.change(Edit::Apply { source, base: None })?.0)
         }
         (Some("undo"), []) => {
-            let (target, notice) = files.change(None, None)?;
+            let (target, notice) = files.change(Edit::Undo { evidence: None })?;
             return with_notice(notice, status(&files, &revision(&Ok(target)), false));
         }
         (Some("reset"), []) => {
@@ -225,7 +225,7 @@ fn master(files: &Files, tool: LayoutTool) -> io::Result<String> {
             let (target, skipped) = files
                 .undo_target()
                 .unwrap_or_else(|error| (None, vec![error.to_string()]));
-            let previous = target.map(|text| revision(&Ok(Some(text))));
+            let previous = target.map(|text| revision(&Ok(text.installed())));
             let previous_error = (!skipped.is_empty()).then(|| skipped.join("\n"));
             return Ok(serde_json::json!({
                 "source":text,"revision":current,"guide":crate::layout::GUIDE,
@@ -249,11 +249,11 @@ fn master(files: &Files, tool: LayoutTool) -> io::Result<String> {
         LayoutTool::Apply { revision, edits } => {
             checked(&revision)?;
             let next = edit(text, edits)?;
-            files.change(Some(next), Some((&current, None)))?.0
+            files.change(Edit::Apply { source: next, base: Some(&current) })?.0
         }
         LayoutTool::Undo { revision, previous } => {
             checked(&revision)?;
-            let (target, notice) = files.change(None, Some((&current, Some(&previous))))?;
+            let (target, notice) = files.change(Edit::Undo { evidence: Some((&current, &previous)) })?;
             return with_notice(notice, status(files, &super::revision(&Ok(target)), false));
         }
     };
@@ -340,13 +340,13 @@ mod tests {
         let current = revision(&files.read());
         assert!(
             files
-                .change(Some("new".into()), Some(("default", None)))
+                .change(Edit::Apply { source: "new".into(), base: Some("default") })
                 .is_err()
         );
         assert!(files.reset(Some("default")).is_err());
         assert!(
             files
-                .change(None, Some((&current, Some("different"))))
+                .change(Edit::Undo { evidence: Some((&current, "different")) })
                 .is_err()
         );
         assert_eq!(files.read(), Ok(Some("custom".into())));

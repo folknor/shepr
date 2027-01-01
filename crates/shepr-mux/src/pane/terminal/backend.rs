@@ -540,8 +540,7 @@ impl PaneTerminal {
             }
             Ok::<_, TerminalCopyMotionError>(core)
         };
-        let mut builder = TextBufferBuilder::new(true, false);
-        let mut scratch = String::new();
+        let mut line = LogicalTextLine::default();
         let mut core = lock()?;
         let first_origin = core.terminal.history_origin();
         let Some(mut search) = search else {
@@ -557,19 +556,22 @@ impl PaneTerminal {
             if row < origin {
                 // Lines were evicted while the lock was released, possibly
                 // the start of the line being assembled.
-                builder.discard_line();
+                line.clear();
                 row = origin;
             }
             let chunk_end = end.min(row.saturating_add(SCAN_CHUNK_ROWS));
             while row < chunk_end {
                 let y = copy_row(terminal, row)?;
-                let wrap = terminal
-                    .visit_screen_row_text(y, &mut scratch, |col, wide, text| {
-                        builder.push_cell(row, col, wide, text);
-                    })
+                let physical = terminal
+                    .screen_text_row(y)
                     .ok_or(TerminalCopyMotionError::Unreadable)?;
-                if builder.end_row(wrap.soft_wrapped) {
-                    search.scan_line(&builder.line, cols, screen);
+                for (col, wide, text) in physical.cells() {
+                    line.push_cell(TerminalTextPoint::new(row, col), wide, text);
+                }
+                if !physical.wrap.soft_wrapped {
+                    line.trim_end();
+                    search.scan_line(&line, cols, screen);
+                    line.clear();
                 }
                 row = row.saturating_add(1);
             }
@@ -581,8 +583,9 @@ impl PaneTerminal {
             between_chunks();
             core = lock()?;
         };
-        if let Some(line) = builder.trailing_line() {
-            search.scan_line(line, cols, screen);
+        // An unfinished soft wrap keeps its trailing whitespace.
+        if !line.is_empty() {
+            search.scan_line(&line, cols, screen);
         }
         Ok((search.finish(), stable_origin))
     }

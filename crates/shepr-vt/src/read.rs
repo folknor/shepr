@@ -1,6 +1,29 @@
 use super::*;
 
+/// A physical row borrowed from the retained grid, including both spacer kinds.
+pub struct TextRow<'a> {
+    pub(super) cells: &'a [Cell],
+    pub wrap: RowWrap,
+}
+
+impl<'a> TextRow<'a> {
+    pub fn cells(&self) -> impl Iterator<Item = (u16, CellWide, CellText<'a>)> {
+        (0..u16::MAX)
+            .zip(self.cells)
+            .map(|(col, cell)| (col, cell_wide(cell), cell_text(cell)))
+    }
+}
+
 impl Terminal {
+    pub fn screen_text_row(&self, y: ScreenRow) -> Option<TextRow<'_>> {
+        let line = self.screen_line(y)?;
+        let grid = self.emu.term.grid();
+        Some(TextRow {
+            cells: &grid[line][..Column(grid.columns())],
+            wrap: self.row_wrap(line),
+        })
+    }
+
     /// Visits the cells of screen row `y` without allocating: `visit` gets
     /// each cell's column, width class and text. The text is what readers
     /// show for the cell: its grapheme, or a single space for blank cells,
@@ -14,18 +37,13 @@ impl Terminal {
         scratch: &mut String,
         mut visit: impl FnMut(u16, CellWide, &str),
     ) -> Option<RowWrap> {
-        let line = self.screen_line(y)?;
-        let grid = self.emu.term.grid();
-        let columns = grid.columns();
-        let row = &grid[line];
-        for (x, cell) in row[..].iter().take(columns).enumerate() {
-            let Ok(x) = u16::try_from(x) else {
-                break;
-            };
-            cell_text_into(cell, scratch);
-            visit(x, cell_wide(cell), scratch.as_str());
+        let row = self.screen_text_row(y)?;
+        for (col, wide, text) in row.cells() {
+            scratch.clear();
+            text.append_to(scratch);
+            visit(col, wide, scratch);
         }
-        Some(self.row_wrap(line))
+        Some(row.wrap)
     }
 
     /// Live row (zero based) if the cursor is at the given column and
@@ -121,22 +139,5 @@ impl Terminal {
         Ok(self.emu.term.grid()[line][Column(column)]
             .hyperlink()
             .map(|link| link.uri().to_owned()))
-    }
-
-    pub fn read_text_screen(
-        &self,
-        start: Point<ScreenRow>,
-        end: Point<ScreenRow>,
-    ) -> Result<String, ReadError> {
-        let grid = self.emu.term.grid();
-        let start = self
-            .screen_line(start.row)
-            .and_then(|line| format::grid_point(grid, line, start.col))
-            .ok_or(ReadError::RowNotRetained)?;
-        let end = self
-            .screen_line(end.row)
-            .and_then(|line| format::grid_point(grid, line, end.col))
-            .ok_or(ReadError::RowNotRetained)?;
-        Ok(format::format_range(grid, start, end))
     }
 }

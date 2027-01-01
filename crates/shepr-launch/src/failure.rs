@@ -118,6 +118,21 @@ pub enum RemoteFailureClass {
 impl RemoteFailureClass {
     pub const ALL: [Self; 4] = [Self::Repair, Self::Retry, Self::NoServer, Self::Stopping];
 
+    /// Attach, start and wait all probe the same local socket. An IO
+    /// error here says nothing about the SSH link that reached this host.
+    pub fn launch_io(kind: io::ErrorKind) -> Self {
+        match kind {
+            io::ErrorKind::TimedOut
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::BrokenPipe => Self::Retry,
+            // A missing binary or denied access needs repair on the host.
+            _ => Self::Repair,
+        }
+    }
+
     /// The class as the remote host writes it.
     pub fn token(self) -> &'static str {
         match self {
@@ -371,33 +386,25 @@ pub fn is_link_error_kind(kind: io::ErrorKind) -> bool {
     )
 }
 
-/// Whether retrying a local launch can recover from this IO failure.
-/// This is a launch policy, separate from stream termination and SSH reachability:
-/// a missing binary or permission failure needs repair rather than another start.
-pub(crate) fn launch_io_allows_retry(kind: io::ErrorKind) -> bool {
-    matches!(
-        kind,
-        io::ErrorKind::TimedOut
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::ConnectionRefused
-            | io::ErrorKind::ConnectionAborted
-            | io::ErrorKind::UnexpectedEof
-            | io::ErrorKind::BrokenPipe
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn launch_retry_and_link_reachability_answer_different_questions() {
-        assert!(launch_io_allows_retry(io::ErrorKind::BrokenPipe));
+        use RemoteFailureClass::{Repair, Retry};
+        assert_eq!(RemoteFailureClass::launch_io(io::ErrorKind::BrokenPipe), Retry);
         assert!(!is_link_error_kind(io::ErrorKind::BrokenPipe));
-        assert!(launch_io_allows_retry(io::ErrorKind::ConnectionReset));
+        assert_eq!(
+            RemoteFailureClass::launch_io(io::ErrorKind::ConnectionReset),
+            Retry
+        );
         assert!(is_link_error_kind(io::ErrorKind::ConnectionReset));
-        assert!(!launch_io_allows_retry(io::ErrorKind::NotFound));
-        assert!(!launch_io_allows_retry(io::ErrorKind::PermissionDenied));
+        assert_eq!(RemoteFailureClass::launch_io(io::ErrorKind::NotFound), Repair);
+        assert_eq!(
+            RemoteFailureClass::launch_io(io::ErrorKind::PermissionDenied),
+            Repair
+        );
     }
 
     #[test]

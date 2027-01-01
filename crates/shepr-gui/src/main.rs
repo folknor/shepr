@@ -481,8 +481,8 @@ impl Desktop {
         let feedback = self.dictation_feedback(plan.panes, &metrics, cx);
         let mut startup = true;
         // In the default column let GPUI measure the wrapped limits and
-        // give the remaining height to the list. Custom Lua sizes stand.
-        let stacked = self.live.is_default()
+        // give the remaining height to the list. An exported copy gets the same sizing.
+        let stacked = self.live.uses_default_rail()
             && usage::shown(&self.display.accounts, self.display.codex_reset);
         for (widget, mut bounds) in plan.widgets {
             if stacked && widget == Widget::Usage {
@@ -501,7 +501,7 @@ impl Desktop {
                     let list = self.sidebar(cx, widget, &scroll);
                     if widget == Widget::Sidebar {
                         let rail = d
-                            .when(self.live.is_default(), |d| d.pb(self.indicator_height()))
+                            .when(self.live.uses_default_rail(), |d| d.pb(self.indicator_height()))
                             .flex()
                             .flex_col()
                             .child(
@@ -549,7 +549,7 @@ impl Desktop {
                     )
                 }
                 Widget::Master => d.child(self.master_entry(cx)),
-                Widget::Voice | Widget::Panes => continue,
+                Widget::Panes => continue,
             };
             root = root.child(child);
         }

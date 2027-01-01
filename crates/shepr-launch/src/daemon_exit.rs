@@ -9,18 +9,11 @@
 
 use crate::process_status::ProcessStatus;
 
-/// Exit status of a server that found another server already running: a live
-/// listener on a socket, or the data directory lease held.
-// limits-exempt: process exit status shared by the server and client executables.
-pub const ALREADY_RUNNING_EXIT_CODE: i32 = ProcessStatus::AlreadyRunning as i32;
-
-/// Exit status of a server whose configuration or paths were refused.
-// limits-exempt: process exit status shared by the server and client executables.
-pub const CONFIG_REFUSED_EXIT_CODE: i32 = ProcessStatus::ConfigRefused as i32;
-
-/// Exit status of any other startup or runtime failure.
-// limits-exempt: process exit status shared by the server and client executables.
-pub const FAILED_EXIT_CODE: i32 = ProcessStatus::Failed as i32;
+// The local launcher tests script child exits with these two codes.
+#[cfg(test)]
+pub(crate) const ALREADY_RUNNING_EXIT_CODE: i32 = DaemonExit::AlreadyRunning.process_status() as i32;
+#[cfg(test)]
+pub(crate) const CONFIG_REFUSED_EXIT_CODE: i32 = DaemonExit::ConfigRefused.process_status() as i32;
 
 /// The class of a server daemon's end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,18 +32,10 @@ impl DaemonExit {
     /// The class of a process's exit code; `None` (ended by a signal) is
     /// [`DaemonExit::Failed`].
     pub fn from_code(code: Option<i32>) -> Self {
-        match code {
-            Some(code) if code == ProcessStatus::Success as i32 => Self::Clean,
-            Some(ALREADY_RUNNING_EXIT_CODE) => Self::AlreadyRunning,
-            Some(CONFIG_REFUSED_EXIT_CODE) => Self::ConfigRefused,
-            Some(_) | None => Self::Failed,
-        }
-    }
-
-    /// The exit code a server ends with for this class, shared with clients
-    /// that classify a daemon which ends during startup.
-    pub fn code(self) -> i32 {
-        i32::from(self.process_status().code())
+        [Self::Clean, Self::AlreadyRunning, Self::ConfigRefused]
+            .into_iter()
+            .find(|class| Some(i32::from(class.process_status().code())) == code)
+            .unwrap_or(Self::Failed)
     }
 
     pub const fn process_status(self) -> ProcessStatus {
@@ -86,7 +71,8 @@ mod tests {
             DaemonExit::ConfigRefused,
             DaemonExit::Failed,
         ] {
-            assert_eq!(DaemonExit::from_code(Some(class.code())), class);
+            let code = i32::from(class.process_status().code());
+            assert_eq!(DaemonExit::from_code(Some(code)), class);
         }
     }
 

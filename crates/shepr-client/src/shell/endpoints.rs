@@ -328,8 +328,27 @@ impl ActiveProjection {
         self.generation
     }
 
-    pub(in crate::shell) fn previous_pane_id(&self) -> Option<&shepr_protocol::PublicPaneId> {
-        self.previous_pane_id.as_ref()
+    /// Closing a pane can itself move focus, or remove the previous pane
+    /// without moving focus. History only supplies a target while it is live.
+    pub(in crate::shell) fn previous_pane_id(&self) -> Option<shepr_protocol::PublicPaneId> {
+        let snapshot = self.snapshot()?;
+        let id = self.previous_pane_id?;
+        (Some(id) != snapshot.focused_pane_id && snapshot.panes.iter().any(|p| p.pane_id == id))
+            .then_some(id)
+    }
+
+    /// Hidden panes still count while zoomed. Resolve against the complete
+    /// snapshot for both the focused pane and a sidebar menu's explicit pane.
+    pub(in crate::shell) fn zoom_target(
+        &self,
+        id: shepr_protocol::PublicPaneId,
+    ) -> Option<shepr_protocol::PublicPaneId> {
+        let panes = &self.snapshot()?.panes;
+        (panes.iter().any(|p| p.pane_id == id)
+            && panes.iter().any(|p| {
+                p.pane_id != id && p.pane_id.workspace_id() == id.workspace_id()
+            }))
+        .then_some(id)
     }
 
     /// Accepts `snapshot` as the presented projection, or returns `None` for an older

@@ -153,6 +153,8 @@ pub(crate) fn meter(
 // limits-exempt: launcher status byte on the private Master pipe.
 pub(crate) const READY: u8 = 1;
 pub(crate) const MISSING: u8 = 2;
+pub(crate) const PATH_FAILED: u8 = 5;
+pub(crate) const HOME_FAILED: u8 = 6;
 // limits-exempt: launcher status byte on the private Master pipe.
 pub(crate) const LOGIN_FAILED: u8 = 3;
 pub(crate) const NO_DIRECTORY: u8 = 4;
@@ -190,13 +192,13 @@ pub fn exec(args: impl Iterator<Item = std::ffi::OsString>, master: bool) -> Str
     // PATH is raw and admits non-UTF-8 entries. HOME is interpreted and
     // also governs login selection, even when PATH supplies the program.
     let Ok(path) = read_os(EnvVar::Path) else {
-        return refused(master, MISSING, "cannot read PATH for Claude Code");
+        return refused(master, PATH_FAILED, "cannot read PATH for Claude Code");
     };
     let mut paths: Vec<_> = std::env::split_paths(&path.unwrap_or_default())
         .filter(|p| p.is_absolute())
         .collect();
     let Ok(home) = read_path(EnvVar::Home) else {
-        return refused(master, MISSING, "invalid HOME for Claude Code");
+        return refused(master, HOME_FAILED, "invalid HOME for Claude Code");
     };
     if let Some(home) = &home {
         paths.push(home.join(".local/bin"));

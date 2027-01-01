@@ -700,11 +700,9 @@ impl MachineProbe {
                 // (no server, say) must not replace the install mismatch.
                 shepr_protocol::preamble::PreambleError::DifferentBuild(peer) => {
                     connection.close();
-                    return Err(crate::failure::remote_compatibility_error(format!(
-                        "remote executable build check failed: the shepr installed there is build {}, and this client is build {}; install this build there",
-                        peer.build_id,
-                        shepr_protocol::BuildIdentity::for_this_build(),
-                    )));
+                    return Err(crate::failure::remote_compatibility_error(
+                        shepr_launch::guidance::remote_bridge_mismatch(peer.build_id),
+                    ));
                 }
                 shepr_protocol::preamble::PreambleError::UnexpectedEof => io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -1036,14 +1034,14 @@ mod tests {
     fn installed_status(build_id: shepr_protocol::BuildIdentity) -> String {
         serde_json::to_string(&shepr_api::schema::ClientStatusJson {
             identity: Some(shepr_protocol::BuildVersion {
-                version: shepr_protocol::build_version(),
+                version: shepr_protocol::PACKAGE_VERSION.into(),
                 build_id,
             }),
             binary: None,
             server: Some(shepr_api::schema::SiblingServerJson {
                 binary: None,
                 identity: Ok(shepr_protocol::BuildVersion {
-                    version: shepr_protocol::build_version(),
+                    version: shepr_protocol::PACKAGE_VERSION.into(),
                     build_id: shepr_protocol::BuildIdentity::for_this_build(),
                 }),
             }),

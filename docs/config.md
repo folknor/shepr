@@ -33,11 +33,17 @@ reload and no option to point at another file.
   starts a new server, which restores the saved layout with fresh shells and
   asks about each agent (see `[session]`). For a machine reached over SSH, run
   `shepr stop` on that machine, or `shepr stop --all` to stop every host's
-  server at once (from a terminal outside shepr: in a pane of the local
-  server it refuses, since stopping that server would end the command). A stopped
-  machine stays stopped: a client showing it lists
-  it with a Connect entry, which starts its server again when you choose it,
-  and so does running `shepr` on that machine.
+  server at once. Run it outside panes of the same build profile, since
+  stopping that server would end the command. A stopped machine stays stopped.
+  Choose Connect in the client or run `shepr` on that machine to start its
+  server again.
+
+The TUI, GUI and `shepr stop --all` check pane markers before reading
+config. Unset or empty `SHEPR_ENV` means outside a pane. In a pane,
+`SHEPR_ENV=1` and `SHEPR_BUILD_PROFILE` names the owning build (`release` or
+`dev`). A missing profile counts as the same build profile. A different
+profile can run and ignores the inherited socket override. Invalid markers
+fail the command.
 
 `shepr drive` reads the caller's `client.toml` for machine labels and SSH
 targets. Remote drive needs matching builds. Except for `drive project`, it also
@@ -944,10 +950,20 @@ After a restart, plain terminals open fresh shells. Each saved agent pane
 shows the agent and its directory. Click **Resume** or press Enter in the
 focused pane to open its conversation. **Close pane** (Ctrl+Del) closes the pane
 and leaves the conversation on disk. If the session is unknown, Enter
-opens a **New shell** instead. Release servers learn session IDs from
-agent hooks. The server accepts state and session reports only when it can
-identify the pane owner as the only recognised agent on the reporting process's
-line back to the pane root. A nested agent cannot select its session this way.
+opens a **New shell** instead. No program starts in a waiting pane until you
+choose. The choice is shared by all clients and can wait across restarts.
+While it waits, the pane refuses prompts and dictation.
+
+If the saved agent and the session source disagree, the pane shows the saved
+agent and offers **New shell**. If a damaged session has neither a saved
+agent nor a single recognised source, the pane opens a fresh shell automatically.
+In both cases the server reports the dropped session and backs up the original
+layout before the first save.
+
+Release servers learn session IDs from agent hooks. The server accepts state
+and session reports only when it can identify the pane owner as the only
+recognised agent on the reporting process's line back to the pane root.
+A nested agent cannot select its session this way.
 If the server cannot confirm ownership in time, the report is lost unless
 the hook retries. Dev servers do not install hooks.
 
@@ -956,10 +972,6 @@ directory (the parent of the extension directory for extension loaders).
 A leftover directory still counts. The server skips absent directories
 until its next launch, leaves current integrations alone and attempts to
 repair missing or outdated ones. Installation failures go to the server log.
-
-No program starts in that pane until you choose. The choice is shared
-by all clients and can wait across restarts. While it waits, the pane
-refuses prompts and dictation.
 
 Drive uses inline Python for Claude Stop feedback (registered in release,
 process-local for dev starts) and Codex completion (process-local in both).

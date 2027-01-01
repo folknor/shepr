@@ -77,3 +77,6 @@ pub(crate) const MAX_DISCARDED_CONTROL_TAIL_BYTES: usize = 128;
 /// that byte is already available in the same read, so reads split anywhere
 /// give the same result.
 pub(crate) const MAX_INCOMPLETE_CSI_BYTES: usize = 16 * 1024;
+
+/// Scratch space shared by the startup and palette preview probes.
+pub(crate) const PROBE_READ_BYTES: usize = 4096;

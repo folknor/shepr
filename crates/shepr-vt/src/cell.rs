@@ -73,6 +73,11 @@ pub enum CellWide {
 }
 
 impl CellWide {
+    /// Skip both the gap before a wrapped glyph and its second column in logical text.
+    pub const fn is_spacer(self) -> bool {
+        matches!(self, Self::SpacerHead | Self::SpacerTail)
+    }
+
     /// Columns occupied by this cell's text; a wide tail contains no text.
     pub const fn columns(self) -> u16 {
         match self {
@@ -116,7 +121,9 @@ fn cell_zerowidth(cell: &Cell) -> &[char] {
     cell.zerowidth().unwrap_or(&[])
 }
 
-pub(super) enum CellText<'a> {
+/// Borrowed text with terminal blanks distinguished from Unicode whitespace.
+#[derive(Debug, Clone, Copy)]
+pub enum CellText<'a> {
     Empty,
     Grapheme { base: char, zerowidth: &'a [char] },
 }
@@ -141,15 +148,15 @@ pub(super) fn cell_text(cell: &Cell) -> CellText<'_> {
     }
 }
 
-/// The cell's text as readers show it, into `out`: the grapheme, or a single
-/// space for a cell classified as empty.
-pub(super) fn cell_text_into(cell: &Cell, out: &mut String) {
-    out.clear();
-    match cell_text(cell) {
-        CellText::Empty => out.push(' '),
-        CellText::Grapheme { base, zerowidth } => {
-            out.push(base);
-            out.extend(zerowidth.iter().copied());
+impl CellText<'_> {
+    /// Append one grid slot. Logical readers skip spacers before appending.
+    pub fn append_to(self, out: &mut String) {
+        match self {
+            Self::Empty => out.push(' '),
+            Self::Grapheme { base, zerowidth } => {
+                out.push(base);
+                out.extend(zerowidth.iter().copied());
+            }
         }
     }
 }
@@ -253,12 +260,8 @@ impl CellView<'_> {
     /// Writes the cell's grapheme into `text` (empty for blank cells and spacers).
     pub fn grapheme_text_into(&self, text: &mut String) {
         text.clear();
-        match cell_text(self.cell) {
-            CellText::Empty => {}
-            CellText::Grapheme { base, zerowidth } => {
-                text.push(base);
-                text.extend(zerowidth.iter().copied());
-            }
+        if let grapheme @ CellText::Grapheme { .. } = cell_text(self.cell) {
+            grapheme.append_to(text);
         }
     }
 }

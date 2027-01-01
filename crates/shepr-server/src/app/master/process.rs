@@ -400,6 +400,12 @@ async fn exchange(
                     .read_exact(&mut digest)
                     .await
                     .map_err(|_| super::failure("Incomplete Claude launcher status"))?,
+                crate::claude::PATH_FAILED => {
+                    return Err(super::failure("Cannot read PATH for Claude Code"));
+                }
+                crate::claude::HOME_FAILED => {
+                    return Err(super::failure("Invalid HOME for Claude Code"));
+                }
                 crate::claude::MISSING => return Err(super::failure("Cannot find Claude Code")),
                 crate::claude::LOGIN_FAILED => return Err(super::failure("Claude login failed")),
                 crate::claude::NO_DIRECTORY => {

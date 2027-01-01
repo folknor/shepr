@@ -454,11 +454,7 @@ mod tests {
                     boot_id,
                     request_id,
                     result: Ok(shepr_protocol::command::EndpointReply::Interrupt(
-                        shepr_protocol::command::InterruptReply {
-                            id: params.id,
-                            sent: false,
-                            reason: Some("changed".into()),
-                        },
+                        shepr_protocol::command::InterruptReply::new(params.id, Err("changed")),
                     )),
                 },
             )
@@ -659,8 +655,10 @@ mod tests {
                 let update = session.next_update().await.expect("reply").expect("open");
                 if let Some(reply) = update.interrupts.first() {
                     assert_eq!(reply.id, 8);
-                    assert!(!reply.sent);
-                    assert_eq!(reply.reason.as_deref(), Some("changed"));
+                    assert_eq!(
+                        reply.clone().into_outcome(),
+                        Some(shepr_protocol::command::InterruptOutcome::Refused("changed".into()))
+                    );
                     break;
                 }
             }

@@ -3,12 +3,8 @@ use crate::limits::{
     MAX_PARAGRAPH_MOTION_ROWS, MAX_WORD_MOTION_ROWS, WORD_MOTION_INITIAL_WINDOW_ROWS,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TextClass {
-    Whitespace,
-    Separator,
-    Word,
-}
+use shepr_term::word::WordClass;
+use shepr_vt::{CellText, CellWide};
 
 /// A word-motion unit: one cell's text (or a line break when `point` is
 /// `None`). Rows are absolute.
@@ -16,7 +12,7 @@ enum TextClass {
 struct TextAtom {
     point: Option<TerminalTextPoint>,
     end_col: u16,
-    class: TextClass,
+    class: WordClass,
 }
 
 /// Where one cell's text sits in a [`LogicalTextLine`]. Rows are absolute.
@@ -37,16 +33,35 @@ pub(super) struct LogicalTextLine {
 }
 
 impl LogicalTextLine {
-    fn clear(&mut self) {
+    pub(super) fn push_cell(
+        &mut self,
+        start: TerminalTextPoint,
+        wide: CellWide,
+        text: CellText<'_>,
+    ) {
+        if wide.is_spacer() {
+            return;
+        }
+        let byte_start = self.text.len();
+        text.append_to(&mut self.text);
+        self.spans.push(TextSpan {
+            byte_start,
+            byte_end: self.text.len(),
+            start,
+            end: TerminalTextPoint::new(start.row, start.col.saturating_add(wide.columns() - 1)),
+        });
+    }
+
+    pub(super) fn clear(&mut self) {
         self.text.clear();
         self.spans.clear();
     }
 
-    fn is_empty(&self) -> bool {
+    pub(super) fn is_empty(&self) -> bool {
         self.text.is_empty() && self.spans.is_empty()
     }
 
-    fn trim_end(&mut self) {
+    pub(super) fn trim_end(&mut self) {
         let trimmed_len = self.text.trim_end().len();
         while self
             .spans
@@ -59,130 +74,41 @@ impl LogicalTextLine {
     }
 }
 
-/// Assembles terminal cells, fed row by row, into logical lines (for search)
-/// and word atoms (for word motion). Cells arrive as text, so the live
-/// terminal can feed it straight from its grid without building per-cell
-/// copies, and lines are handed over one at a time as they complete, so a
-/// search never holds the whole history's text.
-pub(super) struct TextBufferBuilder {
-    build_lines: bool,
-    build_atoms: bool,
-    pub(super) line: LogicalTextLine,
-    /// `line` holds a completed line the reader has seen; the next cell
-    /// starts a new one.
-    line_complete: bool,
-    atoms: Vec<TextAtom>,
-}
-
-impl TextBufferBuilder {
-    pub(super) fn new(build_lines: bool, build_atoms: bool) -> Self {
-        Self {
-            build_lines,
-            build_atoms,
-            line: LogicalTextLine::default(),
-            line_complete: false,
-            atoms: Vec::new(),
-        }
-    }
-
-    pub(super) fn push_cell(
-        &mut self,
-        row: AbsRow,
-        col: u16,
-        wide: shepr_vt::CellWide,
-        text: &str,
-    ) {
-        if self.line_complete {
-            self.line.clear();
-            self.line_complete = false;
-        }
-        match wide {
-            shepr_vt::CellWide::SpacerTail => {}
-            shepr_vt::CellWide::SpacerHead => {
-                // The blank a wide character leaves at a soft wrap belongs to
-                // the word around it, and to no text.
-                if self.build_atoms {
-                    let class = self
-                        .atoms
-                        .last()
-                        .map_or(TextClass::Whitespace, |atom| atom.class);
-                    self.atoms.push(TextAtom {
-                        point: Some(TerminalTextPoint { row, col }),
-                        end_col: col,
-                        class,
-                    });
-                }
-            }
-            shepr_vt::CellWide::Narrow | shepr_vt::CellWide::Wide => {
-                let width = wide.columns();
-                let start = TerminalTextPoint { row, col };
-                let end = TerminalTextPoint {
-                    row,
-                    col: col.saturating_add(width - 1),
-                };
-                if self.build_lines {
-                    let byte_start = self.line.text.len();
-                    self.line.text.push_str(text);
-                    let byte_end = self.line.text.len();
-                    self.line.spans.push(TextSpan {
-                        byte_start,
-                        byte_end,
-                        start,
-                        end,
-                    });
-                }
-                if self.build_atoms {
-                    self.atoms.push(TextAtom {
-                        point: Some(start),
-                        end_col: end.col,
-                        class: text_class(text),
-                    });
-                }
-            }
-        }
-    }
-
-    /// Ends a row. Returns whether it completed a logical line, which is then
-    /// in `self.line` until the next cell arrives.
-    pub(super) fn end_row(&mut self, soft_wrapped: bool) -> bool {
-        if soft_wrapped {
-            return false;
-        }
-        if self.build_lines {
-            self.line.trim_end();
-            self.line_complete = true;
-        }
-        if self.build_atoms {
-            self.atoms.push(TextAtom {
-                point: None,
-                end_col: 0,
-                class: TextClass::Whitespace,
-            });
-        }
-        true
-    }
-
-    /// Forgets a partially assembled line (its first rows were evicted
-    /// while a chunked scan had the lock released).
-    pub(super) fn discard_line(&mut self) {
-        self.line.clear();
-        self.line_complete = false;
-    }
-
-    /// The text of rows after the last hard line break (the buffer ended on
-    /// a soft-wrapped row), untrimmed, if there is any.
-    pub(super) fn trailing_line(&self) -> Option<&LogicalTextLine> {
-        (self.build_lines && !self.line_complete && !self.line.is_empty()).then_some(&self.line)
-    }
-}
-
 /// Word atoms over a window of rows.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct RetainedTextBuffer {
     atoms: Vec<TextAtom>,
 }
 
 impl RetainedTextBuffer {
+    fn push_cell(&mut self, point: TerminalTextPoint, wide: CellWide, text: CellText<'_>) {
+        let class = match wide {
+            CellWide::SpacerTail => return,
+            // The gap before a wrapped wide glyph belongs to the preceding word.
+            CellWide::SpacerHead => self
+                .atoms
+                .last()
+                .map_or(WordClass::Whitespace, |atom| atom.class),
+            CellWide::Narrow | CellWide::Wide => match text {
+                CellText::Empty => WordClass::Whitespace,
+                CellText::Grapheme { base, .. } => shepr_term::word::classify(base),
+            },
+        };
+        self.atoms.push(TextAtom {
+            point: Some(point),
+            end_col: point.col.saturating_add(wide.columns() - 1),
+            class,
+        });
+    }
+
+    fn hard_break(&mut self) {
+        self.atoms.push(TextAtom {
+            point: None,
+            end_col: 0,
+            class: WordClass::Whitespace,
+        });
+    }
+
     /// Word atoms for screen rows `start..end` of the live terminal, with
     /// absolute rows, plus how the first and last row wrap.
     fn live_words(
@@ -190,26 +116,25 @@ impl RetainedTextBuffer {
         start: usize,
         end: usize,
     ) -> Option<(Self, shepr_vt::RowWrap, shepr_vt::RowWrap)> {
-        let mut builder = TextBufferBuilder::new(false, true);
-        let mut scratch = String::new();
+        let mut buffer = Self::default();
         let mut first = None;
         let mut last = shepr_vt::RowWrap::default();
         for y in start..end {
             let screen_row = ScreenRow(y);
             let row = terminal.absolute_row_for_screen(screen_row);
-            let wrap =
-                terminal.visit_screen_row_text(screen_row, &mut scratch, |col, wide, text| {
-                    builder.push_cell(row, col, wide, text);
-                })?;
-            builder.end_row(wrap.soft_wrapped);
+            let physical = terminal.screen_text_row(screen_row)?;
+            for (col, wide, text) in physical.cells() {
+                buffer.push_cell(TerminalTextPoint::new(row, col), wide, text);
+            }
+            let wrap = physical.wrap;
+            if !wrap.soft_wrapped {
+                buffer.hard_break();
+            }
             if first.is_none() {
                 first = Some(wrap);
             }
             last = wrap;
         }
-        let buffer = Self {
-            atoms: builder.atoms,
-        };
         Some((buffer, first.unwrap_or_default(), last))
     }
 
@@ -236,7 +161,7 @@ impl RetainedTextBuffer {
     fn next_word_start(&self, current: usize) -> Option<TerminalTextPoint> {
         let current_class = self.atoms.get(current)?.class;
         let mut next = current.saturating_add(1);
-        if current_class != TextClass::Whitespace {
+        if current_class != WordClass::Whitespace {
             while self
                 .atoms
                 .get(next)
@@ -248,7 +173,7 @@ impl RetainedTextBuffer {
         while self
             .atoms
             .get(next)
-            .is_some_and(|atom| atom.class == TextClass::Whitespace)
+            .is_some_and(|atom| atom.class == WordClass::Whitespace)
         {
             next += 1;
         }
@@ -260,7 +185,7 @@ impl RetainedTextBuffer {
         while self
             .atoms
             .get(previous)
-            .is_some_and(|atom| atom.class == TextClass::Whitespace)
+            .is_some_and(|atom| atom.class == WordClass::Whitespace)
         {
             previous = previous.checked_sub(1)?;
         }
@@ -281,7 +206,7 @@ impl RetainedTextBuffer {
         while self
             .atoms
             .get(next)
-            .is_some_and(|atom| atom.class == TextClass::Whitespace)
+            .is_some_and(|atom| atom.class == WordClass::Whitespace)
         {
             next += 1;
         }
@@ -301,12 +226,12 @@ impl RetainedTextBuffer {
         if self
             .atoms
             .get(current)
-            .is_some_and(|atom| atom.class != TextClass::Whitespace)
+            .is_some_and(|atom| atom.class != WordClass::Whitespace)
         {
             while self
                 .atoms
                 .get(next)
-                .is_some_and(|atom| atom.class != TextClass::Whitespace)
+                .is_some_and(|atom| atom.class != WordClass::Whitespace)
             {
                 next += 1;
             }
@@ -314,7 +239,7 @@ impl RetainedTextBuffer {
         while self
             .atoms
             .get(next)
-            .is_some_and(|atom| atom.class == TextClass::Whitespace)
+            .is_some_and(|atom| atom.class == WordClass::Whitespace)
         {
             next += 1;
         }
@@ -326,7 +251,7 @@ impl RetainedTextBuffer {
         while self
             .atoms
             .get(previous)
-            .is_some_and(|atom| atom.class == TextClass::Whitespace)
+            .is_some_and(|atom| atom.class == WordClass::Whitespace)
         {
             previous = previous.checked_sub(1)?;
         }
@@ -334,7 +259,7 @@ impl RetainedTextBuffer {
             && self
                 .atoms
                 .get(previous - 1)
-                .is_some_and(|atom| atom.class != TextClass::Whitespace)
+                .is_some_and(|atom| atom.class != WordClass::Whitespace)
         {
             previous -= 1;
         }
@@ -346,7 +271,7 @@ impl RetainedTextBuffer {
         while self
             .atoms
             .get(next)
-            .is_some_and(|atom| atom.class == TextClass::Whitespace)
+            .is_some_and(|atom| atom.class == WordClass::Whitespace)
         {
             next += 1;
         }
@@ -354,7 +279,7 @@ impl RetainedTextBuffer {
         while self
             .atoms
             .get(next + 1)
-            .is_some_and(|atom| atom.class != TextClass::Whitespace)
+            .is_some_and(|atom| atom.class != WordClass::Whitespace)
         {
             next += 1;
         }
@@ -389,18 +314,6 @@ impl RetainedTextBuffer {
             .rev()
             .find(|atom| atom.point.is_some())
             .is_some_and(|atom| atom.point == Some(point))
-    }
-}
-
-fn text_class(text: &str) -> TextClass {
-    use shepr_term::word::WordClass;
-    let Some(ch) = text.chars().next() else {
-        return TextClass::Whitespace;
-    };
-    match shepr_term::word::classify(ch) {
-        WordClass::Whitespace => TextClass::Whitespace,
-        WordClass::Separator => TextClass::Separator,
-        WordClass::Word => TextClass::Word,
     }
 }
 
@@ -695,17 +608,6 @@ pub(super) fn paragraph_motion_in(
     Ok(None)
 }
 
-#[cfg(test)]
-fn terminal_cell_text(graphemes: &[u32]) -> String {
-    if graphemes.is_empty() {
-        return " ".to_string();
-    }
-    graphemes
-        .iter()
-        .map(|codepoint| char::from_u32(*codepoint).unwrap_or(char::REPLACEMENT_CHARACTER))
-        .collect()
-}
-
 /// Word atoms plus the logical lines over owned rows 0.., for exercising
 /// search and word motion on hand-built cells; the live terminal streams
 /// straight from its grid.
@@ -720,8 +622,8 @@ pub(super) struct OwnedTextBuffer {
 #[cfg(test)]
 #[derive(Debug, Clone)]
 pub(super) struct OwnedTextCell {
-    pub(super) wide: shepr_vt::CellWide,
-    pub(super) graphemes: Vec<u32>,
+    pub(super) wide: CellWide,
+    pub(super) graphemes: Vec<char>,
 }
 
 #[cfg(test)]
@@ -734,27 +636,29 @@ pub(super) struct OwnedTextRow {
 #[cfg(test)]
 impl OwnedTextBuffer {
     pub(super) fn new(cols: u16, rows: Vec<OwnedTextRow>) -> Self {
-        let mut builder = TextBufferBuilder::new(true, true);
+        let mut words = RetainedTextBuffer::default();
+        let mut line = LogicalTextLine::default();
         let mut lines = Vec::new();
         for (row, screen_row) in (0u64..).zip(rows) {
-            let row = AbsRow(row);
             for (col, cell) in (0u16..).zip(&screen_row.cells) {
-                builder.push_cell(row, col, cell.wide, &terminal_cell_text(&cell.graphemes));
+                let point = TerminalTextPoint::new(AbsRow(row), col);
+                let text = match cell.graphemes.split_first() {
+                    Some((&base, zerowidth)) => CellText::Grapheme { base, zerowidth },
+                    None => CellText::Empty,
+                };
+                line.push_cell(point, cell.wide, text);
+                words.push_cell(point, cell.wide, text);
             }
-            if builder.end_row(screen_row.soft_wrapped) {
-                lines.push(std::mem::take(&mut builder.line));
+            if !screen_row.soft_wrapped {
+                words.hard_break();
+                line.trim_end();
+                lines.push(std::mem::take(&mut line));
             }
         }
-        if builder.trailing_line().is_some() {
-            lines.push(std::mem::take(&mut builder.line));
+        if !line.is_empty() {
+            lines.push(line);
         }
-        Self {
-            words: RetainedTextBuffer {
-                atoms: builder.atoms,
-            },
-            cols,
-            lines,
-        }
+        Self { words, cols, lines }
     }
 
     pub(super) fn from_terminal(terminal: &shepr_vt::Terminal) -> Self {
@@ -766,7 +670,7 @@ impl OwnedTextBuffer {
                 .visit_screen_row_text(shepr_vt::ScreenRow(row), &mut scratch, |_, wide, text| {
                     cells.push(OwnedTextCell {
                         wide,
-                        graphemes: text.chars().map(u32::from).collect(),
+                        graphemes: text.chars().collect(),
                     });
                 })
                 .expect("test precondition");

@@ -27,17 +27,12 @@ impl ProcessExit {
             Some(ProcessStatus::Success) => Self::Success,
             Some(ProcessStatus::Failed) => Self::Failed,
             Some(ProcessStatus::Usage) => Self::Usage,
-            Some(ProcessStatus::NoServer) => {
-                Self::Stop(shepr_launch::stop::ServerStopExit::NoServer)
-            }
-            Some(ProcessStatus::BootMismatch) => {
-                Self::Stop(shepr_launch::stop::ServerStopExit::BootMismatch)
-            }
-            // The daemon-only codes (`AlreadyRunning`, `ConfigRefused`) are
-            // never a CLI result: no CLI command returns them today, so they
-            // are reported as invalid and fail. A CLI command that one day
-            // legitimately returns one must get its own arm here.
-            Some(ProcessStatus::AlreadyRunning | ProcessStatus::ConfigRefused) | None => {
+            // Only stop may return additional CLI statuses. Reject daemon
+            // codes and unknown values even if they fit in an exit byte.
+            _ => {
+                if let Some(exit) = shepr_launch::stop::ServerStopExit::from_code(code) {
+                    return Self::Stop(exit);
+                }
                 shepr_platform::structured_log!(
                     ERROR,
                     event = cli.exit_status,
@@ -151,18 +146,11 @@ fn launch_with_args(raw_args: &[String]) -> CliResult<ProcessExit> {
             Ok(ProcessExit::Success)
         }
         cli::Launch::Cli(command) => cli::run(&command).map(ProcessExit::from_cli_code),
-        cli::Launch::Client => launch_client(ClientLaunch::Direct),
-        cli::Launch::Tui => launch_client(ClientLaunch::Tui),
+        cli::Launch::Tui => launch_client(),
     }
 }
 
-#[derive(Clone, Copy)]
-enum ClientLaunch {
-    Direct,
-    Tui,
-}
-
-fn launch_client(mode: ClientLaunch) -> CliResult<ProcessExit> {
+fn launch_client() -> CliResult<ProcessExit> {
     // Resolve the typed pane markers before reading client.toml. A same-profile
     // pane is refused even when the file is broken.
     let paths = shepr_paths::AppPaths::resolve_for_client()
@@ -171,20 +159,7 @@ fn launch_client(mode: ClientLaunch) -> CliResult<ProcessExit> {
             quip: random_nested_message(),
         })?;
     let loaded_config = shepr_config::load_client_validated(&paths).map_err(CliError::Config)?;
-    let paths = loaded_config.paths();
-
-    match mode {
-        ClientLaunch::Direct => {
-            init_client_logging(paths)?;
-            cli::finish_client(
-                shepr_client::run_client(&loaded_config, paths),
-                paths.server_address(),
-                !loaded_config.machines().is_empty(),
-            )
-            .map(ProcessExit::from_cli_code)
-        }
-        ClientLaunch::Tui => tui::launch(&loaded_config, paths),
-    }
+    tui::launch(&loaded_config, loaded_config.paths())
 }
 
 /// Runs the remote side of the SSH bridge in `mode`. A bridge that fails before
@@ -217,9 +192,8 @@ fn finish_bridge(outcome: shepr_remote::RemoteBridgeOutcome) -> CliResult<Proces
 }
 
 /// Installs the process-wide client logger before client or bridge code logs.
-/// Every path into `shepr_client` (the TUI launch and the `client` command)
-/// and the remote client bridge call it once; the client library installs none
-/// of its own. The bridge writes to the host's client log, never stdout, which
+/// The TUI, remote bridge and remote wait each call it once. The client
+/// library installs none of its own. The bridge logs to a file because stdout
 /// carries the relayed stream. A log file that cannot be opened is reported on
 /// stderr.
 fn init_client_logging(paths: &shepr_paths::AppPaths) -> io::Result<()> {

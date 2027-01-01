@@ -81,6 +81,46 @@ const PREVIOUS: &str = "previous.lua";
 #[derive(Clone)]
 struct Files(PathBuf);
 
+// A complete slot is one file so rotation and rollback move its origin too.
+// The leading NUL cannot start a valid Lua chunk. Reset can save arbitrary
+// broken files, so keep a literal copy of this marker outside the stack.
+const BUILTIN: &str = "\0shepr:built-in";
+
+#[derive(Debug)]
+enum Backup {
+    BuiltIn,
+    Custom(String),
+}
+
+impl Backup {
+    fn decode(text: String) -> Self {
+        if text == BUILTIN {
+            Self::BuiltIn
+        } else {
+            Self::Custom(text)
+        }
+    }
+
+    fn script(&self) -> &str {
+        match self {
+            Self::BuiltIn => DEFAULT,
+            Self::Custom(text) => text,
+        }
+    }
+
+    fn installed(self) -> Option<String> {
+        match self {
+            Self::BuiltIn => None,
+            Self::Custom(text) => Some(text),
+        }
+    }
+}
+
+enum Edit<'a> {
+    Apply { source: String, base: Option<&'a str> },
+    Undo { evidence: Option<(&'a str, &'a str)> },
+}
+
 fn stage_file(path: &Path, text: &str) -> io::Result<()> {
     create_private_file(path)?.write_all(text.as_bytes())
 }
@@ -145,14 +185,14 @@ impl Files {
 
     // Inspect and undo must agree on the revision offered to Master. Only
     // consume skipped slots when the selected script is actually installed.
-    fn undo_target(&self) -> io::Result<(Option<String>, Vec<String>)> {
+    fn undo_target(&self) -> io::Result<(Option<Backup>, Vec<String>)> {
         self.find_backup(|source| self.check(source))
     }
 
     fn find_backup(
         &self,
         check: impl Fn(&str) -> io::Result<()>,
-    ) -> io::Result<(Option<String>, Vec<String>)> {
+    ) -> io::Result<(Option<Backup>, Vec<String>)> {
         let mut skipped = Vec::new();
         for slot in Self::slots() {
             // An incomplete check cannot justify consuming a newer step.
@@ -168,21 +208,24 @@ impl Files {
             };
             match read_source(&path) {
                 Ok(None) => break,
-                Ok(Some(source)) => match check(&source) {
-                    Ok(()) => return Ok((Some(source), skipped)),
-                    Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                        let message = error
-                            .to_string()
-                            .replace("layout.lua:", &format!("{slot}:"));
-                        skipped.push(format!("Skipped {slot} ({message})"));
+                Ok(Some(source)) => {
+                    let target = Backup::decode(source);
+                    match check(target.script()) {
+                        Ok(()) => return Ok((Some(target), skipped)),
+                        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                            let message = error
+                                .to_string()
+                                .replace("layout.lua:", &format!("{slot}:"));
+                            skipped.push(format!("Skipped {slot} ({message})"));
+                        }
+                        Err(error) => {
+                            return Err(blocked(io::Error::new(
+                                error.kind(),
+                                format!("{}: {error}", path.display()),
+                            )));
+                        }
                     }
-                    Err(error) => {
-                        return Err(blocked(io::Error::new(
-                            error.kind(),
-                            format!("{}: {error}", path.display()),
-                        )));
-                    }
-                },
+                }
                 Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                     skipped.push(format!("Skipped {slot} ({error})"));
                 }
@@ -228,6 +271,9 @@ impl Files {
             Err(e) => return Err(e),
         }
         let Err(history) = self.transaction(|directory, saved| {
+            if matches!(self.read(), Ok(Some(s)) if s == BUILTIN) {
+                return Err(io::Error::other("reserved history marker"));
+            }
             self.remember(directory, saved)?;
             fs::rename(self.path(), self.previous())
         }) else {
@@ -245,16 +291,16 @@ impl Files {
         )))
     }
 
-    fn change(
-        &self,
-        source: Option<String>,
-        expected: Option<(&str, Option<&str>)>,
-    ) -> io::Result<(Option<String>, Option<String>)> {
+    fn change(&self, edit: Edit<'_>) -> io::Result<(Option<String>, Option<String>)> {
         let _guard = acquire_flock_lock(&self.edit_lock(), LockWait::FailIfHeld)?;
-        let undo = source.is_none();
-        let (target, skipped) = match source {
-            Some(s) => (Some(s), Vec::new()),
-            None => self.undo_target()?,
+        let undo = matches!(&edit, Edit::Undo { .. });
+        let (target, skipped, base, backup) = match edit {
+            Edit::Apply { source, base } => (Some(Backup::Custom(source)), Vec::new(), base, None),
+            Edit::Undo { evidence } => {
+                let (target, skipped) = self.undo_target()?;
+                let (base, backup) = evidence.unzip();
+                (target, skipped, base, backup)
+            }
         };
         let next = target.ok_or_else(|| {
             if skipped.is_empty() {
@@ -262,14 +308,14 @@ impl Files {
             } else {
                 io::Error::other(format!("No usable previous layout. {}", skipped.join("\n")))
             }
-        })?;
+        })?.installed();
         let old = self.read().map_err(io::Error::other)?;
-        if let Some((base, backup)) = expected {
+        if let Some(base) = base {
             if revision(&Ok(old.clone())) != base {
                 return Err(io::Error::other("Layout changed. Inspect again."));
             }
             if let Some(previous) = backup {
-                if revision(&Ok(Some(next.clone()))) != previous {
+                if revision(&Ok(next.clone())) != previous {
                     return Err(io::Error::other("Undo target changed. Inspect again."));
                 }
                 for (_, report) in self.windows()? {
@@ -289,7 +335,7 @@ impl Files {
                     io::Error::other(format!("Fix or reset layout.lua before applying. {error}"))
                 })?;
             }
-            self.check(&next)?;
+            self.check(next.as_deref().unwrap_or(DEFAULT))?;
         }
         if self.read().map_err(io::Error::other)? != old {
             return Err(io::Error::other(
@@ -302,26 +348,26 @@ impl Files {
                 for _ in 0..=skipped.len() {
                     self.pop_backup()?;
                 }
-                if next != DEFAULT {
-                    replace(&self.path(), &next)?;
+                if let Some(text) = &next {
+                    replace(&self.path(), text)?;
                 } else if old.is_some() {
                     fs::remove_file(self.path())?;
                 }
                 Ok(())
             })?;
             let notice = (!skipped.is_empty()).then(|| skipped.join("\n"));
-            return Ok(((next != DEFAULT).then_some(next), notice));
+            return Ok((next, notice));
         }
-        if old.as_deref() == Some(&next) {
+        if old == next {
             return Ok((old, None));
         }
         self.publish_pair(
-            old.as_deref().unwrap_or(DEFAULT),
-            &next,
+            old.as_deref().unwrap_or(BUILTIN),
+            next.as_deref().expect("apply has a script"),
             stage_file,
             |from, to| fs::rename(from, to),
         )?;
-        Ok((Some(next), None))
+        Ok((next, None))
     }
 
     // Stage both files before rotating history.
@@ -539,8 +585,10 @@ impl Live {
         }
     }
 
-    pub(super) fn is_default(&self) -> bool {
-        self.active == "default"
+    pub(super) fn uses_default_rail(&self) -> bool {
+        static COPY: std::sync::LazyLock<String> =
+            std::sync::LazyLock::new(|| revision(&Ok(Some(DEFAULT.into()))));
+        self.active == "default" || self.active == COPY.as_str()
     }
 }
 
@@ -854,6 +902,35 @@ mod tests {
     }
 
     #[test]
+    fn history_resolves_absence_against_the_running_build() {
+        let root = ScratchDir::new("layout-origin");
+        let files = Files(root.path().to_owned());
+        for (slot, saved) in [(BUILTIN, None), (DEFAULT, Some(DEFAULT)), ("old bundle", Some("old bundle"))] {
+            fs::write(files.previous(), slot).expect("save");
+            let (target, _) = files.find_backup(|text| {
+                assert_eq!(text, saved.unwrap_or(DEFAULT));
+                Ok(())
+            }).expect("inspect");
+            assert_eq!(target.expect("slot").installed().as_deref(), saved);
+        }
+        fs::write(files.path(), BUILTIN).expect("broken override");
+        assert!(files.reset(None).expect("reset").is_some());
+        assert_eq!(read(&files.previous()), Ok(Some("old bundle".into())));
+    }
+
+    #[test]
+    fn first_publication_saves_a_step_even_for_an_exported_copy() {
+        let root = ScratchDir::new("layout-copy");
+        let files = Files(root.path().to_owned());
+        files
+            .publish_pair(BUILTIN, DEFAULT, stage_file, |a, b| fs::rename(a, b))
+            .expect("publish");
+        assert_eq!(files.read(), Ok(Some(DEFAULT.into())));
+        let (target, _) = files.find_backup(|_| Ok(())).expect("inspect");
+        assert!(matches!(target, Some(Backup::BuiltIn)));
+    }
+
+    #[test]
     fn reset_notice_is_not_a_rejection() {
         let mut live = Live {
             viewport: opening_size(),
@@ -867,6 +944,12 @@ mod tests {
             reset: false,
         };
         assert_eq!(live.rejection(), None);
+        assert!(live.uses_default_rail());
+        live.active = revision(&Ok(Some(DEFAULT.into())));
+        assert_ne!(live.active, "default");
+        assert!(live.uses_default_rail());
+        live.active = revision(&Ok(Some(format!("{DEFAULT}\n"))));
+        assert!(!live.uses_default_rail());
         live.rejected = true;
         live.error = Some("bad syntax".into());
         assert_eq!(live.rejection(), Some("bad syntax"));
@@ -944,7 +1027,7 @@ mod tests {
                 Ok(())
             })
             .expect("completed check");
-        assert_eq!(target.as_deref(), Some("older"));
+        assert_eq!(target.and_then(Backup::installed).as_deref(), Some("older"));
         assert!(skipped[0].contains("previous.lua:1:6"));
         assert!(!skipped[0].contains("layout.lua:"));
     }
@@ -967,7 +1050,7 @@ mod tests {
         fs::write(root.join("previous.lua"), [0xff]).expect("newest");
         fs::write(root.join("undo-1.lua"), [0xfe]).expect("older");
         let error = files
-            .change(None, None)
+            .change(Edit::Undo { evidence: None })
             .expect_err("no usable step")
             .to_string();
         assert!(error.contains("Skipped previous.lua"));

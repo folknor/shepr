@@ -5,7 +5,7 @@ use clap::ArgMatches;
 use shepr_api::client::{ApiClient, ApiClientError};
 use shepr_api::schema::{Request, ResponseResult};
 use shepr_launch::invocation::{
-    COMMAND_CLIENT, COMMAND_DETECT, COMMAND_MAN, COMMAND_REMOTE_CLIENT_BRIDGE,
+    COMMAND_DETECT, COMMAND_MAN, COMMAND_REMOTE_CLIENT_BRIDGE,
     COMMAND_REMOTE_WAIT_FOR_SERVER, COMMAND_STATUS, COMMAND_STOP, FLAG_START,
     option_name_from_flag,
 };
@@ -57,7 +57,6 @@ pub(crate) enum Launch {
     Help,
     Version,
     Tui,
-    Client,
     /// The SSH bridge that only attaches to this host's running server.
     ClientBridge,
     /// The SSH bridge that starts this host's server when none runs, for a
@@ -118,7 +117,6 @@ pub(crate) fn parse_launch(args: &[String]) -> Result<Launch, i32> {
         Ok(matches) => {
             let launch = match matches.subcommand() {
                 None => Launch::Tui,
-                Some((COMMAND_CLIENT, _)) => Launch::Client,
                 Some((COMMAND_REMOTE_CLIENT_BRIDGE, bridge)) => {
                     let start = matches::try_value(bridge, option_name_from_flag(FLAG_START))
                         .map_err(|error| {
@@ -257,11 +255,7 @@ pub(crate) fn run(command: &CliCommand) -> CliResult<i32> {
                 status::run_status_command(*command, paths)
             })
         }
-        CliCommand::Stop(command) => {
-            run_with_paths(matches!(command, stop::Command::All), |paths| {
-                stop::run_stop_command(command, paths)
-            })
-        }
+        CliCommand::Stop(command) => stop::run_stop_command(command),
         CliCommand::MasterDrive => {
             // Local caller only. Reuse public parsing without printing any
             // arguments on errors or allowing a nested receive operation.
@@ -470,7 +464,7 @@ mod tests {
             ("detect", &["detect", "capture", "w1:p1"]),
             ("man", &["man"]),
         ];
-        let launch_only = ["client", "remote-client-bridge", "remote-wait-for-server"];
+        let launch_only = ["remote-client-bridge", "remote-wait-for-server"];
         let spec = super::spec::command();
         let mut spec_groups = spec
             .get_subcommands()
@@ -621,7 +615,7 @@ mod tests {
             parse(&["remote-wait-for-server"]),
             Launch::WaitForServer
         ));
-        assert!(matches!(parse(&["client"]), Launch::Client));
+        assert_eq!(parse_error(&["client"]).exit_code(), 2);
         assert!(matches!(parse(&[]), Launch::Tui));
     }
 

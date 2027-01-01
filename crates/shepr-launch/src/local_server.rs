@@ -118,11 +118,7 @@ impl LaunchError {
             // or restarting while the boot probe talks to it), is transient;
             // any other IO failure is the host's to fix.
             Self::LaunchLock(error) | Self::Io(error) => {
-                if crate::failure::launch_io_allows_retry(error.kind()) {
-                    Retry
-                } else {
-                    Repair
-                }
+                RemoteFailureClass::launch_io(error.kind())
             }
         }
     }
@@ -595,19 +591,13 @@ pub fn sibling_server_status() -> SiblingServerJson {
             parse_server_version_line(&line).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("unrecognized --version output {:?}", line.trim()),
+                    format!("unrecognized --version output {line:?}"),
                 )
             })
         });
-    match identity {
-        Ok((version, build_id)) => SiblingServerJson {
-            binary: Some(binary.display().to_string()),
-            identity: Ok(shepr_protocol::BuildVersion { version, build_id }),
-        },
-        Err(error) => SiblingServerJson {
-            binary: Some(binary.display().to_string()),
-            identity: Err(error.to_string()),
-        },
+    SiblingServerJson {
+        binary: Some(binary.display().to_string()),
+        identity: identity.map_err(|error| error.to_string()),
     }
 }
 

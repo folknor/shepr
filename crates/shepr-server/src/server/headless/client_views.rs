@@ -291,8 +291,8 @@ impl HeadlessServer {
     /// The geometry a drive start creates its workspace in. A sole presenting
     /// client sizes every workspace, hidden ones included (see
     /// `workspace_geometry_source`), so its agent starts at the size it keeps.
-    /// With several presenting nobody views the new workspace yet and the rule
-    /// names no one, so it starts at the headless size, as with none.
+    /// With several presenting there is no viewer at launch. Start at the
+    /// headless size and settle any vacant locations after creation.
     pub(super) fn drive_start_geometry(&self) -> SpawnGeometry {
         let mut presenting = self.clients.presenting().map(|(&client_id, _)| client_id);
         let sole = presenting.next().filter(|_| presenting.next().is_none());
@@ -343,17 +343,23 @@ impl HeadlessServer {
                 return false;
             }
         }
-        self.immediate_pty_sources_dirty = true;
         if let (Some(client_id), Some(workspace)) =
             (source, self.app.state().workspaces().as_slice().last())
         {
             self.clients
                 .set_geometry_controller(workspace.id(), client_id);
         }
+        self.settle_workspace_creation();
+        true
+    }
+
+    /// Creation without navigation preserves every live location. If the
+    /// session was empty, clients with no location can now present a pane.
+    pub(super) fn settle_workspace_creation(&mut self) {
+        self.immediate_pty_sources_dirty = true;
         self.reconcile_client_shell_locations();
         self.reapply_controlled_shell_workspace_geometry();
         self.sync_pane_focus();
-        true
     }
 
     /// The pane a client's keyboard reaches: the focused pane of the workspace

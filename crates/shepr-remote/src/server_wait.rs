@@ -72,26 +72,15 @@ pub fn wait_for_server(paths: &shepr_paths::AppPaths) -> io::Result<ServerWaitEn
             max: SERVER_WAIT_MAX,
         },
     )
-    .map_err(|error| classified_wait_failure(&error))
 }
 
-/// Classifies failures from the remote wait. A broken or unreachable socket
-/// can clear on retry; failures such as a bad runtime path or denied access
-/// still need repair on the host.
-fn classified_wait_failure(error: &io::Error) -> io::Error {
-    let transient = shepr_launch::failure::is_link_error_kind(error.kind())
-        || matches!(
-            error.kind(),
-            io::ErrorKind::Interrupted
-                | io::ErrorKind::WouldBlock
-                | io::ErrorKind::ConnectionAborted
-                | io::ErrorKind::UnexpectedEof
-                | io::ErrorKind::BrokenPipe
-        );
-    let class = if transient {
-        RemoteFailureClass::Retry
-    } else {
-        RemoteFailureClass::Repair
+/// Polling the directory and stdin can be interrupted or temporarily
+/// unavailable independently of the server probe.
+fn watch_failure(error: &io::Error) -> io::Error {
+    let class = match error.kind() {
+        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => RemoteFailureClass::Retry,
+        kind if shepr_launch::failure::is_link_error_kind(kind) => RemoteFailureClass::Retry,
+        kind => RemoteFailureClass::launch_io(kind),
     };
     crate::host::classified_bridge_failure(class, error.kind(), error)
 }
@@ -128,9 +117,10 @@ fn wait_for_server_with(
     times: WaitTimes,
 ) -> io::Result<ServerWaitEnd> {
     let (Some(dir), Some(socket_name)) = (socket.parent(), socket.file_name()) else {
-        return Err(io::Error::new(
+        return Err(crate::host::classified_bridge_failure(
+            RemoteFailureClass::Repair,
             io::ErrorKind::InvalidInput,
-            "server socket has no name",
+            &"server socket has no name",
         ));
     };
     // clock-io-ok: the longest life bounds a real wait on another process.
@@ -167,7 +157,13 @@ fn wait_for_server_with(
                 }
             }
         }
-        let seen = check_server()?;
+        let seen = check_server().map_err(|error| {
+            crate::host::classified_bridge_failure(
+                RemoteFailureClass::launch_io(error.kind()),
+                error.kind(),
+                &error,
+            )
+        })?;
         if seen == ServerSeen::Ready {
             return Ok(ServerWaitEnd::Ready);
         }
@@ -180,9 +176,13 @@ fn wait_for_server_with(
             (_, None) => times.unwatched_recheck,
         };
         let wake = match &watch {
-            Some(watch) => watch.wait_for_entry(input, socket_name, remaining.min(recheck))?,
+            Some(watch) => watch
+                .wait_for_entry(input, socket_name, remaining.min(recheck))
+                .map_err(|error| watch_failure(&error))?,
             None => {
-                if shepr_platform::poll_fd_readable(input, remaining.min(recheck))? {
+                if shepr_platform::poll_fd_readable(input, remaining.min(recheck))
+                    .map_err(|error| watch_failure(&error))?
+                {
                     DirectoryWake::Input
                 } else {
                     DirectoryWake::TimedOut
@@ -194,7 +194,9 @@ fn wait_for_server_with(
             // watches whatever directory has its pathname then.
             watch = None;
         }
-        if wake == DirectoryWake::Input && input_closed(input)? {
+        if wake == DirectoryWake::Input
+            && input_closed(input).map_err(|error| watch_failure(&error))?
+        {
             return Ok(ServerWaitEnd::ClientGone);
         }
     }
@@ -246,6 +248,31 @@ mod tests {
             ServerSeen::Ready
         } else {
             ServerSeen::Absent
+        }
+    }
+
+    #[test]
+    fn a_failed_wait_probe_reports_the_same_class_as_launch() {
+        let scratch = shepr_test_support::ScratchDir::new("server-wait-probe");
+        let socket = scratch.join("server.sock");
+        for kind in [
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::HostUnreachable,
+            io::ErrorKind::NetworkUnreachable,
+            io::ErrorKind::NetworkDown,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::PermissionDenied,
+        ] {
+            let error = wait_for_server_with(&socket, -1, || Err(kind.into()), watched_times())
+                .expect_err("failed presence check");
+            let class = local_server::LaunchError::Io(kind.into()).remote_failure_class();
+            let marker = crate::host::BRIDGE_FAILURE_MARKER;
+            assert_eq!(error.kind(), kind);
+            assert_eq!(
+                error.to_string().lines().next(),
+                Some(format!("{marker}{}", class.token()).as_str())
+            );
         }
     }
 

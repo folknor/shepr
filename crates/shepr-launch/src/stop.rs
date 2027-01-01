@@ -21,31 +21,17 @@ use crate::limits::{
     STOP_WAIT_TIMEOUT,
 };
 
-/// The exit status `shepr stop` ends with when no server is running at
-/// the address, so a caller that ran it over SSH can tell "the server already
-/// exited" from any other failure without parsing stderr.
-// limits-exempt: process exit status shared by the stop command and its SSH caller.
-const NO_SERVER_EXIT_CODE: i32 = crate::process_status::ProcessStatus::NoServer as i32;
-
-/// The exit status `shepr stop --expect-boot` ends with when a different
-/// boot is found, either at the stop request or while the named boot shuts
-/// down, so an SSH caller can identify a changed occupant without parsing stderr.
-// limits-exempt: process exit status shared by the stop command and its SSH caller.
-const BOOT_MISMATCH_EXIT_CODE: i32 = crate::process_status::ProcessStatus::BootMismatch as i32;
-
-/// A server-stop outcome that a caller can distinguish by process exit code.
-/// The CLI uses this to encode the outcome; SSH callers use it to decode it.
-#[repr(i32)]
+/// The CLI encodes these outcomes so SSH can distinguish an absent server
+/// from a changed boot without parsing stderr.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServerStopExit {
-    NoServer = NO_SERVER_EXIT_CODE,
-    BootMismatch = BOOT_MISMATCH_EXIT_CODE,
+    NoServer,
+    BootMismatch,
 }
 
 impl ServerStopExit {
-    /// The process exit status for this stop outcome.
     pub const fn code(self) -> i32 {
-        self as i32
+        self.process_status().code() as i32
     }
 
     pub const fn process_status(self) -> crate::process_status::ProcessStatus {
@@ -64,12 +50,10 @@ impl ServerStopExit {
     }
 
     /// Decodes a process exit status emitted by `shepr stop`.
-    pub const fn from_code(code: i32) -> Option<Self> {
-        match code {
-            NO_SERVER_EXIT_CODE => Some(Self::NoServer),
-            BOOT_MISMATCH_EXIT_CODE => Some(Self::BootMismatch),
-            _ => None,
-        }
+    pub fn from_code(code: i32) -> Option<Self> {
+        [Self::NoServer, Self::BootMismatch]
+            .into_iter()
+            .find(|exit| exit.code() == code)
     }
 }
 
@@ -958,6 +942,17 @@ mod tests {
     use shepr_test_support::{IsolatedEnv, ScratchDir};
     use std::io::{BufRead, BufReader, Write};
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn only_stop_statuses_round_trip_as_stop_outcomes() {
+        for exit in [ServerStopExit::NoServer, ServerStopExit::BootMismatch] {
+            let code = i32::from(exit.process_status().code());
+            assert_eq!(ServerStopExit::from_code(code), Some(exit));
+            assert_eq!(ServerStopExit::from_code(code + 256), None);
+        }
+        assert_eq!(ServerStopExit::from_code(0), None);
+        assert_eq!(ServerStopExit::from_code(1), None);
+    }
 
     /// An isolated environment with config and state directories under its
     /// scratch HOME.

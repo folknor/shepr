@@ -186,7 +186,7 @@ pub(super) const MODES: &[ModeSpec] = &[
 // variant's index, and the table must end at the last variant, so the table
 // order matches the enum order and every variant has an entry.
 const _: () = {
-    assert!(MODES.len() == DecMode::InBandResize as usize + 1);
+    assert!(MODES.len() == DecMode::ALL.len());
     let mut index = 0;
     while index < MODES.len() {
         assert!(MODES[index].mode as usize == index);

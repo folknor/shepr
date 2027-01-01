@@ -20,7 +20,7 @@ pub(super) enum Panes {
 use shepr_client::WindowTarget;
 use shepr_protocol::{
     ClientShellAgent,
-    command::{CommandKind, InterruptReply, Observation},
+    command::{CommandKind, InterruptOutcome, Observation},
     names,
 };
 use tokio::sync::oneshot;
@@ -56,7 +56,7 @@ pub(super) enum Action {
         WindowTarget,
         ClientShellAgent,
         u64,
-        oneshot::Sender<InterruptReply>,
+        oneshot::Sender<InterruptOutcome>,
     ),
     Reattach(HostGeometry, Panes),
     Resize(HostGeometry),
@@ -491,7 +491,7 @@ async fn drive(
     let mut master =
         std::collections::HashMap::<u64, (WindowTarget, oneshot::Sender<MasterReply>)>::new();
     let mut queries = std::collections::HashMap::<u64, oneshot::Sender<names::Answer>>::new();
-    let mut interrupts = std::collections::HashMap::<u64, oneshot::Sender<InterruptReply>>::new();
+    let mut interrupts = std::collections::HashMap::<u64, oneshot::Sender<InterruptOutcome>>::new();
     let mut pending = None;
     let mut fleet = None;
     let mut deferred = false;
@@ -544,9 +544,7 @@ async fn drive(
                     if !tx.is_closed() && session.interrupt(&target, &agent, id) {
                         interrupts.insert(id, tx);
                     } else {
-                        drop(tx.send(InterruptReply {
-                            id, sent: false, reason: Some("Pane unavailable".into()),
-                        }));
+                        drop(tx.send(InterruptOutcome::Refused("Pane unavailable".into())));
                     }
                 }
                 Some(Action::Machine(id, action)) if pending.is_none() => {
@@ -630,8 +628,10 @@ async fn drive(
                     }
                 }
                 for reply in update.interrupts {
-                    if let Some(tx) = interrupts.remove(&reply.id) {
-                        drop(tx.send(reply));
+                    if let Some(tx) = interrupts.remove(&reply.id)
+                        && let Some(outcome) = reply.into_outcome()
+                    {
+                        drop(tx.send(outcome));
                     }
                 }
                 let mut display = updates.borrow().clone();

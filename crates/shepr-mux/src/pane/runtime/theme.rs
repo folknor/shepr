@@ -281,7 +281,7 @@ mod tests {
             core.terminal.write(b"1mX");
             assert_eq!(
                 core.terminal
-                    .read_text_screen(
+                    .selection_text(
                         shepr_vt::Point::new(shepr_vt::ScreenRow(0), 0),
                         shepr_vt::Point::new(shepr_vt::ScreenRow(0), 0),
                     )

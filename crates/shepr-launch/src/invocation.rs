@@ -69,10 +69,10 @@ pub fn server_version_line() -> String {
 
 /// Splits a [`server_version_line`] into the version and the build id. `None`
 /// for any other text.
-pub fn parse_server_version_line(line: &str) -> Option<(String, shepr_protocol::BuildIdentity)> {
-    let identity = line.trim().strip_prefix(SERVER_BINARY_NAME)?.trim();
-    let identity = identity.parse::<shepr_protocol::BuildVersion>().ok()?;
-    Some((identity.version, identity.build_id))
+pub fn parse_server_version_line(line: &str) -> Option<shepr_protocol::BuildVersion> {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    let identity = line.strip_prefix(SERVER_BINARY_NAME)?.strip_prefix(' ')?;
+    identity.parse().ok()
 }
 
 /// The local executable's default program name and CLI parser name, and the
@@ -157,24 +157,30 @@ mod tests {
 
     #[test]
     fn the_version_line_round_trips() {
-        let (version, build_id) =
+        let identity =
             parse_server_version_line(&server_version_line()).expect("own version line parses");
-        assert_eq!(version, shepr_protocol::PACKAGE_VERSION);
-        assert!(build_id.is_this_build());
+        assert_eq!(identity.version, shepr_protocol::PACKAGE_VERSION);
+        assert!(identity.build_id.is_this_build());
     }
 
     #[test]
     fn the_version_line_yields_the_version_and_build_id() {
         assert_eq!(
             parse_server_version_line("shepr-server 0.6.0+0123456789abcdef\n"),
-            Some((
-                "0.6.0".to_owned(),
-                "0123456789abcdef".parse().expect("build identity")
-            ))
+            Some(shepr_protocol::BuildVersion {
+                version: "0.6.0".to_owned(),
+                build_id: "0123456789abcdef".parse().expect("build identity"),
+            })
         );
         for bad in [
             "",
             "shepr 0.6.0+0123456789abcdef",
+            "shepr-server0.6.0+0123456789abcdef",
+            "shepr-server\t0.6.0+0123456789abcdef",
+            "shepr-server  0.6.0+0123456789abcdef",
+            "shepr-server 0.6.0+0123456789abcdef trailing",
+            "shepr-server 0.6.0+0123456789abcdef\nnoise",
+            "shepr-server 0.6.0+0123456789abcdef ",
             "shepr-server 0.6.0",
             "shepr-server +0123456789abcdef",
             "shepr-server 0.6.0+",

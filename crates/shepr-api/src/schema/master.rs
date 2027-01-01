@@ -177,6 +177,16 @@ pub enum Event {
 }
 
 impl Event {
+    /// Read returns a flat drive record. Keep its single-use offer in private
+    /// history for preflight. The transcript and model only need the evidence.
+    pub fn public_output(output: &serde_json::Value) -> serde_json::Value {
+        let mut value = output.clone();
+        if let Some(record) = value.as_object_mut() {
+            record.remove("offer");
+        }
+        value
+    }
+
     pub fn state(&self) -> State {
         match self {
             Self::Approval { .. } => State::Blocked,

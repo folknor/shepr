@@ -353,26 +353,67 @@ pub(super) fn foreground_agent(
     shepr_agent::parse_agent_label(&comm)
 }
 
+/// Every refusal precedes queueing. Losing the reply after dispatch cannot
+/// establish a refusal and must never cause a second Escape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InterruptRefusal {
+    Inactive,
+    Closed,
+    LostFocus,
+    AwaitingResume,
+    Unavailable,
+    Unsupported,
+    WorkChanged,
+    Duplicate,
+    ScreenUnavailable,
+    NotWorking,
+    MissingHint,
+    ForegroundChanged,
+    ScreenChanged,
+    QueueFailed,
+}
+
+impl std::fmt::Display for InterruptRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Inactive => "Inactive surface",
+            Self::Closed => "Pane closed",
+            Self::LostFocus => "Pane lost focus",
+            Self::AwaitingResume => "Agent awaiting resume",
+            Self::Unavailable => "Pane unavailable",
+            Self::Unsupported => "No verified interrupt key for this agent",
+            Self::WorkChanged => "Working agent changed or unavailable",
+            Self::Duplicate => "Already interrupted this work",
+            Self::ScreenUnavailable => "Agent screen unavailable",
+            Self::NotWorking => "Cannot confirm agent is still working",
+            Self::MissingHint => "No current Escape interrupt hint",
+            Self::ForegroundChanged => "Foreground agent changed or unavailable",
+            Self::ScreenChanged => "Agent screen changed",
+            Self::QueueFailed => "Interrupt key could not be queued",
+        })
+    }
+}
+
 pub(super) fn check_interrupt(
     q: &shepr_protocol::command::InterruptParams,
     agent: Option<shepr_agent::Agent>,
     state: shepr_agent::AgentState,
     seq: Option<shepr_agent::StateChangeSeq>,
     previous: Option<shepr_agent::StateChangeSeq>,
-) -> Result<(), &'static str> {
+) -> Result<(), InterruptRefusal> {
     use shepr_agent::{Agent, AgentState, StateChangeSeq};
     if !matches!(q.agent, Agent::Claude | Agent::Codex) {
-        return Err("No verified interrupt key for this agent");
+        return Err(InterruptRefusal::Unsupported);
     }
     if agent != Some(q.agent)
         || state != AgentState::Working
         || q.state_change_seq == StateChangeSeq::NEVER
         || seq != Some(q.state_change_seq)
     {
-        return Err("Working agent changed or unavailable");
+        return Err(InterruptRefusal::WorkChanged);
     }
     if previous == seq {
-        return Err("Already interrupted this work");
+        return Err(InterruptRefusal::Duplicate);
     }
     Ok(())
 }
@@ -382,17 +423,17 @@ pub(super) fn interrupt(
     runtime: &shepr_mux::pane::PaneRuntime,
     agent: shepr_agent::Agent,
     changed: &mut bool,
-) -> Result<(), &'static str> {
+) -> Result<(), InterruptRefusal> {
     let revision = runtime
         .read()
         .content_revision()
-        .ok_or("Agent screen unavailable")?;
+        .ok_or(InterruptRefusal::ScreenUnavailable)?;
     let input = runtime
         .read()
         .agent_detection_inputs()
-        .map_err(|_| "Agent screen unavailable")?;
+        .map_err(|_| InterruptRefusal::ScreenUnavailable)?;
     if screen_state(agent, &input) != shepr_agent::AgentState::Working {
-        return Err("Cannot confirm agent is still working");
+        return Err(InterruptRefusal::NotWorking);
     }
     // A working title alone can also mean background work. Codex can
     // remap this key. Require the agent's current interrupt hint.
@@ -408,10 +449,10 @@ pub(super) fn interrupt(
         line.split_once(" to interrupt")
             .is_some_and(|(before, _)| before.rsplit([' ', '(']).next() == Some("esc"))
     }) {
-        return Err("No current Escape interrupt hint");
+        return Err(InterruptRefusal::MissingHint);
     }
     if foreground(runtime) != Some(agent) {
-        return Err("Foreground agent changed or unavailable");
+        return Err(InterruptRefusal::ForegroundChanged);
     }
     match runtime.try_send_interrupt(revision) {
         Ok(true) => {
@@ -420,8 +461,8 @@ pub(super) fn interrupt(
             *changed |= runtime.scroll_reset().is_changed();
             Ok(())
         }
-        Ok(false) => Err("Agent screen changed"),
-        Err(_) => Err("Interrupt key could not be queued"),
+        Ok(false) => Err(InterruptRefusal::ScreenChanged),
+        Err(_) => Err(InterruptRefusal::QueueFailed),
     }
 }
 
@@ -749,7 +790,10 @@ mod tests {
         }
         assert!(check_interrupt(&q, Some(q.agent), working, Some(seq), None).is_ok());
         q.id += 1;
-        assert!(check_interrupt(&q, Some(q.agent), working, Some(seq), Some(seq)).is_err());
+        assert_eq!(
+            check_interrupt(&q, Some(q.agent), working, Some(seq), Some(seq)),
+            Err(InterruptRefusal::Duplicate)
+        );
         q.state_change_seq = next;
         assert!(check_interrupt(&q, Some(q.agent), working, Some(next), Some(seq)).is_ok());
         q.agent = Agent::Gemini;
@@ -771,7 +815,10 @@ mod tests {
             interrupt(probe, &runtime, Agent::Codex, &mut false)
         };
         assert!(send(foreground_agent).is_err());
-        assert!(send(|_| Some(Agent::Claude)).is_err());
+        assert_eq!(
+            send(|_| Some(Agent::Claude)),
+            Err(InterruptRefusal::ForegroundChanged)
+        );
         assert!(
             send(|r| {
                 r.test_process_pty_bytes(b"x");
@@ -781,7 +828,10 @@ mod tests {
         );
         assert!(rx.try_recv().is_err());
         send(|_| Some(Agent::Codex)).expect("working");
-        assert!(send(|_| Some(Agent::Codex)).is_err());
+        assert_eq!(
+            send(|_| Some(Agent::Codex)),
+            Err(InterruptRefusal::QueueFailed)
+        );
         assert_eq!(rx.try_recv().expect("one key"), Bytes::from_static(b"\x1b"));
         runtime
             .test_process_pty_bytes(b"Allow command?\r\npress enter to confirm or esc to cancel");

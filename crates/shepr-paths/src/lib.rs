@@ -27,7 +27,7 @@ pub use self::layout::{
     session_backup_directory, session_file_path, session_snapshot_directory,
     socket_startup_lock_path, ssh_metadata_directory, usage_sources_path,
 };
-pub use self::profile::{BuildProfile, in_own_profile_pane};
+pub use self::profile::BuildProfile;
 
 /// The integration installer lock directory beneath the XDG runtime root.
 /// Agent config is shared by build profiles and by servers with different

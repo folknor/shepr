@@ -64,7 +64,6 @@ impl Plan {
         };
         plan.place(&layout.root, full, &|w| match w {
             // Old layouts may still name the retired dictation slot.
-            Widget::Voice => false,
             Widget::Tabs => !master,
             Widget::Usage => usage,
             Widget::Notices => notices,
@@ -198,7 +197,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_voice_and_hidden_tabs_collapse_with_their_gaps() {
+    fn hidden_tabs_collapse_with_their_gaps() {
         let layout = Layout {
             style: Default::default(),
             root: Node {
@@ -207,10 +206,6 @@ mod tests {
                     axis: Axis::Column,
                     gap: 5,
                     children: vec![
-                        Node {
-                            size: Length::Pixels(28),
-                            content: Content::Widget(Widget::Voice),
-                        },
                         Node {
                             size: Length::Pixels(38),
                             content: Content::Widget(Widget::Tabs),

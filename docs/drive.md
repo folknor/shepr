@@ -25,6 +25,8 @@ Start opens interactive Claude Code by default. Use
 Add `--profile NAME` to select a hrafnar profile on the target. For example,
 `shepr drive start --agent codex --profile write-l4 dm6 straumr 'Review the tests'`
 uses the Codex entry of write-l4. Omit the option for the usual agent defaults.
+Without a profile, shepr leaves the Codex sandbox, approval policy and
+reasoning summaries to Codex.
 The JSON start accepts a `profile` string. A project can add profiles in
 `.hrafnar.toml`. Reusing a global name makes the selection invalid. Unknown
 names and missing harnesses stop the launch. Profile names must be nonempty
@@ -34,9 +36,10 @@ and rejects unknown fields.
 
 The result includes the chosen profile, model, effort and sandbox. Claude
 takes model and effort. When supplied, these settings must be nonempty
-and contain no whitespace, control characters or leading dash. Only Codex
-accepts a sandbox. It must be `read-only` (the default), `workspace-write`
-or `danger-full-access`.
+and contain no whitespace, control characters or leading dash.
+
+Only Codex profiles accept a sandbox. If the profile omits it, shepr passes
+`read-only`. The other choices are `workspace-write` and `danger-full-access`.
 Profiled Codex launches set approval to `never`, request detailed reasoning
 summaries and enable workspace network access for `workspace-write`.
 Interactive Codex still reads its own rules and config.
@@ -565,6 +568,8 @@ to `~/.local/state`. Debug builds use `shepr-dev-client` instead.
   `refused` means this request could not reach handoff. `unconfirmed`
   means handoff could not be ruled out. These describe the current
   request. Refusing a wait cannot rule out an earlier send.
+  While restoring panes, the server refuses drive requests and hook
+  reports. It does not queue them for when restore finishes.
 - Exit 0 means a report was obtained, including a pending or expired wait.
   Exit 1 indicates an error, including a failed launch or partial list.
   Check outcome even on errors. Usage errors exit 2. Configuration and

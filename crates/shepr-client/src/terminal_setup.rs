@@ -1,21 +1,19 @@
 //! Terminal setup and restoration for the rendered client.
 
 use std::io::{self, Write as _};
-use std::os::fd::{AsFd as _, AsRawFd as _};
+use std::os::fd::AsFd as _;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
 
-use crate::deadline::Deadline;
 use crate::input::EscapeDisambiguation;
-use crate::limits::{
-    HOST_INPUT_READ_CHUNK_BYTES, HOST_KEYBOARD_QUERY_TIMEOUT, MAX_BUFFERED_HOST_INPUT,
-};
+use crate::limits::{HOST_KEYBOARD_QUERY_TIMEOUT, MAX_BUFFERED_HOST_INPUT};
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
 use shepr_core::geometry::HostCell;
 use shepr_term::mouse::HostMouseCapture;
+use shepr_term::seq::PRIMARY_DEVICE_ATTRIBUTES_QUERY;
 use shepr_termio::host_term::modes::{HostKeyboardState, HostKeyboardUpdate, KeyboardModes};
+use shepr_termio::raw_input::probe::Probe;
 
 // ---------------------------------------------------------------------------
 // Terminal setup / restore
@@ -125,65 +123,28 @@ pub(super) struct TerminalGuard {
 fn query_host_escape_disambiguation(
     writer: &mut impl io::Write,
 ) -> (EscapeDisambiguation, bool, Vec<u8>) {
-    let mut buffered_input = Vec::new();
     if let Err(err) = writer
         .write_all(shepr_termio::host_term::modes::HOST_KEYBOARD_QUERY_SEQUENCE)
+        .and_then(|()| writer.write_all(PRIMARY_DEVICE_ATTRIBUTES_QUERY))
         .and_then(|()| writer.flush())
     {
         tracing::debug!(error = %err, "host keyboard enhancement query unavailable");
-        return (EscapeDisambiguation::Inactive, false, buffered_input);
+        return (EscapeDisambiguation::Inactive, false, Vec::new());
     }
 
-    // Bypass StdinLock's shared buffer so poll and read observe the same bytes.
-    let stdin = io::stdin();
-    let stdin_fd = stdin.as_raw_fd();
-    // clock-io-ok: bound the host terminal query and its poll/read loop.
-    let deadline = Deadline::after(Instant::now(), HOST_KEYBOARD_QUERY_TIMEOUT);
-    let mut responses = shepr_termio::input::raw_input::HostKeyboardProbeResponses::default();
-    while !responses.primary_device_attributes && buffered_input.len() < MAX_BUFFERED_HOST_INPUT {
-        // clock-io-ok: account for elapsed poll and read time in the query budget.
-        let Some(remaining) = deadline.remaining(Instant::now()) else {
-            break;
-        };
-        match shepr_platform::poll_fd_readable(stdin_fd, remaining) {
-            Ok(true) => {}
-            Ok(false) => break,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => {
-                tracing::debug!(error = %err, "host keyboard enhancement query read unavailable");
-                break;
-            }
-        }
-
-        let mut scratch = [0u8; HOST_INPUT_READ_CHUNK_BYTES];
-        let capacity = MAX_BUFFERED_HOST_INPUT - buffered_input.len();
-        let read_limit = capacity.min(scratch.len());
-        match shepr_platform::read_fd(stdin_fd, &mut scratch[..read_limit]) {
-            Ok(0) => break,
-            Ok(read) => {
-                buffered_input.extend_from_slice(&scratch[..read]);
-                shepr_termio::input::raw_input::consume_host_keyboard_probe_responses(
-                    &mut buffered_input,
-                    &mut responses,
-                );
-            }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => {
-                tracing::debug!(error = %err, "host keyboard enhancement query read failed");
-                break;
-            }
-        }
+    let mut probe = Probe::default();
+    if let Err(err) = probe.read_keyboard(HOST_KEYBOARD_QUERY_TIMEOUT, MAX_BUFFERED_HOST_INPUT) {
+        tracing::debug!(error = %err, "host keyboard enhancement query read failed");
     }
-
-    let escape_disambiguation = if host_escape_disambiguation_confirmed(&responses) {
+    let escape_disambiguation = if host_escape_disambiguation_confirmed(&probe.responses) {
         EscapeDisambiguation::Active
     } else {
         EscapeDisambiguation::Inactive
     };
     (
         escape_disambiguation,
-        host_keyboard_event_types_confirmed(&responses),
-        buffered_input,
+        host_keyboard_event_types_confirmed(&probe.responses),
+        probe.into_input(),
     )
 }
 
@@ -924,74 +885,52 @@ mod tests {
         let stream = b"before\x1b[?7u-middle-\x1b[?1;2cafter";
 
         for split in 1..stream.len() {
-            let mut buffered = Vec::new();
-            let mut responses =
-                shepr_termio::input::raw_input::HostKeyboardProbeResponses::default();
-            buffered.extend_from_slice(&stream[..split]);
-            shepr_termio::input::raw_input::consume_host_keyboard_probe_responses(
-                &mut buffered,
-                &mut responses,
-            );
-            buffered.extend_from_slice(&stream[split..]);
-            shepr_termio::input::raw_input::consume_host_keyboard_probe_responses(
-                &mut buffered,
-                &mut responses,
-            );
-
+            let mut probe = Probe::default();
+            probe.push(&stream[..split], |_| {});
+            probe.push(&stream[split..], |_| {});
+            let responses = &probe.responses;
             assert_eq!(
                 responses.flags,
                 Some(shepr_protocol::KittyKeyboardFlags::from_bits_retain(7)),
                 "split {split}"
             );
             assert!(responses.primary_device_attributes, "split {split}");
-            assert_eq!(buffered, b"before-middle-after", "split {split}");
+            assert_eq!(probe.into_input(), b"before-middle-after", "split {split}");
         }
     }
 
     #[test]
     fn host_keyboard_probe_preserves_typed_input_before_responses() {
-        let mut buffered = b"aPtyped\x1b[?7u\x1b[?1;2c".to_vec();
-        let mut responses = shepr_termio::input::raw_input::HostKeyboardProbeResponses::default();
+        let mut probe = Probe::default();
+        probe.push(b"aPtyped\x1b[?7u\x1b[?1;2c", |_| {});
+        let responses = &probe.responses;
 
-        shepr_termio::input::raw_input::consume_host_keyboard_probe_responses(
-            &mut buffered,
-            &mut responses,
-        );
-
-        assert!(host_escape_disambiguation_confirmed(&responses));
-        assert_eq!(buffered, b"aPtyped");
+        assert!(host_escape_disambiguation_confirmed(responses));
+        assert_eq!(probe.into_input(), b"aPtyped");
     }
 
     #[test]
     fn host_keyboard_probe_requires_disambiguation_bit_and_device_attributes() {
         for (flags, expected) in [(0, false), (2, false), (7, true)] {
-            let mut buffered = format!("\x1b[?{flags}u\x1b[?1;2c").into_bytes();
-            let mut responses =
-                shepr_termio::input::raw_input::HostKeyboardProbeResponses::default();
+            let buffered = format!("\x1b[?{flags}u\x1b[?1;2c").into_bytes();
+            let mut probe = Probe::default();
+            probe.push(&buffered, |_| {});
+            let responses = &probe.responses;
 
-            shepr_termio::input::raw_input::consume_host_keyboard_probe_responses(
-                &mut buffered,
-                &mut responses,
-            );
-
-            assert_eq!(host_escape_disambiguation_confirmed(&responses), expected);
-            assert!(buffered.is_empty());
+            assert_eq!(host_escape_disambiguation_confirmed(responses), expected);
+            assert!(probe.into_input().is_empty());
         }
     }
 
     #[test]
     fn host_keyboard_probe_requires_flags_before_device_attributes() {
-        let mut buffered = b"\x1b[?1;2c\x1b[?7uinput".to_vec();
-        let mut responses = shepr_termio::input::raw_input::HostKeyboardProbeResponses::default();
-
-        shepr_termio::input::raw_input::consume_host_keyboard_probe_responses(
-            &mut buffered,
-            &mut responses,
-        );
+        let mut probe = Probe::default();
+        probe.push(b"\x1b[?1;2c\x1b[?7uinput", |_| {});
+        let responses = &probe.responses;
 
         assert_eq!(responses.flags, None);
         assert!(responses.primary_device_attributes);
-        assert_eq!(buffered, b"input");
+        assert_eq!(probe.into_input(), b"input");
     }
 
     #[test]
@@ -1056,31 +995,24 @@ mod tests {
     #[test]
     fn host_keyboard_probe_preserves_response_shaped_payloads() {
         let opaque = b"\x1b[200~paste \x1b[?1u \x1b[?1;2c\x1b[201~-\x1bPdata \x1b[?7u\x1b\\";
-        let mut buffered = [opaque.as_slice(), b"\x1b[?7u\x1b[?1;2c"].concat();
-        let mut responses = shepr_termio::input::raw_input::HostKeyboardProbeResponses::default();
+        let buffered = [opaque.as_slice(), b"\x1b[?7u\x1b[?1;2c"].concat();
+        let mut probe = Probe::default();
+        probe.push(&buffered, |_| {});
+        let responses = &probe.responses;
 
-        shepr_termio::input::raw_input::consume_host_keyboard_probe_responses(
-            &mut buffered,
-            &mut responses,
-        );
-
-        assert!(host_escape_disambiguation_confirmed(&responses));
-        assert_eq!(buffered, opaque);
+        assert!(host_escape_disambiguation_confirmed(responses));
+        assert_eq!(probe.into_input(), opaque);
     }
 
     #[test]
     fn host_keyboard_probe_preserves_malformed_responses() {
-        let mut buffered = b"a\x1b[?7;1ub\x1b[?65536uc".to_vec();
-        let mut responses = shepr_termio::input::raw_input::HostKeyboardProbeResponses::default();
-
-        shepr_termio::input::raw_input::consume_host_keyboard_probe_responses(
-            &mut buffered,
-            &mut responses,
-        );
+        let mut probe = Probe::default();
+        probe.push(b"a\x1b[?7;1ub\x1b[?65536uc", |_| {});
+        let responses = &probe.responses;
 
         assert_eq!(responses.flags, None);
         assert!(!responses.primary_device_attributes);
-        assert_eq!(buffered, b"a\x1b[?7;1ub\x1b[?65536uc");
+        assert_eq!(probe.into_input(), b"a\x1b[?7;1ub\x1b[?65536uc");
     }
 
     #[test]
@@ -1455,8 +1387,9 @@ mod tests {
         assert!(output.ends_with(b"\x1b[?1016h"), "{output:?}");
         assert_eq!(
             shepr_termio::host_term::modes::HOST_KEYBOARD_QUERY_SEQUENCE,
-            b"\x1b[?u\x1b[c"
+            b"\x1b[?u"
         );
+        assert_eq!(PRIMARY_DEVICE_ATTRIBUTES_QUERY, b"\x1b[c");
     }
 
     #[test]

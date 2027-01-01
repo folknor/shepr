@@ -79,6 +79,9 @@ fn render(events: &[Event]) -> Vec<Value> {
                 }
                 value
             }
+            Event::Report { output, started } => {
+                json!({"kind":"report","output":Event::public_output(output),"started":started})
+            }
             _ => json!(event),
         })
         .collect()

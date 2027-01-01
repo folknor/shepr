@@ -6,6 +6,7 @@ use crate::shell::navigation::location::{Location, LocationTarget, PinnedLocatio
 use crate::shell::state::{ClientShellAction, ClientShellMode};
 use crate::shell::state::{ClientShellInput, ClientShellState, Repaint};
 use crate::shell::{EndpointNotice, EndpointNoticeKind};
+use shepr_protocol::{ClientShellSnapshot, ConnectionGeneration, WorkspaceId};
 
 /// Display-only continuity while a direct focus request awaits its authoritative snapshot.
 pub(in crate::shell) struct PendingWorkspaceHighlight {
@@ -30,7 +31,7 @@ impl PinnedLocation {
     pub(in crate::shell) fn matches_workspace(
         &self,
         endpoint_id: &ClientEndpointId,
-        workspace_id: &shepr_protocol::WorkspaceId,
+        workspace_id: &WorkspaceId,
     ) -> bool {
         self.matches(endpoint_id, LocationTarget::Workspace(*workspace_id))
     }
@@ -44,23 +45,29 @@ impl PinnedLocation {
     }
 }
 
-pub(super) fn workspace_navigation_targets(
+fn eligible_workspaces(
     endpoints: &[ClientShellEndpoint],
-) -> Vec<PinnedLocation> {
-    let mut targets = Vec::new();
-    for endpoint in endpoints {
+) -> impl DoubleEndedIterator<
+    Item = (&ClientEndpointId, &ClientShellSnapshot, ConnectionGeneration),
+> {
+    endpoints.iter().filter_map(|endpoint| {
         if endpoint.state.stale() {
-            continue;
+            return None;
         }
-        let Some(snapshot) = endpoint.snapshot() else {
-            continue;
-        };
-        let Some(generation) = endpoint.snapshot_generation() else {
-            continue;
-        };
+        Some((
+            &endpoint.endpoint_id,
+            endpoint.snapshot()?,
+            endpoint.snapshot_generation()?,
+        ))
+    })
+}
+
+fn workspace_navigation_targets(endpoints: &[ClientShellEndpoint]) -> Vec<PinnedLocation> {
+    let mut targets = Vec::new();
+    for (endpoint, snapshot, generation) in eligible_workspaces(endpoints) {
         for workspace in &snapshot.workspaces {
             targets.push(PinnedLocation::new(
-                Location::workspace(endpoint.endpoint_id.clone(), workspace.workspace_id),
+                Location::workspace(endpoint.clone(), workspace.workspace_id),
                 snapshot.boot_id.clone(),
                 generation,
             ));
@@ -69,7 +76,46 @@ pub(super) fn workspace_navigation_targets(
     targets
 }
 
+fn other_workspace<T: Copy>(
+    mut rows: impl Iterator<Item = T>,
+    current: impl Fn(T) -> bool,
+) -> Option<T> {
+    let first = rows.next()?;
+    if current(first) {
+        return rows.next();
+    }
+    if rows.any(current) {
+        return rows.next().or(Some(first));
+    }
+    Some(first)
+}
+
 impl ClientShellState {
+    /// Numbered picks stay on the presented machine. Only relative moves
+    /// wrap through the fleet. Borrow the rows so a window frame can ask if
+    /// a move exists without allocating a list of pinned locations.
+    pub(in crate::shell) fn workspace_step(
+        &self,
+        backwards: bool,
+    ) -> Option<(&ClientEndpointId, WorkspaceId)> {
+        let presented = self.endpoints.presented();
+        let active = self.endpoints.active.snapshot();
+        let focused = active.and_then(|s| s.focused_workspace_id);
+        let fleet = self.multi_endpoint_active();
+        let local = active.filter(|_| !fleet).map(|s| (presented, s));
+        let machines = eligible_workspaces(if fleet { &self.endpoints } else { &[] })
+            .map(|(id, snapshot, _)| (id, snapshot));
+        let rows = local.into_iter().chain(machines).flat_map(|(id, snapshot)| {
+            snapshot.workspaces.iter().map(move |w| (id, w.workspace_id))
+        });
+        let current = |(id, workspace)| id == presented && Some(workspace) == focused;
+        if backwards {
+            other_workspace(rows.rev(), current)
+        } else {
+            other_workspace(rows, current)
+        }
+    }
+
     pub(super) fn keep_workspace_highlight_until_snapshot(
         &mut self,
         target: PinnedLocation,
@@ -127,7 +173,7 @@ impl ClientShellState {
     pub(in crate::shell) fn navigation_target(
         &self,
         endpoint_id: &ClientEndpointId,
-        workspace_id: &shepr_protocol::WorkspaceId,
+        workspace_id: &WorkspaceId,
     ) -> Option<PinnedLocation> {
         let endpoint = self
             .endpoints
@@ -193,8 +239,8 @@ impl ClientShellState {
         &self,
         id: &ClientEndpointId,
         boot: &shepr_protocol::BootId,
-        generation: shepr_protocol::ConnectionGeneration,
-    ) -> Option<&shepr_protocol::ClientShellSnapshot> {
+        generation: ConnectionGeneration,
+    ) -> Option<&ClientShellSnapshot> {
         self.endpoints
             .iter()
             .find(|endpoint| {

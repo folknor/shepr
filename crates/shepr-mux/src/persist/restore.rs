@@ -1,6 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-use crate::pane::PaneRuntime;
+use crate::pane::PaneRuntimeRegistry;
 use crate::terminal::{PaneStartFailure, TerminalState};
 use crate::workspace::{PaneTree, SavedTreeState, TreePlan, Workspace, WorkspaceChrome};
 
@@ -8,8 +8,7 @@ use shepr_core::absolute_path::AbsolutePath;
 use shepr_core::layout::PaneId;
 use shepr_protocol::{PublicPaneId, WorkspaceId};
 
-use super::schema::PaneSnapshot;
-use super::schema::{SessionSnapshot, WorkspaceSnapshot};
+use super::schema::{PaneSnapshot, SavedAgent, SessionSnapshot, WorkspaceSnapshot};
 
 /// Validated state plus child launch descriptions. Building this plan requires
 /// no runtime, PTY, channels, or filesystem probes.
@@ -54,7 +53,7 @@ struct RestoredLaunch {
 
 impl SessionRestorePlan {
     pub(super) fn launch(mut self, launcher: &crate::pane::PaneLauncher) -> RestoredSession {
-        let mut terminal_runtimes = HashMap::new();
+        let mut terminal_runtimes = PaneRuntimeRegistry::default();
         for launch in self.launches {
             let result = launcher.launch(crate::pane::PaneLaunchRequest {
                 pane_id: launch.pane_id,
@@ -66,7 +65,13 @@ impl SessionRestorePlan {
             });
             match result {
                 Ok(runtime) => {
-                    terminal_runtimes.insert(launch.pane_id, runtime);
+                    if !terminal_runtimes.insert_new(launch.pane_id, runtime) {
+                        shepr_platform::structured_log!(
+                            ERROR, event = persist.restore, outcome = Duplicate,
+                            public_pane_id = %launch.public_id,
+                            "dropping a second runtime for the same restored pane"
+                        );
+                    }
                 }
                 Err(err) => {
                     // Every launcher refusal logs its stage and both pane identities.
@@ -104,7 +109,7 @@ impl SessionRestorePlan {
 /// clamping.
 pub(super) struct RestoredSession {
     pub(super) workspaces: Vec<Workspace>,
-    pub(super) terminal_runtimes: HashMap<PaneId, PaneRuntime>,
+    pub(super) terminal_runtimes: PaneRuntimeRegistry,
     /// The saved bookmarked workspace as an index into `workspaces`; if it was
     /// dropped, its nearest surviving neighbour. `None` if nothing was
     /// bookmarked or nothing survived.
@@ -324,18 +329,6 @@ fn restore_workspace(
     let mut launches = Vec::new();
     let mut dropped_sessions = Vec::new();
     let built = plan.build(|pane_id, saved| {
-        if let Some(unusable) = &saved.unusable_agent_session {
-            let public_id = PublicPaneId::new(&workspace_id, saved.public_number);
-            shepr_platform::structured_log!(
-                WARN, event = persist.restore, outcome = Invalid,
-                workspace = %workspace_id,
-                public_pane_id = %public_id,
-                source = unusable.source.as_deref().unwrap_or("unknown"),
-                error = %unusable.error,
-                "dropping saved agent session this build cannot use"
-            );
-            dropped_sessions.push(public_id);
-        }
         // Nothing here looks at the saved directory: restore runs on the
         // server's startup path, and a stat of a directory on a hung mount
         // would hold the server before it serves anyone. The pane's launch
@@ -345,24 +338,47 @@ fn restore_workspace(
         if let Some(label) = &saved.label {
             terminal.set_manual_label(label.clone());
         }
-        if let Some(session) = &saved.agent_session {
-            let plan = session.resume_plan();
-            if resumed_agent_sessions.insert(plan.key().clone()) {
-                terminal.ownership_mut().seed_restore(session.clone());
-                return terminal.with_pending_agent_resume_plan(plan);
+        let waiting = match saved.saved_agent() {
+            SavedAgent::Plain => None,
+            SavedAgent::Waiting(agent) => Some(agent),
+            SavedAgent::Damaged {
+                agent,
+                source,
+                error,
+            } => {
+                let public_id = PublicPaneId::new(&workspace_id, saved.public_number);
+                shepr_platform::structured_log!(
+                    WARN, event = persist.restore, outcome = Invalid,
+                    workspace = %workspace_id,
+                    public_pane_id = %public_id,
+                    source = source.unwrap_or("unknown"),
+                    error = %error,
+                    "dropping saved agent session this build cannot use"
+                );
+                dropped_sessions.push(public_id);
+                // The shell choice and its next save both require a known
+                // Agent. Without one, keep the pane as a plain shell. Guessing
+                // a kind would persist a false identity across restarts.
+                agent
             }
-            // Never offer the same conversation twice, even in different workspaces.
-            let public_id = PublicPaneId::new(&workspace_id, saved.public_number);
-            shepr_platform::structured_log!(
-                WARN, event = persist.restore, outcome = Duplicate,
-                public_pane_id = %public_id,
-                "another restored pane already owns this session"
-            );
-            dropped_sessions.push(public_id);
-            terminal.wait_for_shell(session.agent());
-            return terminal;
-        }
-        if let Some(agent) = saved.agent {
+            SavedAgent::Resumable(session) => {
+                let plan = session.resume_plan();
+                if resumed_agent_sessions.insert(plan.key().clone()) {
+                    terminal.ownership_mut().seed_restore(session.clone());
+                    return terminal.with_pending_agent_resume_plan(plan);
+                }
+                // Never offer the same conversation twice, even in different workspaces.
+                let public_id = PublicPaneId::new(&workspace_id, saved.public_number);
+                shepr_platform::structured_log!(
+                    WARN, event = persist.restore, outcome = Duplicate,
+                    public_pane_id = %public_id,
+                    "another restored pane already owns this session"
+                );
+                dropped_sessions.push(public_id);
+                Some(session.agent())
+            }
+        };
+        if let Some(agent) = waiting {
             terminal.wait_for_shell(agent);
             return terminal;
         }
@@ -743,6 +759,63 @@ mod tests {
     }
 
     #[test]
+    fn damaged_agent_json_never_reserves_a_conversation() {
+        use shepr_agent::Agent::{Codex, Pi};
+
+        // Keep the original spelling. A JSON Value would erase duplicates.
+        for (fields, waiting) in [
+            (
+                r#""agent_session":{"source":"shepr:codex","session_ref":{"kind":"id","value":"a","value":"b"}}"#,
+                Some(Codex),
+            ),
+            (
+                r#""agent_session":{"source":"shepr:codex","source":"shepr:pi","session_ref":{"kind":"id","value":"b"}}"#,
+                None,
+            ),
+            (
+                r#""agent":"pi","agent_session":{"source":"shepr:codex","session_ref":{"kind":"id","value":"b"}}"#,
+                Some(Pi),
+            ),
+            (
+                r#""agent_session":{"source":"shepr:removed","session_ref":{"kind":"id","value":"b"}}"#,
+                None,
+            ),
+        ] {
+            let mut snapshot = one_pane_session_in(Path::new("/"));
+            let json = format!(r#"{{"cwd":"/","public_number":1,"label":null,{fields}}}"#);
+            *only_pane_mut(&mut snapshot.workspaces[0]) =
+                serde_json::from_str(&json).expect("damage stays local to the session");
+            let mut valid = pane_snapshot(1);
+            valid.agent_session = Some(persisted_test_session(
+                "shepr:codex",
+                shepr_agent::resume::AgentSessionRef::id("b").expect("session id"),
+            ));
+            snapshot.workspaces.push(workspace_snapshot(
+                "w2",
+                "valid",
+                LayoutSnapshot::Pane(valid),
+            ));
+            let plan = plan_restore(
+                &snapshot,
+                test_geometry(12, 40),
+                &mut crate::workspace::WorkspaceIdAllocator::new(),
+            );
+            let workspace = &plan.workspaces[0];
+            let resume = root_terminal(workspace).agent_resume();
+            assert!(resume.plan().is_none(), "{fields}");
+            let later = root_terminal(&plan.workspaces[1]).agent_resume();
+            assert!(later.plan().is_some(), "{fields}");
+            assert_eq!(resume.waiting_agent(), waiting, "{fields}");
+            assert_eq!(plan.launches.is_empty(), waiting.is_some(), "{fields}");
+            assert_eq!(
+                plan.damage.dropped_agent_sessions,
+                vec![PublicPaneId::new(&workspace.id(), number(1))],
+                "{fields}"
+            );
+        }
+    }
+
+    #[test]
     fn only_one_pane_offers_a_duplicate_session() {
         let cwd = Path::new("/__shepr_plan_agent_directory__");
         let mut snapshot = one_pane_session_in(cwd);
@@ -753,7 +826,7 @@ mod tests {
             shepr_agent::resume::AgentSessionRef::id("planned-session").expect("session id"),
         ));
         let mut duplicate = pane.clone();
-        duplicate.agent = Some(shepr_agent::Agent::Pi);
+        duplicate.agent = Some(shepr_agent::Agent::Codex);
         duplicate.public_number = number(2);
         let first = pane.clone();
         workspace.next_public_pane_number = number(3);
@@ -930,7 +1003,6 @@ mod tests {
             // directory that is gone leaves one whose shell never launches.
             let runtimeless = resume || missing_shell;
             assert_eq!(runtimes.is_empty(), runtimeless, "{case}");
-            let mut runtimes = crate::pane::PaneRuntimeRegistry::from(runtimes);
             let workspaces = WorkspaceSet::restored(
                 crate::workspace::WorkspaceIdAllocator::new(),
                 workspaces,
@@ -952,7 +1024,7 @@ mod tests {
                 resume.then_some("codex-session"),
                 "{case}"
             );
-            for (_, runtime) in runtimes.drain() {
+            for (_, runtime) in runtimes {
                 drop(runtime);
             }
         }
@@ -1330,7 +1402,6 @@ mod tests {
                 &Arc::new(RenderSignal::new()),
                 &Arc::default(),
             );
-            let runtimes = crate::pane::PaneRuntimeRegistry::from(runtimes);
             let workspaces = WorkspaceSet::restored(
                 crate::workspace::WorkspaceIdAllocator::new(),
                 workspaces,

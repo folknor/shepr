@@ -134,14 +134,17 @@ fn shared_remote_text_filter_keeps_printable_lines_and_rejects_controls() {
             .to_string(),
         "Warning: added host\nbanner ?2J caf\u{e9}\ttab"
     );
-    assert_eq!(
-        remote_display_value(Some("build id")).to_string(),
-        "build id"
-    );
-    assert_eq!(
-        remote_display_value(Some("bad\tvalue")).to_string(),
-        "unknown"
-    );
+    for bad in ["", "bad\tvalue", "x\n", "\r", "\x1b", "\u{9b}", "\u{2028}", "\u{2029}"] {
+        assert_eq!(RemoteText::single_line(bad).to_string(), "unknown");
+    }
+}
+
+#[test]
+fn an_unresponsive_server_names_its_unicode_socket() {
+    let path = "/run/bl\u{e5} mappe/shepr.sock";
+    let status = status_json("unresponsive", false).replace("/run/shepr.sock", path);
+    let error = parse_remote_server_status_json(&status).expect_err("unresponsive");
+    assert!(error.to_string().contains(path), "{error}");
 }
 
 #[test]

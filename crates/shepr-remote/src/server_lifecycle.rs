@@ -65,21 +65,10 @@ pub(crate) fn parse_remote_server_status_json(status: &str) -> io::Result<Remote
         ServerStatus::Unresponsive => {
             Err(io::Error::other(EndpointFailure::remote_repair(format!(
                 "the remote shepr server at {} is not answering status requests",
-                remote_display_value(Some(&parsed.socket))
+                RemoteText::single_line(&parsed.socket)
             ))))
         }
     }
-}
-
-/// A remote-reported display value (a version, build id or socket path),
-/// restricted to printable ASCII and spaces, else `unknown`.
-pub(crate) fn remote_display_value(value: Option<&str>) -> RemoteText {
-    let value = value
-        .filter(|value| {
-            !value.is_empty() && value.chars().all(|ch| ch.is_ascii_graphic() || ch == ' ')
-        })
-        .unwrap_or("unknown");
-    RemoteText::from_untrusted(value)
 }
 
 /// Before an operator's Restart starts this build's server on a machine:

@@ -36,25 +36,23 @@ pub(super) fn parse(matches: &clap::ArgMatches) -> Option<Command> {
 /// server, which the operator asked for by running it. With no server running
 /// it exits with `ServerStopExit::NoServer`, and a refused conditional stop
 /// with `ServerStopExit::BootMismatch` (see `CliError::exit_code`).
-pub(super) fn run_stop_command(
-    command: &Command,
-    paths: &shepr_paths::AppPaths,
-) -> super::CliResult<i32> {
+pub(super) fn run_stop_command(command: &Command) -> super::CliResult<i32> {
     let Command::Local { expected_boot } = command else {
         // The local leg would end this pane's shell, and this command with it,
         // before the local row and the exit status are written. The rule is the
         // one that refuses the TUI in a pane of a server of its own profile.
-        if shepr_paths::in_own_profile_pane() {
+        let Some(paths) = shepr_paths::AppPaths::resolve_for_client()? else {
             return Err(super::CliError::Message(
                 "stop --all cannot run from a pane of this server because stopping it closes the command; \
                  run it from another terminal"
                     .to_owned(),
             ));
-        }
-        return stop_everywhere(paths);
+        };
+        return stop_everywhere(&paths);
     };
-    let (result, notice) = with_notice(paths, std::io::stderr().lock(), || {
-        shepr_launch::stop::stop_active_server(paths, expected_boot.as_ref())
+    let paths = super::resolve_app_paths()?;
+    let (result, notice) = with_notice(&paths, std::io::stderr().lock(), || {
+        shepr_launch::stop::stop_active_server(&paths, expected_boot.as_ref())
     });
     result.map_err(super::CliError::ServerStop)?;
     notice?;
@@ -284,11 +282,48 @@ mod tests {
             shepr_core::env::EnvVar::SheprBuildProfile,
             shepr_paths::BuildProfile::current().marker(),
         );
-        let paths = shepr_paths::AppPaths::resolve_with_config().expect("paths resolve");
-        let command = Command::All;
         assert!(matches!(
-            run_stop_command(&command, &paths),
+            run_stop_command(&Command::All),
             Err(super::super::CliError::Message(message)) if message.contains("stop --all")
+        ));
+    }
+
+    #[test]
+    fn stop_all_checks_pane_markers_before_resolving_fleet_config() {
+        use shepr_core::env::EnvVar;
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let env = crate::test_support::IsolatedEnv::new();
+        env.set(EnvVar::XdgConfigHome, "relative");
+        for value in [OsStr::new(" 1"), OsStr::from_bytes(&[0xff]), OsStr::new("0")] {
+            env.set(EnvVar::SheprEnv, value);
+            assert!(matches!(
+                run_stop_command(&Command::All),
+                Err(super::super::CliError::Paths(error))
+                    if error.messages().iter().any(|line| line.contains("SHEPR_ENV"))
+            ));
+        }
+    }
+
+    #[test]
+    fn stop_all_reaches_config_in_a_foreign_pane() {
+        use shepr_core::env::{EnvVar, SHEPR_ENV_IN_PANE};
+        use shepr_paths::BuildProfile;
+
+        let env = crate::test_support::IsolatedEnv::new();
+        let other = match BuildProfile::current() {
+            BuildProfile::Dev => BuildProfile::Release,
+            BuildProfile::Release => BuildProfile::Dev,
+        };
+        env.set(EnvVar::SheprEnv, SHEPR_ENV_IN_PANE);
+        env.set(EnvVar::SheprBuildProfile, other.marker());
+        env.set(EnvVar::SheprSocketPath, "relative");
+        env.set(EnvVar::XdgConfigHome, "relative");
+        assert!(matches!(
+            run_stop_command(&Command::All),
+            Err(super::super::CliError::Paths(error))
+                if error.messages().iter().any(|line| line.contains("XDG_CONFIG_HOME"))
         ));
     }
 

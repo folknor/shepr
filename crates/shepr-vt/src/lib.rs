@@ -47,8 +47,8 @@ mod read;
 mod render;
 mod rows;
 mod scan;
-pub use cell::{CellBasicData, CellColor, CellStyle, CellView, CellWide};
-use cell::{CellText, cell_text, cell_text_into, cell_wide};
+pub use cell::{CellBasicData, CellColor, CellStyle, CellText, CellView, CellWide};
+use cell::{cell_text, cell_wide};
 pub use cell::{ColorSource, RenderColors, RowWrap};
 // The terminal vocabulary the emulator speaks lives in `shepr-term`, so the
 // client can share it without linking the emulator; it is re-exported here so
@@ -71,6 +71,7 @@ pub const PANE_COLORTERM: &str = "truecolor";
 
 pub use color::ColorQuery;
 pub use effects::{ClipboardStoreSize, PtyResponse, TerminalEffects, TitleUpdate};
+pub use read::TextRow;
 pub use render::{CursorVisualStyle, Dirty, RenderState};
 pub use scan::{Progress, ProgressState, WorkingDirectoryReport};
 

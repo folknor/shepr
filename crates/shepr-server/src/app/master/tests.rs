@@ -501,6 +501,38 @@ fn a_new_batch_cannot_repeat_an_uncertain_start() {
 }
 
 #[test]
+fn model_keeps_reply_and_prompt_but_never_their_offers() {
+    let events = [
+        Event::Owner { text: "read".into() },
+        Event::Report {
+            output: json!({"offer":"read-marker","last_reply":"evidence"}),
+            started: None,
+        },
+        Event::Running {
+            action: Action::Prompt {
+                machine: "desk".into(),
+                pane_id: "w1:p1".parse().expect("pane"),
+                text: "review".into(),
+                directory: String::new(),
+                agent: None,
+                offer: "prompt-marker".into(),
+            },
+        },
+    ];
+    for recovering in [false, true] {
+        let input = model_input(&events, events.len(), recovering, Ok(json!([])), &json!({}))
+            .expect("input");
+        assert!(input.contains("evidence"));
+        assert!(input.contains("review"));
+        assert!(!input.contains("marker"));
+        assert!(!input.contains("started"));
+    }
+    let ledger = json!(events).to_string();
+    assert!(ledger.contains("read-marker"));
+    assert!(ledger.contains("prompt-marker"));
+}
+
+#[test]
 fn prompt_identity_survives_preflight() {
     let prompt = |offer: &str| Action::Prompt {
         machine: "desk".into(),

@@ -11,7 +11,9 @@
 use std::path::Path;
 
 use shepr_paths::{BuildProfile, ServerAddress};
+use shepr_protocol::{BuildIdentity, BuildVersion};
 
+use crate::RemoteText;
 use crate::invocation::{COMMAND_STOP, PROGRAM_NAME};
 
 /// The command that attaches to the server at `address`:
@@ -232,6 +234,51 @@ pub fn unresponsive_server(address: &ServerAddress) -> String {
     )
 }
 
+/// Ping sends the display version, while client and sibling status send
+/// the package version. Only strip a suffix that repeats the reported ID.
+fn displayed_build(version: &str, build_id: BuildIdentity) -> BuildVersion {
+    let version = version
+        .strip_suffix(&format!("+{build_id}"))
+        .unwrap_or(version);
+    BuildVersion {
+        version: RemoteText::single_line(version).to_string(),
+        build_id,
+    }
+}
+
+fn running_builds(status: &crate::status::RuntimeStatus) -> String {
+    format!(
+        "server: v{}\nclient: v{}",
+        displayed_build(&status.version, status.build_id),
+        shepr_protocol::build_version()
+    )
+}
+
+/// Preambles carry only the fingerprint. Keep both identities on the
+/// endpoint line, followed by the remedy for the peer we actually met.
+fn preamble_builds(peer: BuildIdentity) -> String {
+    format!(
+        "build {peer}, and this client is build {}",
+        BuildIdentity::for_this_build()
+    )
+}
+
+pub fn local_handshake_mismatch(peer: BuildIdentity, guidance: &str) -> String {
+    format!(
+        "build mismatch: the local server runs shepr {}. {}",
+        preamble_builds(peer),
+        guidance.replace('\n', " ")
+    )
+}
+
+pub fn remote_bridge_mismatch(peer: BuildIdentity) -> String {
+    format!(
+        "remote executable build check failed: the shepr installed there is {}. {}",
+        preamble_builds(peer),
+        remote_install_advice()
+    )
+}
+
 pub fn running_build_mismatch(
     address: &ServerAddress,
     status: &crate::status::RuntimeStatus,
@@ -242,11 +289,8 @@ pub fn running_build_mismatch(
         "the running shepr server is a different build, and this client cannot start a replacement at the selected socket override."
     };
     format!(
-        "{summary}\n\nserver: v{} build {}\nclient: v{} build {}\n\n{}",
-        status.version,
-        status.build_id,
-        shepr_protocol::build_version(),
-        shepr_protocol::BUILD_ID,
+        "{summary}\n\n{}\n\n{}",
+        running_builds(status),
         build_mismatch_guidance(address)
     )
 }
@@ -291,10 +335,7 @@ pub enum RemoteInstallationFailure<'a> {
         binary: Option<&'a str>,
         error: &'a str,
     },
-    DifferentSibling {
-        version: &'a str,
-        build_id: shepr_protocol::BuildIdentity,
-    },
+    DifferentSibling(&'a BuildVersion),
 }
 
 #[expect(
@@ -314,43 +355,36 @@ pub fn remote_sibling_mismatch(
             "remote shepr installation error on {target}: {PROGRAM_NAME} did not report a {SERVER_BINARY_NAME} beside it. {install_hint}"
         ),
         RemoteInstallationFailure::UnusableSibling { binary, error } => {
-            let binary = binary.map_or_else(String::new, |binary| format!(" ({binary})"));
+            let binary = binary.map_or_else(String::new, |binary| {
+                format!(" ({})", RemoteText::single_line(binary))
+            });
+            let error = RemoteText::from_untrusted(error);
             format!(
                 "remote shepr installation error on {target}: {SERVER_BINARY_NAME}{binary} is unusable: {error}. {install_hint}"
             )
         }
-        RemoteInstallationFailure::DifferentSibling { version, build_id } => {
-            // Remote identity fields must remain printable single-line values.
-            let version = if !version.is_empty()
-                && version.chars().all(|ch| ch.is_ascii_graphic() || ch == ' ')
-            {
-                version
-            } else {
-                "unknown"
-            };
-            format!(
-                "remote shepr installation error on {target}: the {SERVER_BINARY_NAME} beside {PROGRAM_NAME} is version {version} build {build_id}; this client is version {} build {}. {install_hint}",
-                shepr_protocol::build_version(),
-                shepr_protocol::BUILD_ID
-            )
-        }
+        RemoteInstallationFailure::DifferentSibling(identity) => format!(
+            "remote shepr installation error on {target}: the {SERVER_BINARY_NAME} beside {PROGRAM_NAME} is version {}; this client is version {}. {install_hint}",
+            displayed_build(&identity.version, identity.build_id),
+            shepr_protocol::build_version()
+        ),
     }
 }
 
-pub fn remote_client_mismatch(
-    target: &impl std::fmt::Display,
-    version: &impl std::fmt::Display,
-    build_id: &str,
-) -> String {
-    let advice = if shepr_paths::BuildProfile::current() == shepr_paths::BuildProfile::Dev {
+fn remote_install_advice() -> &'static str {
+    if BuildProfile::current() == BuildProfile::Dev {
         "This is a dev client, which needs a dev build of shepr on the remote host; discovery only finds installed builds (normally release), so install a dev build there and retry"
     } else {
         "Install the same shepr build on the host and retry"
-    };
+    }
+}
+
+pub fn remote_client_mismatch(target: &impl std::fmt::Display, identity: &BuildVersion) -> String {
     format!(
-        "remote shepr compatibility error on {target}: found version {version} build {build_id}; this client is version {} build {}. {advice}",
+        "remote shepr compatibility error on {target}: found version {}; this client is version {}. {}",
+        displayed_build(&identity.version, identity.build_id),
         shepr_protocol::build_version(),
-        shepr_protocol::BUILD_ID
+        remote_install_advice()
     )
 }
 
@@ -589,12 +623,9 @@ pub fn append_boot_log_notice(
 pub fn sibling_build_mismatch(server: &Path, status: &crate::status::RuntimeStatus) -> String {
     let server_name = crate::invocation::SERVER_BINARY_NAME;
     format!(
-        "{} is a different build than this {PROGRAM_NAME} and is running; install {PROGRAM_NAME} and {server_name} together (`brokkr install`).\n\nserver: v{} build {}\nclient: v{} build {}",
+        "{} is a different build than this {PROGRAM_NAME} and is running; install {PROGRAM_NAME} and {server_name} together (`brokkr install`).\n\n{}",
         server.display(),
-        status.version,
-        status.build_id,
-        shepr_protocol::build_version(),
-        shepr_protocol::BUILD_ID
+        running_builds(status)
     )
 }
 
@@ -816,6 +847,33 @@ mod tests {
             ),
             "no shepr server is running at /x/a.sock, which SHEPR_SOCKET_PATH selects. A client starts a server only for its own runtime address (/run/user/1/shepr); a socket override names a server that is already running."
         );
+    }
+
+    #[test]
+    fn mismatches_show_each_build_once() {
+        let other = shepr_test_fixtures::other_build_id();
+        let peer = BuildVersion {
+            version: "1.2.3".into(),
+            build_id: other.parse().expect("peer identity"),
+        };
+        let running = crate::status::RuntimeStatus {
+            version: peer.to_string(),
+            build_id: peer.build_id,
+            boot_id: "17-23".parse().expect("boot"),
+            lifecycle: crate::status::RuntimeLifecycle::Running,
+        };
+        for message in [
+            running_build_mismatch(&runtime_address(), &running),
+            sibling_build_mismatch(Path::new("shepr-server"), &running),
+            remote_client_mismatch(&"host", &peer),
+            remote_sibling_mismatch(&"host", RemoteInstallationFailure::DifferentSibling(&peer)),
+            local_handshake_mismatch(peer.build_id, "keep\nor restart"),
+            remote_bridge_mismatch(peer.build_id),
+        ] {
+            for id in [other, shepr_protocol::BUILD_ID] {
+                assert_eq!(message.matches(id).count(), 1, "{message}");
+            }
+        }
     }
 
     #[test]

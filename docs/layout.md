@@ -33,7 +33,17 @@ Check evaluates the candidate at 960 by 600 and each reported window
 size. Without a file, it checks the installed layout. Apply checks before
 atomic replacement. Undo restores the previous script after checking it.
 Undo reports and skips unusable scripts, consuming them only when it restores
-a usable step. Undo to the shipped source removes the override.
+a usable step. Undo to a step saved without an override removes layout.lua and uses the
+current build's default. History records that step with a reserved marker
+(a NUL followed by `shepr:built-in`). Every script in history restores a
+file, including an explicit copy of a shipped layout. Older history stored
+only scripts, so those steps always restore files.
+
+Applying the exported default pins that version until reset or removal.
+While its bytes match the embedded script, both use the same sidebar
+sizing. The window measures wrapped usage rows and reserves room for the
+indicator. Editing the copy switches to the sizes in the Lua script.
+
 Apply and reset keep up to eight shared undo steps, newest in previous.lua. Direct edits
 have no automatic backup. Save atomically to avoid intermediate changes.
 

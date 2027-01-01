@@ -428,23 +428,21 @@ fn exhausted_discovery_reports_not_ready_and_starts_over_next_time() {
 
 #[test]
 fn remote_client_status_requires_an_exact_build_id() {
-    let matching = shepr_api::schema::ClientStatusJson {
-        identity: Some(shepr_protocol::BuildVersion {
+    let matching = CandidateStatus {
+        identity: shepr_protocol::BuildVersion {
             version: "old-version".into(),
             build_id: shepr_protocol::BuildIdentity::for_this_build(),
-        }),
-        binary: None,
+        },
         server: None,
     };
     assert!(ensure_remote_client_build(build_target(), &matching).is_ok());
 
     let other_build = shepr_test_fixtures::other_build_id();
-    let mismatched = shepr_api::schema::ClientStatusJson {
-        identity: Some(shepr_protocol::BuildVersion {
-            version: shepr_protocol::build_version(),
+    let mismatched = CandidateStatus {
+        identity: shepr_protocol::BuildVersion {
+            version: shepr_protocol::PACKAGE_VERSION.into(),
             build_id: other_build.parse().expect("build identity"),
-        }),
-        binary: None,
+        },
         server: None,
     };
     let error =
@@ -455,12 +453,11 @@ fn remote_client_status_requires_an_exact_build_id() {
 
 #[test]
 fn client_build_mismatch_filters_remote_text_with_the_shared_rule() {
-    let mismatched = shepr_api::schema::ClientStatusJson {
-        identity: Some(shepr_protocol::BuildVersion {
+    let mismatched = CandidateStatus {
+        identity: shepr_protocol::BuildVersion {
             version: "1.0\x1b[2J".into(),
             build_id: shepr_protocol::BuildIdentity::Unidentifiable,
-        }),
-        binary: None,
+        },
         server: None,
     };
     let error =
@@ -468,20 +465,19 @@ fn client_build_mismatch_filters_remote_text_with_the_shared_rule() {
     assert!(
         error
             .to_string()
-            .contains("found version unknown build unidentifiable--")
+            .contains("found version unknown+unidentifiable--")
     );
     assert!(!error.to_string().contains('\x1b'));
 }
 
 fn client_status_with_sibling(
     server: Option<shepr_api::schema::SiblingServerJson>,
-) -> shepr_api::schema::ClientStatusJson {
-    shepr_api::schema::ClientStatusJson {
-        identity: Some(shepr_protocol::BuildVersion {
-            version: shepr_protocol::build_version(),
+) -> CandidateStatus {
+    CandidateStatus {
+        identity: shepr_protocol::BuildVersion {
+            version: shepr_protocol::PACKAGE_VERSION.into(),
             build_id: shepr_protocol::BuildIdentity::for_this_build(),
-        }),
-        binary: None,
+        },
         server,
     }
 }
@@ -539,6 +535,14 @@ fn a_missing_or_unreported_remote_sibling_is_an_install_error() {
 #[test]
 fn remote_sibling_text_is_filtered_before_local_output() {
     let host = SshTarget::parse("host").expect("test precondition");
+    let broken = client_status_with_sibling(Some(shepr_api::schema::SiblingServerJson {
+        binary: Some("/bin/bl\u{e5} mappe/shepr-server".into()),
+        identity: Err("line one\nline two\t\x1b".into()),
+    }));
+    let error = ensure_remote_sibling_build(&host, &broken).expect_err("broken sibling");
+    assert!(error.to_string().contains("/bin/bl\u{e5} mappe/shepr-server"));
+    assert!(error.to_string().contains("line one\nline two\t?"));
+
     let hostile = client_status_with_sibling(Some(shepr_api::schema::SiblingServerJson {
         binary: Some("/bin/\x1b[2Jshepr-server".into()),
         identity: Err("boom\x1b[2J".into()),
@@ -704,21 +708,9 @@ fn parse_client_status_json_reads_single_json_record() {
         "wrapper output\n{\"version\":\"0.8.0\",\"build_id\":\"0123456789abcdef\"}\n{\"wrapper\":true}\n",
     )
     .expect("test precondition");
-    assert_eq!(
-        status
-            .identity
-            .as_ref()
-            .map(|identity| identity.version.as_str()),
-        Some("0.8.0")
-    );
-    assert_eq!(
-        status
-            .identity
-            .as_ref()
-            .map(|identity| identity.build_id.to_string())
-            .as_deref(),
-        Some("0123456789abcdef")
-    );
+    assert_eq!(status.identity.version, "0.8.0");
+    assert_eq!(status.identity.build_id.to_string(), "0123456789abcdef");
+    assert!(parse_client_status_json(r#"{"binary":"shepr"}"#).is_none());
 }
 
 struct RejectingHost {

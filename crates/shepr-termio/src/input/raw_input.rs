@@ -76,59 +76,7 @@ enum HostKeyboardProbeResponse {
     PrimaryDeviceAttributes,
 }
 
-/// Removes completed responses to the startup keyboard probe while preserving
-/// every other host byte. Opaque strings use the same terminator scanner as the
-/// normal input framer, so a response-shaped payload cannot escape a paste or
-/// control string.
-pub fn consume_host_keyboard_probe_responses(
-    buffered_input: &mut Vec<u8>,
-    responses: &mut HostKeyboardProbeResponses,
-) {
-    let mut offset = 0;
-    while offset < buffered_input.len() {
-        if buffered_input[offset..].starts_with(BRACKETED_PASTE_START) {
-            let payload_start = offset + BRACKETED_PASTE_START.len();
-            let Some(relative_end) = buffered_input[payload_start..]
-                .windows(BRACKETED_PASTE_END.len())
-                .position(|bytes| bytes == BRACKETED_PASTE_END)
-            else {
-                break;
-            };
-            offset = payload_start + relative_end + BRACKETED_PASTE_END.len();
-            continue;
-        }
-        if let Some(control) = control_string(&buffered_input[offset..]) {
-            let ControlString::Complete { len, .. } = control else {
-                break;
-            };
-            offset += len;
-            continue;
-        }
-        if !buffered_input[offset..].starts_with(b"\x1b[?") {
-            offset += 1;
-            continue;
-        }
-
-        let Some(sequence_len) = complete_escape_sequence_len(&buffered_input[offset..]) else {
-            break;
-        };
-        let end = offset + sequence_len;
-        let response = parse_host_keyboard_probe_response(&buffered_input[offset..end]);
-        match response {
-            Some(HostKeyboardProbeResponse::Flags(flags)) => {
-                if !responses.primary_device_attributes {
-                    responses.flags = Some(flags);
-                }
-                buffered_input.drain(offset..end);
-            }
-            Some(HostKeyboardProbeResponse::PrimaryDeviceAttributes) => {
-                responses.primary_device_attributes = true;
-                buffered_input.drain(offset..end);
-            }
-            _ => offset += 1,
-        }
-    }
-}
+pub mod probe;
 
 /// A content-free name for an input event, for logging.
 fn raw_input_event_kind(event: &RawInputEvent) -> &'static str {
@@ -1488,13 +1436,16 @@ fn starts_with_incomplete_host_cell_size_report(buffer: &[u8]) -> bool {
         && !(height.is_some_and(<[u8]>::is_empty) && width.is_some())
 }
 
-fn control_string(buffer: &[u8]) -> Option<ControlString> {
-    let family = match buffer.get(..2)? {
+fn control_string_family(buffer: &[u8]) -> Option<ControlStringFamily> {
+    Some(match buffer.get(..2)? {
         b"\x1b]" => ControlStringFamily::Osc,
         b"\x1bP" | b"\x1b_" | b"\x1b^" | b"\x1bX" => ControlStringFamily::StTerminated,
         _ => return None,
-    };
+    })
+}
 
+fn control_string(buffer: &[u8]) -> Option<ControlString> {
+    let family = control_string_family(buffer)?;
     Some(match control_string_terminator_for_family(buffer, family) {
         Some(len) => ControlString::Complete { len, family },
         None => ControlString::Incomplete { family },

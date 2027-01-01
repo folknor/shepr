@@ -47,7 +47,6 @@ pub enum Widget {
     Workspaces,
     Agents,
     Tabs,
-    Voice,
     Panes,
     Status,
     Usage,

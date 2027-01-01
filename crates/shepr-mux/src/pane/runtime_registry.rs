@@ -30,8 +30,23 @@ impl PaneRuntimeRegistry {
         self.runtimes.get_mut(pane)
     }
 
+    /// The launch request supplies this key and the runtime's private event
+    /// origin. Keep them together at the call site. A child-IO fixture has
+    /// its own unrelated parser ID and is installed under a layout ID.
+    /// Replacing a runtime retires its generation even when the key stays.
     pub fn insert(&mut self, pane: PaneId, runtime: PaneRuntime) -> Option<PaneRuntime> {
         self.runtimes.insert(pane, runtime)
+    }
+
+    /// A fresh install keeps the existing runtime and drops the incoming
+    /// one on collision. Restore allocates fresh IDs for every pane.
+    #[must_use]
+    pub(crate) fn insert_new(&mut self, pane: PaneId, runtime: PaneRuntime) -> bool {
+        let std::collections::hash_map::Entry::Vacant(slot) = self.runtimes.entry(pane) else {
+            return false;
+        };
+        slot.insert(runtime);
+        true
     }
 
     pub fn remove(&mut self, pane: &PaneId) -> Option<PaneRuntime> {
@@ -53,12 +68,6 @@ impl PaneRuntimeRegistry {
     }
 }
 
-impl From<HashMap<PaneId, PaneRuntime>> for PaneRuntimeRegistry {
-    fn from(runtimes: HashMap<PaneId, PaneRuntime>) -> Self {
-        Self { runtimes }
-    }
-}
-
 impl IntoIterator for PaneRuntimeRegistry {
     type Item = (PaneId, PaneRuntime);
     type IntoIter = std::collections::hash_map::IntoIter<PaneId, PaneRuntime>;
@@ -69,8 +78,18 @@ impl IntoIterator for PaneRuntimeRegistry {
 }
 
 #[cfg(test)]
-impl PaneRuntimeRegistry {
-    pub fn drain(&mut self) -> impl Iterator<Item = (PaneId, PaneRuntime)> + '_ {
-        self.runtimes.drain()
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_fresh_install_keeps_the_first_generation() {
+        let mut registry = PaneRuntimeRegistry::default();
+        let pane = PaneId::alloc();
+        let first = PaneRuntime::test_with_screen_bytes(20, 5, b"");
+        let generation = first.generation();
+        assert!(registry.insert_new(pane, first));
+        assert!(!registry.insert_new(pane, PaneRuntime::test_with_screen_bytes(20, 5, b"")));
+        let retained = registry.get(&pane).expect("first runtime");
+        assert_eq!(retained.generation(), generation);
     }
 }

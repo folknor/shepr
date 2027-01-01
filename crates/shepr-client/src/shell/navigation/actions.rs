@@ -483,24 +483,11 @@ impl ClientShellState {
                 }))
             }
             KeybindAction::PreviousWorkspace | KeybindAction::NextWorkspace => {
-                let workspaces = &snapshot.workspaces;
-                if workspaces.is_empty() {
+                let (endpoint, workspace_id) =
+                    self.workspace_step(action == KeybindAction::PreviousWorkspace)?;
+                if endpoint != self.endpoints.presented() {
                     return None;
                 }
-                let current = workspaces
-                    .iter()
-                    .position(|workspace| Some(&workspace.workspace_id) == focused_workspace);
-                let delta = if action == KeybindAction::PreviousWorkspace {
-                    -1
-                } else {
-                    1
-                };
-                let next = crate::shell::navigation::aggregate_navigation::cycle_index(
-                    workspaces.len(),
-                    current,
-                    delta,
-                )?;
-                let workspace_id = workspaces[next].workspace_id;
                 Some(EndpointCommand::WorkspaceFocus(WorkspaceTarget {
                     workspace_id,
                 }))
@@ -564,27 +551,12 @@ impl ClientShellState {
                     pane_id: panes[next].pane_id,
                 }))
             }
-            KeybindAction::LastPane => {
-                let pane_id = self.endpoints.active.previous_pane_id()?;
-                if Some(pane_id) == focused_pane.as_ref()
-                    || !snapshot.panes.iter().any(|pane| &pane.pane_id == pane_id)
-                {
-                    return None;
-                }
-                Some(EndpointCommand::PaneFocus(PaneTarget { pane_id: *pane_id }))
-            }
-            KeybindAction::Zoom => {
-                let pane_id = focused_pane?;
-                // A workspace of one pane has nothing to zoom over, as the
-                // context menu's disabled item says.
-                let panes_in_workspace = snapshot
-                    .panes
-                    .iter()
-                    .filter(|pane| pane.pane_id.workspace_id() == pane_id.workspace_id())
-                    .count();
-                (panes_in_workspace > 1)
-                    .then_some(EndpointCommand::PaneZoom(PaneZoomParams { pane_id }))
-            }
+            KeybindAction::LastPane => Some(EndpointCommand::PaneFocus(PaneTarget {
+                pane_id: self.endpoints.active.previous_pane_id()?,
+            })),
+            KeybindAction::Zoom => Some(EndpointCommand::PaneZoom(PaneZoomParams {
+                pane_id: self.endpoints.active.zoom_target(focused_pane?)?,
+            })),
             KeybindAction::ClearPane => Some(EndpointCommand::PaneClear(PaneTarget {
                 pane_id: focused_pane?,
             })),

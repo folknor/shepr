@@ -17,17 +17,17 @@ pub struct FunctionalKey {
 // Expand the same rows into a direct key dispatch and the reverse lookup data.
 // Encoding runs per keypress and does not scan the table.
 macro_rules! functional_keys {
-    ($( $key:pat => ($code:expr, $number:expr, $final:expr, $legacy:expr, $aliases:expr, $kitty:expr), )*) => {
+    ($( $key:ident $(($index:literal))? => ($number:expr, $final:expr, $legacy:expr, $aliases:expr, $kitty:expr), )*) => {
         pub static FUNCTIONAL_KEYS: &[FunctionalKey] = &[
             $(FunctionalKey {
-                code: $code, number: $number, final_byte: $final,
+                code: KeyCode::$key $(($index))?, number: $number, final_byte: $final,
                 legacy: $legacy, aliases: $aliases, kitty_codepoint: $kitty,
             },)*
         ];
         pub fn functional_key(code: KeyCode) -> Option<FunctionalKey> {
             match code {
-                $($key => Some(FunctionalKey {
-                    code: $code, number: $number, final_byte: $final,
+                $(KeyCode::$key $(($index))? => Some(FunctionalKey {
+                    code, number: $number, final_byte: $final,
                     legacy: $legacy, aliases: $aliases, kitty_codepoint: $kitty,
                 }),)*
                 _ => None,
@@ -37,28 +37,28 @@ macro_rules! functional_keys {
 }
 
 functional_keys! {
-    KeyCode::Up => (KeyCode::Up, 1, 'A', "\x1b[A", &["\x1bOA"], 57419),
-    KeyCode::Down => (KeyCode::Down, 1, 'B', "\x1b[B", &["\x1bOB"], 57420),
-    KeyCode::Right => (KeyCode::Right, 1, 'C', "\x1b[C", &["\x1bOC"], 57418),
-    KeyCode::Left => (KeyCode::Left, 1, 'D', "\x1b[D", &["\x1bOD"], 57417),
-    KeyCode::Home => (KeyCode::Home, 1, 'H', "\x1b[H", &["\x1bOH", "\x1b[1~", "\x1b[7~"], 57423),
-    KeyCode::End => (KeyCode::End, 1, 'F', "\x1b[F", &["\x1bOF", "\x1b[4~", "\x1b[8~"], 57424),
-    KeyCode::Insert => (KeyCode::Insert, 2, '~', "\x1b[2~", &[], 57425),
-    KeyCode::Delete => (KeyCode::Delete, 3, '~', "\x1b[3~", &[], 57426),
-    KeyCode::PageUp => (KeyCode::PageUp, 5, '~', "\x1b[5~", &[], 57421),
-    KeyCode::PageDown => (KeyCode::PageDown, 6, '~', "\x1b[6~", &[], 57422),
-    KeyCode::F(1) => (KeyCode::F(1), 1, 'P', "\x1bOP", &["\x1b[11~"], 57364),
-    KeyCode::F(2) => (KeyCode::F(2), 1, 'Q', "\x1bOQ", &["\x1b[12~"], 57365),
-    KeyCode::F(3) => (KeyCode::F(3), 1, 'R', "\x1bOR", &["\x1b[13~"], 57366),
-    KeyCode::F(4) => (KeyCode::F(4), 1, 'S', "\x1bOS", &["\x1b[14~"], 57367),
-    KeyCode::F(5) => (KeyCode::F(5), 15, '~', "\x1b[15~", &[], 57368),
-    KeyCode::F(6) => (KeyCode::F(6), 17, '~', "\x1b[17~", &[], 57369),
-    KeyCode::F(7) => (KeyCode::F(7), 18, '~', "\x1b[18~", &[], 57370),
-    KeyCode::F(8) => (KeyCode::F(8), 19, '~', "\x1b[19~", &[], 57371),
-    KeyCode::F(9) => (KeyCode::F(9), 20, '~', "\x1b[20~", &[], 57372),
-    KeyCode::F(10) => (KeyCode::F(10), 21, '~', "\x1b[21~", &[], 57373),
-    KeyCode::F(11) => (KeyCode::F(11), 23, '~', "\x1b[23~", &[], 57374),
-    KeyCode::F(12) => (KeyCode::F(12), 24, '~', "\x1b[24~", &[], 57375),
+    Up => (1, 'A', "\x1b[A", &["\x1bOA"], 57419),
+    Down => (1, 'B', "\x1b[B", &["\x1bOB"], 57420),
+    Right => (1, 'C', "\x1b[C", &["\x1bOC"], 57418),
+    Left => (1, 'D', "\x1b[D", &["\x1bOD"], 57417),
+    Home => (1, 'H', "\x1b[H", &["\x1bOH", "\x1b[1~", "\x1b[7~"], 57423),
+    End => (1, 'F', "\x1b[F", &["\x1bOF", "\x1b[4~", "\x1b[8~"], 57424),
+    Insert => (2, '~', "\x1b[2~", &[], 57425),
+    Delete => (3, '~', "\x1b[3~", &[], 57426),
+    PageUp => (5, '~', "\x1b[5~", &[], 57421),
+    PageDown => (6, '~', "\x1b[6~", &[], 57422),
+    F(1) => (1, 'P', "\x1bOP", &["\x1b[11~"], 57364),
+    F(2) => (1, 'Q', "\x1bOQ", &["\x1b[12~"], 57365),
+    F(3) => (1, 'R', "\x1bOR", &["\x1b[13~"], 57366),
+    F(4) => (1, 'S', "\x1bOS", &["\x1b[14~"], 57367),
+    F(5) => (15, '~', "\x1b[15~", &[], 57368),
+    F(6) => (17, '~', "\x1b[17~", &[], 57369),
+    F(7) => (18, '~', "\x1b[18~", &[], 57370),
+    F(8) => (19, '~', "\x1b[19~", &[], 57371),
+    F(9) => (20, '~', "\x1b[20~", &[], 57372),
+    F(10) => (21, '~', "\x1b[21~", &[], 57373),
+    F(11) => (23, '~', "\x1b[23~", &[], 57374),
+    F(12) => (24, '~', "\x1b[24~", &[], 57375),
 }
 
 pub fn modified_key(number: &str, final_byte: char) -> Option<KeyCode> {

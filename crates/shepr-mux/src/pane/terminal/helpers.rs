@@ -340,7 +340,7 @@ pub(super) fn terminal_extract_selection<P>(
         shepr_vt::selection::SelectionShape::Lines => (0, terminal.cols().saturating_sub(1)),
     };
     terminal
-        .read_text_screen(
+        .selection_text(
             Point::new(start_row, start_col),
             Point::new(end_row, end_col),
         )
@@ -655,7 +655,7 @@ pub(super) fn terminal_recent_text_unwrapped(
     let Some(RecentReadRange { start, end }) = terminal_recent_read_range(terminal, lines)? else {
         return Ok(String::new());
     };
-    let text = terminal.read_text_screen(
+    let text = terminal.selection_text(
         Point::new(ScreenRow(start), 0),
         Point::new(ScreenRow(end), terminal.cols().saturating_sub(1)),
     )?;

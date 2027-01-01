@@ -44,6 +44,74 @@ mod api_dispatcher;
 mod master;
 mod names;
 pub(crate) use names::named_profile;
+
+type Lane = Arc<tokio::sync::Mutex<()>>;
+
+#[derive(Debug, PartialEq, Eq)]
+enum LookupFailure {
+    Poisoned,
+    Full,
+    Spawn,
+    WorkerLost,
+    Timeout,
+    MissingContext,
+    IndexLimit,
+}
+
+/// Separate bounds for fresh launch profiles, name refreshes and matches.
+/// The pool retains weak references so idle keys can be reclaimed.
+struct Lanes<K> {
+    lanes: std::sync::Mutex<HashMap<K, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+}
+
+impl<K> Default for Lanes<K> {
+    fn default() -> Self {
+        Self {
+            lanes: Default::default(),
+        }
+    }
+}
+
+impl<K: Eq + std::hash::Hash> Lanes<K> {
+    fn lane(&self, key: K) -> Result<Lane, LookupFailure> {
+        let mut lanes = self.lanes.lock().map_err(|_| LookupFailure::Poisoned)?;
+        if let Some(lane) = lanes.get(&key).and_then(std::sync::Weak::upgrade) {
+            return Ok(lane);
+        }
+        lanes.retain(|_, v| v.strong_count() > 0);
+        if lanes.len() >= crate::limits::NAME_LOOKUP_LANES {
+            return Err(LookupFailure::Full);
+        }
+        let lane = Arc::new(tokio::sync::Mutex::new(()));
+        lanes.insert(key, Arc::downgrade(&lane));
+        Ok(lane)
+    }
+}
+
+// Queue before spawning. A stuck filesystem read keeps its own lane even
+// after timeout. Waiting requests spend the same deadline and never launch
+// stale work. Each start rechecks its own profile, index readers share cache.
+async fn lookup<T: Send + 'static>(
+    lane: Result<Lane, LookupFailure>,
+    timeout: std::time::Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, LookupFailure> {
+    tokio::time::timeout(timeout, async move {
+        let guard = lane?.lock_owned().await;
+        let (send, recv) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .spawn(move || {
+                let result = work();
+                drop(guard);
+                let _sent = send.send(result);
+            })
+            .map_err(|_| LookupFailure::Spawn)?;
+        recv.await.map_err(|_| LookupFailure::WorkerLost)
+    })
+    .await
+    .map_err(|_| LookupFailure::Timeout)?
+}
+
 type Finish = Box<dyn FnOnce(&mut HeadlessServer, PendingReply) + Send>;
 
 /// What an admitted background worker does. Each kind has its own slots.
@@ -150,6 +218,7 @@ pub(crate) struct HeadlessServer {
     pending_replies: HashMap<CompletionSlot, PendingReply>,
     completions: (mpsc::Sender<Completion>, mpsc::Receiver<Completion>),
     names: names::Service,
+    profile_lookups: Lanes<PathBuf>,
     interrupted: HashMap<shepr_core::layout::PaneId, shepr_agent::StateChangeSeq>,
     // Crate-visible so `app` module tests can drive an `App` through the
     // server's event envelope (`handle_test_runtime_exit_and_replay`).
@@ -289,6 +358,7 @@ impl HeadlessServer {
             pending_replies: HashMap::new(),
             completions: mpsc::channel(crate::limits::COMPLETION_SLOTS),
             names: Default::default(),
+            profile_lookups: Default::default(),
             interrupted: HashMap::new(),
             shell_session_cache: None,
             shell_session_generation: ShellSessionGeneration::default(),
@@ -1553,10 +1623,8 @@ impl HeadlessServer {
             });
             return false;
         }
-        if matches!(&msg.request.method,shepr_api::schema::AppMethod::DriveStart(p) if p.profile.is_some())
-        {
-            self.profile_start(msg);
-            return false;
+        if let shepr_api::schema::AppMethod::DriveStart(params) = msg.request.method {
+            return self.prepare_start(msg.request.id, params, msg.respond_to);
         }
         let mut changed = self.drain_all_internal_events_with_forwarding();
         if let Some(probe) = msg.probe
@@ -1582,10 +1650,7 @@ impl HeadlessServer {
         let request_id = request.id.clone();
         let method = request.method.traits().name;
         let mut changed = self.sync_pending_terminal_titles();
-        let geometry = self.drive_start_geometry();
-        let outcome = self
-            .app
-            .handle_api_request_with_render(request, geometry, evidence);
+        let outcome = self.app.handle_api_request_with_render(request, evidence);
         changed |= outcome.view_changed;
         shepr_api::send_api_response(respond_to, &request_id, method, outcome.response);
 

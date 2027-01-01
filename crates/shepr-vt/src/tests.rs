@@ -623,7 +623,7 @@ fn synchronized_output_buffers_until_end_or_timeout() {
     assert!(!terminal.tick(deadline - std::time::Duration::from_millis(1)));
     assert_eq!(
         terminal
-            .read_text_screen(
+            .selection_text(
                 viewport_point(&terminal, 0, 0),
                 viewport_point(&terminal, 19, 0)
             )
@@ -638,7 +638,7 @@ fn synchronized_output_buffers_until_end_or_timeout() {
     assert!(!terminal.mode_get(DecMode::SynchronizedOutput));
     assert_eq!(
         terminal
-            .read_text_screen(
+            .selection_text(
                 viewport_point(&terminal, 0, 0),
                 viewport_point(&terminal, 19, 0)
             )
@@ -657,7 +657,7 @@ fn synchronized_output_buffers_until_end_or_timeout() {
     assert!(!terminal.mode_get(DecMode::SynchronizedOutput));
     assert!(
         terminal
-            .read_text_screen(
+            .selection_text(
                 viewport_point(&terminal, 0, 0),
                 viewport_point(&terminal, 19, 0)
             )
@@ -667,7 +667,7 @@ fn synchronized_output_buffers_until_end_or_timeout() {
 }
 
 #[test]
-fn terminal_read_text_screen_unwraps_soft_wrapped_selection() {
+fn terminal_selection_text_unwraps_soft_wrapped_selection() {
     let mut terminal = Terminal::new(
         shepr_core::geometry::PaneGeometry::cells_only(5, 3),
         shepr_core::scrollback::ScrollbackBudget::new(0),
@@ -675,12 +675,53 @@ fn terminal_read_text_screen_unwraps_soft_wrapped_selection() {
     terminal.write("1ABCD2EFGH3IJKL".as_bytes());
 
     let text = terminal
-        .read_text_screen(
+        .selection_text(
             viewport_point(&terminal, 0, 1),
             viewport_point(&terminal, 2, 2),
         )
         .expect("test precondition");
     assert_eq!(text, "2EFGH3IJ");
+}
+
+#[test]
+fn selection_keeps_wrapped_padding_and_drops_trailing_blank_rows() {
+    let mut terminal = Terminal::new(
+        shepr_core::geometry::PaneGeometry::cells_only(5, 260),
+        ScrollbackBudget::new(0),
+    );
+    let wrapped = "abc  ".repeat(256);
+    terminal.write(wrapped.as_bytes());
+    terminal.write(b"  \r\n\r\n");
+    assert_eq!(
+        terminal.selection_text(sr(0, 0), sr(4, 259)).expect("rows"),
+        wrapped
+    );
+    terminal.write("z\u{a0} ".as_bytes());
+    assert_eq!(
+        terminal.selection_text(sr(0, 0), sr(4, 259)).expect("rows"),
+        format!("{wrapped}\n\nz\u{a0}")
+    );
+}
+
+#[test]
+fn selection_clamps_both_columns_but_hyperlink_lookup_is_strict() {
+    let mut terminal = Terminal::new(
+        shepr_core::geometry::PaneGeometry::cells_only(5, 3),
+        ScrollbackBudget::new(0),
+    );
+    terminal.write(b"abcde");
+    assert_eq!(
+        terminal.selection_text(sr(9, 0), sr(8, 0)).as_deref(),
+        Ok("e")
+    );
+    assert_eq!(
+        terminal.selection_text(sr(0, 0), sr(8, 3)),
+        Err(ReadError::RowNotRetained)
+    );
+    assert_eq!(
+        terminal.viewport_hyperlink_uri(5, ViewportRow(0)),
+        Err(ReadError::ColumnOutOfRange)
+    );
 }
 
 #[test]
@@ -707,7 +748,7 @@ fn terminal_extracts_viewport_hyperlink_uri() {
 }
 
 #[test]
-fn terminal_read_text_screen_handles_wide_chars() {
+fn terminal_selection_text_handles_wide_chars() {
     let mut terminal = Terminal::new(
         shepr_core::geometry::PaneGeometry::cells_only(5, 3),
         shepr_core::scrollback::ScrollbackBudget::new(0),
@@ -715,7 +756,7 @@ fn terminal_read_text_screen_handles_wide_chars() {
     terminal.write("1A\u{26A1}".as_bytes());
 
     let full = terminal
-        .read_text_screen(
+        .selection_text(
             viewport_point(&terminal, 0, 0),
             viewport_point(&terminal, 3, 0),
         )
@@ -723,7 +764,7 @@ fn terminal_read_text_screen_handles_wide_chars() {
     assert_eq!(full, "1A\u{26A1}");
 
     let through_wide_head = terminal
-        .read_text_screen(
+        .selection_text(
             viewport_point(&terminal, 0, 0),
             viewport_point(&terminal, 2, 0),
         )
@@ -731,7 +772,7 @@ fn terminal_read_text_screen_handles_wide_chars() {
     assert_eq!(through_wide_head, "1A\u{26A1}");
 
     let wide_only = terminal
-        .read_text_screen(
+        .selection_text(
             viewport_point(&terminal, 3, 0),
             viewport_point(&terminal, 3, 0),
         )
@@ -835,7 +876,7 @@ fn deep_scrollback_resize_preserves_unicode_and_hyperlinks() {
     assert_eq!(terminal.scrollbar().viewport_start(), ScreenRow(0));
     assert!(
         terminal
-            .read_text_screen(
+            .selection_text(
                 viewport_point(&terminal, 0, 0),
                 viewport_point(&terminal, 19, 0)
             )
@@ -861,7 +902,7 @@ fn deep_scrollback_resize_preserves_unicode_and_hyperlinks() {
     assert_eq!(metrics.viewport_rows, 5);
     assert!(
         terminal
-            .read_text_screen(
+            .selection_text(
                 viewport_point(&terminal, 0, 0),
                 viewport_point(&terminal, 9, 0)
             )
@@ -892,7 +933,7 @@ fn raw_resize_preserves_content_without_replaying_terminal_effects() {
         ));
         terminal.write(b"X");
         let text = terminal
-            .read_text_screen(
+            .selection_text(
                 sr(0, 0),
                 sr(cols - 1, terminal.total_rows().saturating_sub(1)),
             )
@@ -915,7 +956,7 @@ fn raw_resize_preserves_content_without_replaying_terminal_effects() {
     ));
     assert!(
         terminal
-            .read_text_screen(
+            .selection_text(
                 viewport_point(&terminal, 0, 0),
                 viewport_point(&terminal, 11, 2)
             )
@@ -1164,7 +1205,7 @@ fn active_screen_and_cursor_visibility_contract() {
     assert_eq!(terminal.active_screen(), ActiveScreen::Primary);
     assert_eq!(
         terminal
-            .read_text_screen(
+            .selection_text(
                 viewport_point(&terminal, 0, 0),
                 viewport_point(&terminal, 6, 0)
             )
@@ -1182,7 +1223,7 @@ fn active_screen_and_cursor_visibility_contract() {
     assert_eq!(terminal.active_screen(), ActiveScreen::Alternate);
     assert_eq!(
         terminal
-            .read_text_screen(
+            .selection_text(
                 viewport_point(&terminal, 0, 0),
                 viewport_point(&terminal, 2, 0)
             )
@@ -1194,7 +1235,7 @@ fn active_screen_and_cursor_visibility_contract() {
     assert_eq!(terminal.active_screen(), ActiveScreen::Primary);
     assert_eq!(
         terminal
-            .read_text_screen(
+            .selection_text(
                 viewport_point(&terminal, 0, 0),
                 viewport_point(&terminal, 6, 0)
             )
@@ -1610,7 +1651,7 @@ fn clear_screen_keeps_the_cursor_line_and_drops_history() {
     assert_eq!(terminal.cursor_screen_row(), ScreenRow(0));
     assert_eq!(
         terminal
-            .read_text_screen(
+            .selection_text(
                 viewport_point(&terminal, 0, 0),
                 viewport_point(&terminal, 9, 3)
             )
@@ -1664,7 +1705,7 @@ fn clear_screen_moves_the_saved_cursor_and_fills_with_default_colours() {
     terminal.write(b"\x1b8X");
     assert_eq!(
         terminal
-            .read_text_screen(
+            .selection_text(
                 viewport_point(&terminal, 0, 0),
                 viewport_point(&terminal, 9, 0)
             )
@@ -1700,7 +1741,7 @@ fn widening_resize_keeps_history_that_already_fit() {
     assert_eq!(terminal.scrollback_rows(), before);
     assert_eq!(
         terminal
-            .read_text_screen(sr(0, 0), sr(39, 0))
+            .selection_text(sr(0, 0), sr(39, 0))
             .expect("test precondition"),
         "000000"
     );
@@ -1762,7 +1803,7 @@ fn widened_history_survives_height_and_further_width_changes() {
     assert_eq!(terminal.scrollback_rows(), before);
     assert_eq!(
         terminal
-            .read_text_screen(sr(0, 0), sr(119, 0))
+            .selection_text(sr(0, 0), sr(119, 0))
             .expect("oldest row"),
         "000000"
     );
@@ -1835,7 +1876,7 @@ fn plain_reads_trim_trailing_blank_lines_and_spaces() {
     terminal.write(b"a  \r\n\r\nb   ");
     assert_eq!(
         terminal
-            .read_text_screen(
+            .selection_text(
                 viewport_point(&terminal, 0, 0),
                 viewport_point(&terminal, 9, 3)
             )
@@ -1844,7 +1885,7 @@ fn plain_reads_trim_trailing_blank_lines_and_spaces() {
     );
     assert_eq!(
         terminal
-            .read_text_screen(
+            .selection_text(
                 viewport_point(&terminal, 0, 3),
                 viewport_point(&terminal, 9, 3)
             )
@@ -2088,7 +2129,7 @@ fn parser_completes_a_child_sequence_split_across_writes() {
     assert!(!terminal.mode_get(DecMode::BracketedPaste));
     assert_eq!(
         terminal
-            .read_text_screen(
+            .selection_text(
                 viewport_point(&terminal, 0, 0),
                 viewport_point(&terminal, 19, 0)
             )
@@ -2117,7 +2158,7 @@ fn write_line_range(terminal: &mut Terminal, lines: std::ops::Range<usize>, per_
 fn absolute_row_text(terminal: &Terminal, row: AbsRow) -> Option<String> {
     let y = terminal.screen_row_for_absolute(row)?;
     let last = terminal.cols().saturating_sub(1);
-    terminal.read_text_screen(sr(0, y.0), sr(last, y.0)).ok()
+    terminal.selection_text(sr(0, y.0), sr(last, y.0)).ok()
 }
 
 /// Line `i` of `write_line_range` output was written on absolute row `i`.
@@ -2343,7 +2384,7 @@ fn visited_rows_match_plain_screen_reads() {
             .collect();
         let visited = visited.trim_end();
         let read = terminal
-            .read_text_screen(sr(0, y), sr(terminal.cols() - 1, y))
+            .selection_text(sr(0, y), sr(terminal.cols() - 1, y))
             .expect("test precondition");
         assert_eq!(read, visited, "row {y}");
     }
@@ -2364,7 +2405,7 @@ fn kitty_unicode_placeholder_is_blank_in_reads_and_rendering() {
 
     assert_eq!(
         terminal
-            .read_text_screen(sr(0, 0), sr(2, 0))
+            .selection_text(sr(0, 0), sr(2, 0))
             .expect("test precondition"),
         "A B"
     );

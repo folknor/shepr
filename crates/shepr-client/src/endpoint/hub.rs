@@ -12,7 +12,7 @@ use super::{
 use crate::errors::LoopExit;
 use crate::events::ClientLoopEvent;
 use crate::shell::{self, ClientShellState};
-use shepr_protocol::command::{CommandKind, EndpointError, EndpointReply};
+use shepr_protocol::command::{CommandKind, EndpointError, EndpointReply, ObserverExpectation};
 use shepr_protocol::{
     BootId, ClientMessage, ClientShellSnapshot, ConnectionGeneration, RequestId, TerminalGeometry,
 };
@@ -25,6 +25,7 @@ struct WindowRequest {
     request: RequestId,
     target: crate::WindowTarget,
     kind: CommandKind,
+    observation: Option<ObserverExpectation>,
     id: u64,
     deadline: Instant,
 }
@@ -153,6 +154,15 @@ impl EndpointHub {
         command: shepr_protocol::command::EndpointCommand,
     ) -> bool {
         let kind = command.kind();
+        let observation = match &command {
+            shepr_protocol::command::EndpointCommand::Observe(q) => {
+                let Ok(expected) = q.expectation() else {
+                    return false;
+                };
+                Some(expected)
+            }
+            _ => None,
+        };
         // Counted per machine: one that stopped answering must not refuse
         // work for the others.
         let outstanding = self
@@ -177,6 +187,7 @@ impl EndpointHub {
             request: request_id.clone(),
             target: target.clone(),
             kind,
+            observation,
             id,
             deadline,
         });
@@ -551,10 +562,24 @@ impl EndpointHub {
             });
             if let Some(pending) = position.and_then(|i| self.window_requests.remove(i)) {
                 match result {
-                    Ok(EndpointReply::Observed(a)) => shell.observed.push(a.clone()),
+                    Ok(EndpointReply::Observed(a))
+                        if pending.observation.is_some_and(|expected| expected.accepts(a)) =>
+                    {
+                        shell.observed.push(a.clone());
+                    }
+                    Ok(EndpointReply::Observed(_))
+                        if matches!(pending.observation, Some(ObserverExpectation::Read(_))) =>
+                    {
+                        // End the view instead of retrying a mismatched snapshot.
+                        shell.observed.push(shepr_protocol::command::ObserverReply {
+                            id: pending.id,
+                            result: Err("Unexpected pane read reply. Open it again.".into()),
+                        });
+                    }
                     Ok(EndpointReply::Master(a)) => shell.master.push(a.clone()),
                     Ok(EndpointReply::Names(a)) => shell.names.push((**a).clone()),
                     Ok(EndpointReply::Interrupt(a)) => shell.interrupts.push(a.clone()),
+                    // A wrong answer to an input is never proof of refusal.
                     _ => {
                         if let Some(replies) = &mut self.lost_replies {
                             replies.push((pending.kind, pending.id));
@@ -1058,6 +1083,7 @@ mod tests {
                 request: RequestId::allocate(),
                 target: target(silent.clone()),
                 kind: CommandKind::Observe,
+                observation: Some(ObserverExpectation::Read(None)),
                 id,
                 deadline: Instant::now(),
             });

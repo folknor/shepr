@@ -12,7 +12,18 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-const STATUS: &str = "https://codex-resets.com/api/v1/status";
+pub const ORIGIN: &str = "https://codex-resets.com";
+
+#[test]
+fn reset_links_match_the_anonymous_check() {
+    // The fetcher and clients have no direct dependency on each other.
+    for doc in [
+        include_str!("../../../docs/layout.md"),
+        include_str!("../../../docs/web.md"),
+    ] {
+        assert!(doc.contains(&format!("[Codex Resets]({ORIGIN})")));
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Schedule {
@@ -121,7 +132,7 @@ impl Failure {
 type Reply = Result<Cache, Failure>;
 
 fn fetch(port: Option<NonZeroU16>, cache: Cache) -> Reply {
-    let (url, policy) = transport::target(STATUS, port);
+    let (url, policy) = transport::target(&format!("{ORIGIN}/api/v1/status"), port);
     let mut get = transport::anonymous(&url)
         .and_then(|r| r.header("Accept", "application/json"))
         .map_err(|_| Failure::new(FailureKind::Build))?;

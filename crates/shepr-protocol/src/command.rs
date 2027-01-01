@@ -409,8 +409,74 @@ pub struct InterruptReply {
     pub sent: bool,
     pub reason: Option<String>,
 }
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum InterruptOutcome {
+    Queued,
+    Refused(String),
+}
+
+impl InterruptReply {
+    pub fn new(id: u64, result: Result<(), impl std::fmt::Display>) -> Self {
+        Self {
+            id,
+            sent: result.is_ok(),
+            reason: result.err().map(|reason| reason.to_string()),
+        }
+    }
+
+    /// A contradictory reply proves neither queueing nor refusal. Treat it
+    /// like a lost answer, including the prohibition on retrying.
+    pub fn into_outcome(self) -> Option<InterruptOutcome> {
+        match (self.sent, self.reason) {
+            (true, None) => Some(InterruptOutcome::Queued),
+            (false, Some(reason)) if !reason.is_empty() => Some(InterruptOutcome::Refused(reason)),
+            _ => None,
+        }
+    }
+}
+
+/// A start can precede agent detection. An existing agent is identified
+/// within the reporting boot and can have no recorded launch origin.
+#[derive(Clone)]
+pub enum FollowEvidence {
+    Start(StartSubmission),
+    Existing {
+        boot: String,
+        agent: shepr_agent::Agent,
+        origin: Option<String>,
+    },
+}
+
+#[derive(Clone)]
+pub struct StartSubmission(String);
+
+impl FollowEvidence {
+    pub fn start(submission: &str) -> Option<Self> {
+        (!submission.is_empty()).then(|| Self::Start(StartSubmission(submission.to_owned())))
+    }
+
+    pub fn action(&self, boot: &str) -> Option<ObserverAction> {
+        match self {
+            Self::Start(submission) => Some(ObserverAction::Follow {
+                origin: Some(submission.0.clone()),
+                agent: None,
+            }),
+            Self::Existing {
+                boot: original,
+                agent,
+                origin,
+            } if original == boot => Some(ObserverAction::Follow {
+                origin: origin.clone(),
+                agent: Some(*agent),
+            }),
+            Self::Existing { .. } => None,
+        }
+    }
+}
+
 /// A client watching one pane without claiming a workspace surface.
-/// The first read pins the process generation. All subsequent operations
+/// The first text reply pins the process generation. All subsequent operations
 /// stop at a replacement, even when the public pane number survives.
 /// `Speak` alone comes from the client that shows the pane and needs no read.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -452,6 +518,64 @@ pub enum Observation {
         text: String,
     },
     Queued,
+}
+
+/// Keep only the expected answer while the request is in flight. Never
+/// retain the input text to check a reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObserverExpectation {
+    Read(Option<u64>),
+    Input,
+}
+
+impl ObserverRequest {
+    /// A revision belongs to the runtime that produced it. An open or
+    /// follow can return Unchanged during synchronized output, but only
+    /// Text supplies a pin for subsequent reads and input.
+    pub fn expectation(&self) -> Result<ObserverExpectation, &'static str> {
+        use crate::ClientPaneInputEvent as Input;
+        match (&self.action, self.runtime) {
+            (ObserverAction::Read(Some(_)), None) => Err("Read pane before using a revision"),
+            (ObserverAction::Read(_), pin) => Ok(ObserverExpectation::Read(pin)),
+            (ObserverAction::Follow { .. }, Some(_)) => Err("Follow starts a new observation"),
+            (ObserverAction::Follow { origin, agent }, None) => {
+                if agent.is_none() && origin.as_deref().is_none_or(str::is_empty) {
+                    return Err("Agent changed");
+                }
+                Ok(ObserverExpectation::Read(None))
+            }
+            (ObserverAction::Input(_), None) => Err("Read pane before input"),
+            (ObserverAction::Speak(_), Some(_)) => Err("Speech requires the focused pane"),
+            (ObserverAction::Speak(Input::Paste(_) | Input::Dictation(_)), None)
+            | (
+                ObserverAction::Input(
+                    Input::Paste(_)
+                    | Input::Dictation(_)
+                    | Input::Key {
+                        kind: crate::ClientKeyKind::Press,
+                        generated_text: None,
+                        ..
+                    },
+                ),
+                Some(_),
+            ) => Ok(ObserverExpectation::Input),
+            (ObserverAction::Speak(_), None) => Err("Expected speech"),
+            (ObserverAction::Input(_), Some(_)) => Err("Invalid or oversized pane input"),
+        }
+    }
+}
+
+impl ObserverExpectation {
+    pub fn accepts(self, reply: &ObserverReply) -> bool {
+        match (self, &reply.result) {
+            (_, Err(_)) | (Self::Input, Ok(Observation::Queued)) => true,
+            (Self::Read(_), Ok(Observation::Unchanged)) => true,
+            (Self::Read(pin), Ok(Observation::Text { runtime, .. })) => {
+                pin.is_none_or(|generation| generation == *runtime)
+            }
+            _ => false,
+        }
+    }
 }
 
 impl std::fmt::Debug for ObserverRequest {
@@ -805,6 +929,69 @@ impl CommandKind {
 #[cfg(test)]
 mod reply_contract_tests {
     use super::*;
+
+    #[test]
+    fn contradictory_interrupt_replies_leave_delivery_unknown() {
+        for (sent, reason) in [
+            (true, Some("changed".into())),
+            (false, None),
+            (false, Some(String::new())),
+        ] {
+            assert_eq!(InterruptReply { id: 1, sent, reason }.into_outcome(), None);
+        }
+        assert_eq!(
+            InterruptReply::new(1, Ok::<(), &str>(())).into_outcome(),
+            Some(InterruptOutcome::Queued)
+        );
+    }
+
+    #[test]
+    fn observer_admission_and_answers_belong_to_the_same_operation() {
+        use crate::ClientPaneInputEvent as Input;
+        let request = |runtime, action| ObserverRequest {
+            id: 1,
+            pane_id: "w1:p1".parse().expect("pane"),
+            runtime,
+            action,
+        };
+        let read = || ObserverAction::Read(Some(Default::default()));
+        let paste = || ObserverAction::Input(Input::Paste("words".into()));
+        assert!(request(None, read()).expectation().is_err());
+        assert!(request(None, paste()).expectation().is_err());
+        let commit = ObserverAction::Input(Input::TextCommit("words".into()));
+        assert!(request(Some(1), commit).expectation().is_err());
+        for origin in [None, Some(String::new())] {
+            let follow = ObserverAction::Follow {
+                origin,
+                agent: None,
+            };
+            assert!(request(None, follow).expectation().is_err());
+        }
+        let follow = ObserverAction::Follow {
+            origin: None,
+            agent: Some(shepr_agent::Agent::Claude),
+        };
+        assert!(request(None, follow.clone()).expectation().is_ok());
+        assert!(request(Some(1), follow).expectation().is_err());
+
+        let reader = request(Some(1), read()).expectation().expect("pinned read");
+        let writer = request(Some(1), paste()).expectation().expect("pinned input");
+        let reply = |answer| ObserverReply { id: 1, result: Ok(answer) };
+        let text = |runtime| {
+            reply(Observation::Text {
+                runtime,
+                revision: Default::default(),
+                text: String::new(),
+            })
+        };
+        assert!(reader.accepts(&text(1)));
+        assert!(!reader.accepts(&text(2)));
+        assert!(reader.accepts(&reply(Observation::Unchanged)));
+        assert!(!reader.accepts(&reply(Observation::Queued)));
+        assert!(writer.accepts(&reply(Observation::Queued)));
+        assert!(!writer.accepts(&text(1)));
+        assert!(!writer.accepts(&reply(Observation::Unchanged)));
+    }
 
     #[test]
     fn read_continuations_reject_an_acknowledgement_as_an_internal_error() {

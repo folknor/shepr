@@ -6,6 +6,30 @@ use anyhow::{Result, bail, ensure};
 use dellingr::{LuaType, State};
 use shepr_layout::{Axis, Content, Layout, Node, Size, Style, Widget, limits};
 
+const WIDGETS: &[(&str, Widget)] = &[
+    ("sidebar", Widget::Sidebar),
+    ("machines", Widget::Machines),
+    ("workspaces", Widget::Workspaces),
+    ("agents", Widget::Agents),
+    ("tabs", Widget::Tabs),
+    ("panes", Widget::Panes),
+    ("status", Widget::Status),
+    ("usage", Widget::Usage),
+    ("master", Widget::Master),
+    ("notices", Widget::Notices),
+];
+
+#[test]
+fn guide_lists_the_accepted_widgets() {
+    let guide = include_str!("../../../docs/layout.md");
+    let listed: Vec<_> = guide.lines().filter_map(|line| {
+        line.strip_prefix("| `")?.split_once("` |").map(|(name, _)| name)
+    }).collect();
+    for (name, _) in WIDGETS {
+        assert!(listed.contains(name), "missing widget {name}");
+    }
+}
+
 pub(super) fn layout(lua: &mut State) -> Result<Layout> {
     let mut tree = Tree::default();
     let root = tree.node(lua, "root", 1)?;
@@ -135,22 +159,13 @@ impl Tree {
             "{path}.widget: expected a widget name string"
         );
         let name = lua.to_bytes(-1)?;
-        let widget = match name {
-            b"sidebar" => Widget::Sidebar,
-            b"machines" => Widget::Machines,
-            b"workspaces" => Widget::Workspaces,
-            b"agents" => Widget::Agents,
-            b"tabs" => Widget::Tabs,
-            b"voice" => Widget::Voice,
-            b"panes" => Widget::Panes,
-            b"status" => Widget::Status,
-            b"usage" => Widget::Usage,
-            b"master" => Widget::Master,
-            b"notices" => Widget::Notices,
-            _ => bail!(
-                "{path}: unknown widget '{}', expected sidebar, machines, workspaces, agents, tabs, panes, status, usage, master or notices",
-                label(name)
-            ),
+        let Some(&(_, widget)) = WIDGETS.iter().find(|(key, _)| key.as_bytes() == name) else {
+            let names = WIDGETS.iter().map(|(key, _)| *key).collect::<Vec<_>>();
+            bail!(
+                "{path}: unknown widget '{}', expected {}",
+                label(name),
+                names.join(", ")
+            );
         };
         if let Some((_, first)) = self.seen.iter().find(|(w, _)| *w == widget) {
             bail!("{path}: duplicate '{}', already at {first}", label(name));

@@ -10,7 +10,6 @@ use crate::failure::{
 };
 use crate::limits::MAX_REMOTE_EXECUTABLE_CANDIDATES;
 use crate::machine::{RemoteExecutable, RemoteExecutableError, SshTarget};
-use crate::server_lifecycle::remote_display_value;
 use crate::shell_command::PosixScript;
 use crate::ssh::{RemoteSsh, command_failed};
 
@@ -374,10 +373,18 @@ fn remote_executable_from_path_recording_rejection(
     }
 }
 
+/// Wrapper JSON without an identity is noise. Only a candidate with a
+/// complete identity participates in selection and mismatch guidance.
+#[derive(Debug)]
+pub(crate) struct CandidateStatus {
+    identity: shepr_protocol::BuildVersion,
+    server: Option<shepr_api::schema::SiblingServerJson>,
+}
+
 fn remote_client_status(
     ssh: &RemoteSsh,
     remote_shepr: &RemoteExecutable,
-) -> io::Result<Option<shepr_api::schema::ClientStatusJson>> {
+) -> io::Result<Option<CandidateStatus>> {
     let command = candidate_command(remote_shepr, &remote_shepr.status_client_command());
     let output = ssh.sh_output(&command)?;
     if !output.status.success() {
@@ -391,9 +398,7 @@ fn remote_client_status(
     parse_remote_client_status_json(&String::from_utf8_lossy(&output.stdout)).map(Some)
 }
 
-pub(crate) fn parse_remote_client_status_json(
-    status: &str,
-) -> io::Result<shepr_api::schema::ClientStatusJson> {
+pub(crate) fn parse_remote_client_status_json(status: &str) -> io::Result<CandidateStatus> {
     parse_client_status_json(status).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -413,11 +418,12 @@ fn remote_client_status_failure(output: &Output) -> io::Error {
     command_failed(context, output)
 }
 
-pub(crate) fn parse_client_status_json(
-    status: &str,
-) -> Option<shepr_api::schema::ClientStatusJson> {
-    single_matching_record(status, |status: &shepr_api::schema::ClientStatusJson| {
-        status.identity.is_some()
+pub(crate) fn parse_client_status_json(status: &str) -> Option<CandidateStatus> {
+    single_matching_record(status, |status: shepr_api::schema::ClientStatusJson| {
+        Some(CandidateStatus {
+            identity: status.identity?,
+            server: status.server,
+        })
     })
 }
 
@@ -426,17 +432,17 @@ pub(crate) fn parse_client_status_json(
 /// comes from a wrapper around the executable and does not make a working machine
 /// unreachable. Two records of the type are ambiguous.
 pub(crate) fn single_json_record<T: serde::de::DeserializeOwned>(stdout: &str) -> Option<T> {
-    single_matching_record(stdout, |_| true)
+    single_matching_record(stdout, Some)
 }
 
-fn single_matching_record<T: serde::de::DeserializeOwned>(
+fn single_matching_record<T: serde::de::DeserializeOwned, U>(
     stdout: &str,
-    accept: impl Fn(&T) -> bool,
-) -> Option<T> {
+    accept: impl Fn(T) -> Option<U>,
+) -> Option<U> {
     let mut records = stdout
         .lines()
         .filter_map(|line| serde_json::from_str(line).ok())
-        .filter(accept);
+        .filter_map(accept);
     let record = records.next()?;
     records.next().is_none().then_some(record)
 }
@@ -454,28 +460,19 @@ pub(crate) fn candidate_command(
     ))
 }
 
-fn ensure_remote_client_build(
-    target: &SshTarget,
-    status: &shepr_api::schema::ClientStatusJson,
-) -> io::Result<()> {
-    if status
-        .identity
-        .as_ref()
-        .is_some_and(|identity| identity.build_id.is_this_build())
-    {
+fn ensure_remote_client_build(target: &SshTarget, status: &CandidateStatus) -> io::Result<()> {
+    if status.identity.build_id.is_this_build() {
         Ok(())
     } else {
-        Err(client_build_mismatch(target, status))
+        let message = shepr_launch::guidance::remote_client_mismatch(target, &status.identity);
+        Err(remote_candidate_mismatch(message))
     }
 }
 
 /// Requires the remote client's sibling server to be this build, so the pair
 /// installed on the host is the pair this client can use. A candidate whose
 /// status does not report a sibling despite matching this build is an invalid installation report.
-fn ensure_remote_sibling_build(
-    target: &SshTarget,
-    status: &shepr_api::schema::ClientStatusJson,
-) -> io::Result<()> {
+fn ensure_remote_sibling_build(target: &SshTarget, status: &CandidateStatus) -> io::Result<()> {
     use shepr_launch::guidance::{RemoteInstallationFailure, remote_sibling_mismatch};
     let cause = match status.server.as_ref() {
         None => RemoteInstallationFailure::MissingSibling,
@@ -485,30 +482,12 @@ fn ensure_remote_sibling_build(
                 error,
             },
             Ok(identity) if identity.build_id.is_this_build() => return Ok(()),
-            Ok(identity) => RemoteInstallationFailure::DifferentSibling {
-                version: &identity.version,
-                build_id: identity.build_id,
-            },
+            Ok(identity) => RemoteInstallationFailure::DifferentSibling(identity),
         },
     };
     Err(remote_candidate_mismatch(remote_sibling_mismatch(
         target, cause,
     )))
-}
-
-fn client_build_mismatch(
-    target: &SshTarget,
-    status: &shepr_api::schema::ClientStatusJson,
-) -> io::Error {
-    let identity = status.identity.as_ref();
-    let version = remote_display_value(identity.map(|identity| identity.version.as_str()));
-    let build_id = identity.map_or_else(
-        || "unknown".into(),
-        |identity| identity.build_id.to_string(),
-    );
-    remote_candidate_mismatch(shepr_launch::guidance::remote_client_mismatch(
-        target, &version, &build_id,
-    ))
 }
 
 fn remote_candidate_mismatch(message: String) -> io::Error {

@@ -163,17 +163,9 @@ impl Desktop {
         if self.panes_covered() && !command.action.allowed_in_master() {
             return Some("Return to the workspace first");
         }
-        let (spaces, panes, agents) = self.display.nav.command_counts();
         match &command.action {
-            Run::Shell(shell) => {
-                shell.disabled_reason(self.display.destination()?, spaces, panes, agents)
-            }
-            Run::Index(KeybindAction::SwitchWorkspace(i)) if *i >= spaces => {
-                Some("No workspace at this number")
-            }
-            Run::Index(KeybindAction::FocusAgent(i)) if *i >= agents => {
-                Some("No agent at this number")
-            }
+            Run::Shell(shell) => self.display.destination()?.disabled_reason(shell.binding()),
+            Run::Index(action) => self.display.destination()?.disabled_reason(*action),
             Run::Local("copy_meters") if self.figures().is_none() => {
                 Some("Enable meters and wait for a sample")
             }

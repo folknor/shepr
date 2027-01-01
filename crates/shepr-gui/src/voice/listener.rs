@@ -461,10 +461,11 @@ impl Desktop {
                     _=cx.background_executor().timer(crate::limits::VOICE_REPLY_WAIT)=>None,
                 };
                 let _updated = this.update(cx, |d, cx| {
+                    use shepr_protocol::command::InterruptOutcome;
                     let message = match answer {
-                        Some(r) if r.sent => "Agent interrupt queued".into(),
-                        Some(r) => {
-                            format!("Agent interrupt refused. {}", r.reason.unwrap_or_default())
+                        Some(InterruptOutcome::Queued) => "Agent interrupt queued".into(),
+                        Some(InterruptOutcome::Refused(reason)) => {
+                            format!("Agent interrupt refused. {reason}")
                         }
                         None if !queued => "Agent interrupt not sent".into(),
                         None => "Agent interrupt delivery unknown".to_string(),

@@ -1,6 +1,7 @@
 use super::*;
 use crate::app::EndpointContext;
 use crate::server::ClientId;
+use crate::server::pane_input::InterruptRefusal;
 use shepr_protocol::command::{
     EndpointAppCommand, EndpointCommand, EndpointError, EndpointLoopCommand, EndpointReply,
 };
@@ -35,13 +36,9 @@ impl HeadlessServer {
                 let result = if surface_active {
                     self.interrupt_agent(client_id, &q)
                 } else {
-                    Err("Inactive surface")
+                    Err(InterruptRefusal::Inactive)
                 };
-                let answer = shepr_protocol::command::InterruptReply {
-                    id: q.id,
-                    sent: result.is_ok(),
-                    reason: result.err().map(str::to_owned),
-                };
+                let answer = shepr_protocol::command::InterruptReply::new(q.id, result);
                 self.queue_endpoint_reply(
                     client_id,
                     &crate::server::client_commands::response_message(
@@ -56,12 +53,15 @@ impl HeadlessServer {
                 use shepr_protocol::command::ObserverAction;
                 let id = q.id;
                 let pane_id = q.pane_id;
-                let result = match q.action {
-                    ObserverAction::Speak(event) if surface_active => {
-                        self.speak(client_id, &pane_id, &event)
-                    }
-                    ObserverAction::Speak(_) => Err("Inactive surface".into()),
-                    _ => self.observe_pane(q),
+                let result = match q.expectation() {
+                    Err(reason) => Err(reason.into()),
+                    Ok(_) => match q.action {
+                        ObserverAction::Speak(event) if surface_active => {
+                            self.speak(client_id, &pane_id, &event)
+                        }
+                        ObserverAction::Speak(_) => Err("Inactive surface".into()),
+                        _ => self.observe_pane(q),
+                    },
                 };
                 let reply = shepr_protocol::command::ObserverReply { id, result };
                 self.queue_endpoint_reply(
@@ -176,15 +176,13 @@ impl HeadlessServer {
                 if status.launch == DriveLaunch::Failed
                     || status.origin != origin
                     || agent.is_some() && agent != status.agent
-                    || agent.is_none() && origin.as_deref().is_none_or(str::is_empty)
                 {
                     return Err("Agent changed".into());
                 }
                 return read(None);
             }
             ObserverAction::Read(since) => return read(since),
-            ObserverAction::Input(event) if q.runtime.is_some() => event,
-            ObserverAction::Input(_) => return Err("Read pane before input".into()),
+            ObserverAction::Input(event) => event,
             ObserverAction::Speak(_) => return Err("Pane not shown".into()),
         };
         self.deliver_checked(id, &event)
@@ -277,7 +275,7 @@ impl HeadlessServer {
         &mut self,
         client: ClientId,
         q: &shepr_protocol::command::InterruptParams,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), InterruptRefusal> {
         if self.drain_all_internal_events_with_forwarding() {
             self.mark_view_changed();
         }
@@ -285,18 +283,18 @@ impl HeadlessServer {
             .app
             .state()
             .resolve_pane(&q.pane_id)
-            .ok_or("Pane closed")?;
+            .ok_or(InterruptRefusal::Closed)?;
         let id = pane.id();
         if !self.shell_client_views_pane(client, &pane.workspace().id(), id)
             || self
                 .shell_focus_target(client)
                 .is_none_or(|focus| focus.pane_id != id)
         {
-            return Err("Pane lost focus");
+            return Err(InterruptRefusal::LostFocus);
         }
         let terminal = pane.terminal();
         if terminal.agent_resume().is_pending() {
-            return Err("Agent awaiting resume");
+            return Err(InterruptRefusal::AwaitingResume);
         }
         let owner = terminal.ownership();
         crate::server::pane_input::check_interrupt(
@@ -306,7 +304,10 @@ impl HeadlessServer {
             owner.last_agent_state_change_seq(),
             self.interrupted.get(&id).copied(),
         )?;
-        let runtime = self.app.pane_runtime(id).ok_or("Pane unavailable")?;
+        let runtime = self
+            .app
+            .pane_runtime(id)
+            .ok_or(InterruptRefusal::Unavailable)?;
         let mut changed = false;
         let result = crate::server::pane_input::interrupt(
             crate::server::pane_input::foreground_agent,

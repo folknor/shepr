@@ -191,23 +191,19 @@ impl AppPaths {
         resolve_paths_from_env(BuildProfile::current(), CurrentDirOrigin::Process, true)
     }
 
-    /// Resolve paths for a TUI or its internal client launch. A client launched
-    /// from a pane owned by this build profile is refused before path or config
-    /// loading; `None` represents that refusal.
+    /// Clients and `stop --all` refuse a same-profile pane (`None`) before
+    /// loading config. The same marker read decides both that refusal and
+    /// whether to ignore a foreign pane's socket override.
     pub fn resolve_for_client() -> Result<Option<Self>, PathsError> {
         let profile = BuildProfile::current();
-        let mut problems = Vec::new();
-        let marker = PaneMarker::read(&mut problems);
-        if !problems.is_empty() {
-            return Err(PathsError::new(problems));
-        }
+        let marker = PaneMarker::read()?;
         if marker.owner(profile) == PaneOwner::SameProfile {
             return Ok(None);
         }
         resolve_paths_from_env_with_marker(
             profile,
             CurrentDirOrigin::Process,
-            marker,
+            marker.owner_profile,
             Vec::new(),
             true,
         )
@@ -326,14 +322,11 @@ fn resolve_paths_from_env(
     resolve_config_dir: bool,
 ) -> Result<AppPaths, PathsError> {
     let mut target_env_problems = Vec::new();
-    let pane_marker = PaneMarker {
-        in_pane: false,
-        owner_profile: PaneMarker::read_profile(&mut target_env_problems),
-    };
+    let owner_profile = PaneMarker::read_profile(&mut target_env_problems);
     resolve_paths_from_env_with_marker(
         profile,
         current_dir_origin,
-        pane_marker,
+        owner_profile,
         target_env_problems,
         resolve_config_dir,
     )
@@ -342,16 +335,13 @@ fn resolve_paths_from_env(
 fn resolve_paths_from_env_with_marker(
     profile: BuildProfile,
     current_dir_origin: CurrentDirOrigin,
-    pane_marker: PaneMarker,
+    owner_profile: Option<BuildProfile>,
     mut target_env_problems: Vec<String>,
     resolve_config_dir: bool,
 ) -> Result<AppPaths, PathsError> {
     // A foreign pane's selector is irrelevant even when malformed.
     // Without a marker a user or script may select either profile's target.
-    let socket_override = if pane_marker
-        .owner_profile
-        .is_none_or(|owner| owner == profile)
-    {
+    let socket_override = if owner_profile.is_none_or(|owner| owner == profile) {
         socket_path_override(EnvVar::SheprSocketPath, &mut target_env_problems)
     } else {
         None

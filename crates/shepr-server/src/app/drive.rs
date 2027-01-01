@@ -21,7 +21,8 @@ use tokio::net::UnixStream;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-use super::App;
+use super::api::EndpointEffects;
+use super::{App, Outcome};
 use crate::limits::DRIVE_IO;
 
 mod record;
@@ -143,12 +144,40 @@ impl App {
         ResponseResult::DriveList { workspaces }
     }
 
+    /// A status failure after creation still owes the workspace effects.
     pub(crate) fn drive_start(
         &mut self,
         params: DriveStart,
         profile: Option<LaunchProfile>,
         geometry: super::SpawnGeometry,
-    ) -> ApiResult {
+    ) -> (Outcome, EndpointEffects) {
+        let (creation, view_changed) = self.observe_projection_change(|app| {
+            app.create_drive_workspace(params, profile, geometry)
+        });
+        let effects = creation.as_ref().map(EndpointEffects::from).unwrap_or_default();
+        let response = creation.and_then(|outcome| {
+            let public = self
+                .state
+                .pane(outcome.root_pane)
+                .expect("just committed workspace")
+                .public_id();
+            self.drive_status(&public.to_string(), false)
+        });
+        (
+            Outcome {
+                response,
+                view_changed,
+            },
+            effects,
+        )
+    }
+
+    fn create_drive_workspace(
+        &mut self,
+        params: DriveStart,
+        profile: Option<LaunchProfile>,
+        geometry: super::SpawnGeometry,
+    ) -> Result<super::actions::WorkspaceCreationOutcome, ApiError> {
         check_review(&params, profile.as_ref()).map_err(ApiError::refused)?;
         let cwd = AbsolutePath::new(params.project)
             .map_err(|_| invalid("expected absolute project path").refused())?;
@@ -179,12 +208,7 @@ impl App {
             submission,
         );
         self.drive.0.insert(pane, record);
-        let public = self
-            .state
-            .pane(pane)
-            .expect("just committed workspace")
-            .public_id();
-        self.drive_status(&public.to_string(), false)
+        Ok(outcome)
     }
 
     fn drive_view(&self, pane: PaneId) -> View {
@@ -594,6 +618,57 @@ pub(super) fn test_arguments(
 }
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn codex_sandbox_and_approval_switches_belong_to_profiles() {
+    let submission = Prompt::new("review").expect("submission");
+    let notify = shepr_integration::codex_drive_notify();
+    let message = submission.message();
+    let argv = |profile: Option<&LaunchProfile>| {
+        launch_arguments(DriveAgent::Codex, profile, &submission)
+            .expect("launch")
+            .2
+    };
+    assert_eq!(argv(None), ["--no-daemon", "-c", &notify, "--", &message]);
+
+    for (sandbox, expected) in [
+        (None, "read-only"),
+        (Some("workspace-write"), "workspace-write"),
+    ] {
+        let profiles = Profiles::from([(
+            "review".into(),
+            Profile {
+                comment: None,
+                claude: None,
+                codex: Some(Settings {
+                    model: None,
+                    effort: None,
+                    sandbox: sandbox.map(String::from),
+                }),
+                grok: None,
+                maki: None,
+                agy: None,
+            },
+        )]);
+        let selected = select_profile(&profiles, DriveAgent::Codex, "review").expect("profile");
+        let mut args = vec![
+            "--no-daemon",
+            "-c",
+            &notify,
+            "-c",
+            "approval_policy=\"never\"",
+            "-c",
+            "model_reasoning_summary=\"detailed\"",
+            "--sandbox",
+            expected,
+        ];
+        if sandbox.is_some() {
+            args.extend(["-c", "sandbox_workspace_write.network_access=true"]);
+        }
+        args.extend(["--", message.as_str()]);
+        assert_eq!(argv(Some(&selected)), args);
+    }
+}
 
 #[cfg(test)]
 mod refusal_tests {
