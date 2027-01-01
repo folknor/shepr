@@ -74,7 +74,7 @@ pub(super) struct ConfigCtx {
     pub(super) branch: BranchName,
     pub(super) config: Option<BranchConfig>,
     pub(super) dependencies: Dependencies,
-    /// When this was read; only `current` consults it.
+    /// Identifies the read for retry timing and cached diagnostics.
     pub(super) read_at: std::time::Instant,
 }
 

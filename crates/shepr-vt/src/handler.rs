@@ -41,8 +41,6 @@
 //!   (DECSCUSR 0, RIS).
 //! * modifyOtherKeys (`CSI > 4 ; Pv m`, `CSI ? 4 m`), which alacritty does not
 //!   model.
-//! * `input` of U+FF9E/U+FF9F, printed in a cell of their own (see
-//!   [`CoreHandler::input_halfwidth_voiced_mark`]).
 //! * `CSI 14 t`, answered only with known pixel geometry and computed without
 //!   alacritty's u16 multiplication (which overflows for large cell sizes).
 //!
@@ -61,7 +59,7 @@
 
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::index::Line;
 use alacritty_terminal::term::{Term, color};
 use vte::ansi::cursor_icon::CursorIcon;
 use vte::ansi::{
@@ -248,25 +246,6 @@ impl<T: EventListener> CoreHandler<'_, T> {
             _ => None,
         }
     }
-
-    /// Prints U+FF9E/U+FF9F in a cell of its own. unicode-width counts these
-    /// Grapheme_Extend marks as zero-width, so alacritty would fold them into
-    /// the previous cell, while wcwidth, xterm and the program writing them
-    /// advance the cursor one column; left alone, every later cell on the
-    /// line would sit one column left of where the program believes it is.
-    fn input_halfwidth_voiced_mark(&mut self, mark: char) {
-        // A plain width-1 print handles wrapping, insert mode and the SGR
-        // template; the cell it wrote then gets the mark as its character.
-        Handler::input(self.term, ' ');
-        let grid = self.term.grid_mut();
-        let point = grid.cursor.point;
-        let column = if grid.cursor.input_needs_wrap {
-            point.column
-        } else {
-            Column(point.column.0.saturating_sub(1))
-        };
-        grid[point.line][column].c = mark;
-    }
 }
 
 #[warn(clippy::missing_trait_methods)]
@@ -314,11 +293,7 @@ impl<T: EventListener> Handler for CoreHandler<'_, T> {
                 return;
             }
         }
-        if shepr_term::width::is_halfwidth_voiced_mark(c) {
-            self.input_halfwidth_voiced_mark(c);
-        } else {
-            Handler::input(self.term, c);
-        }
+        Handler::input(self.term, c);
         // A pending wrap, then a wide character that does not fit.
         self.pushed_rows(2);
     }

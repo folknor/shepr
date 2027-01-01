@@ -1490,10 +1490,7 @@ mod tests {
         );
         let resolved = fixture::resolved_shell(&shell);
         let shell = shell.to_str().expect("scratch shell path is UTF-8");
-        let mut cmd = pane_shell_command_builder(
-            PaneShellConfig::new(&resolved, true),
-            crate::pane::LaunchKind::Fresh,
-        );
+        let mut cmd = pane_shell_command_builder(PaneShellConfig::new(&resolved, true));
         cmd.cwd(&shepr_core::absolute_path::AbsolutePath::new(scratch.path()).expect("absolute"));
 
         let (_launch, deliver) = shepr_test_support::launch_status();
@@ -1537,10 +1534,7 @@ mod tests {
         );
         let resolved = fixture::resolved_shell(&shell);
         let shell = shell.to_str().expect("scratch shell path is UTF-8");
-        let cmd = pane_shell_command_builder(
-            PaneShellConfig::new(&resolved, false),
-            crate::pane::LaunchKind::Fresh,
-        );
+        let cmd = pane_shell_command_builder(PaneShellConfig::new(&resolved, false));
         let (_launch, deliver) = shepr_test_support::launch_status();
         let mut spawned = shepr_pty::backend::spawn_pty(
             shepr_core::geometry::PaneGeometry::cells_only(80, 24),
@@ -1575,10 +1569,7 @@ mod tests {
     fn a_missing_configured_shell_fails_in_the_child_not_at_the_fork() {
         let _env = shepr_test_support::IsolatedEnv::new();
         let shell = fixture::resolved_shell("/__shepr_missing_shell__");
-        let cmd = pane_shell_command_builder(
-            PaneShellConfig::new(&shell, true),
-            crate::pane::LaunchKind::Fresh,
-        );
+        let cmd = pane_shell_command_builder(PaneShellConfig::new(&shell, true));
         let (launch, deliver) = shepr_test_support::launch_status();
         let mut spawned = shepr_pty::backend::spawn_pty(
             shepr_core::geometry::PaneGeometry::cells_only(80, 24),

@@ -519,8 +519,12 @@ fn live_readers_share_a_wide_wrap_but_keep_their_own_boundaries() {
     );
     terminal.write("abcd\u{754c}xyz".as_bytes());
     let mut line = String::new();
-    terminal_screen_row_into(&terminal, ScreenRow(0), &mut String::new(), &mut line);
+    terminal_screen_row_into(&terminal, ScreenRow(0), &mut line).expect("retained row");
     assert_eq!(line, "abcd");
+    assert_eq!(
+        terminal_screen_row_into(&terminal, ScreenRow(3), &mut line),
+        Err(shepr_vt::ReadError::RowNotRetained)
+    );
     assert_eq!(
         terminal
             .selection_text(Point::new(ScreenRow(0), 3), Point::new(ScreenRow(1), 1))
@@ -2589,7 +2593,7 @@ fn extract_selection_uses_stable_rows_after_viewport_moves() {
     pane.scroll_reset();
 
     let text = pane
-        .extract_selection(metrics.screen_generation, &selection)
+        .extract_selection(metrics.screen_generation, &selection, usize::MAX)
         .expect("selection should extract text");
     assert_eq!(text, "000003\n000004\n000005");
 }
@@ -4390,14 +4394,70 @@ fn drawn_rows_cannot_be_read_from_a_later_screen() {
     let row = scroll.viewport_top_row();
     let selection = shepr_vt::selection::Selection::line_range((), row, row);
     assert_eq!(
-        pane.extract_selection(scroll.screen_generation, &selection)
+        pane.extract_selection(scroll.screen_generation, &selection, usize::MAX)
             .as_deref(),
         Ok("first")
     );
     pane.process_pty_bytes(shepr_test_fixtures::fixed_pane_id(1), b"\x1b[?1049hsecond");
     assert_eq!(
-        pane.extract_selection(scroll.screen_generation, &selection),
-        Err(TerminalCopyMotionError::ScreenReplaced)
+        pane.extract_selection(scroll.screen_generation, &selection, usize::MAX),
+        Err(SelectionError::Read(TerminalCopyMotionError::ScreenReplaced))
+    );
+}
+
+#[test]
+fn selection_rechecks_live_rows_between_chunks() {
+    let scan = |bytes: &[u8]| {
+        let mut terminal = shepr_vt::Terminal::new(
+            shepr_core::geometry::PaneGeometry::cells_only(8, 3),
+            shepr_core::scrollback::ScrollbackBudget::new(4_000_000),
+        );
+        write_numbered_lines(&mut terminal, crate::limits::SCAN_CHUNK_ROWS);
+        let generation = terminal.screen_generation();
+        let pane = PaneTerminal::new(terminal);
+        let bottom = AbsRow(0).saturating_add(crate::limits::SCAN_CHUNK_ROWS);
+        let selection = shepr_vt::selection::Selection::line_range((), bottom, AbsRow(0));
+        pane.selection_with_yield(generation, &selection, usize::MAX, || {
+            pane.process_pty_bytes(shepr_test_fixtures::fixed_pane_id(1), bytes);
+        })
+    };
+    assert_eq!(scan(b"rewrite"), Err(SelectionError::Changed));
+    assert_eq!(
+        scan(b"\x1b[3J"),
+        Err(SelectionError::Read(TerminalCopyMotionError::RowUnavailable))
+    );
+    assert_eq!(
+        scan(b"\x1b[?1049h\x1b[?1049l"),
+        Err(SelectionError::Read(TerminalCopyMotionError::ScreenReplaced))
+    );
+}
+
+#[test]
+fn selection_keeps_soft_spaces_and_internal_breaks_across_chunks() {
+    let mut terminal = shepr_vt::Terminal::new(
+        shepr_core::geometry::PaneGeometry::cells_only(8, 3),
+        shepr_core::scrollback::ScrollbackBudget::new(4_000_000),
+    );
+    let rows = crate::limits::SCAN_CHUNK_ROWS;
+    terminal.write(&b"\r\n".repeat(rows - 1));
+    terminal.write(b"abc     z\r\n\r\nend\r\n");
+    let generation = terminal.screen_generation();
+    let pane = PaneTerminal::new(terminal);
+    let bottom = AbsRow(0).saturating_add(rows + 3);
+    let selection = shepr_vt::selection::Selection::line_range((), AbsRow(0), bottom);
+    let expected = format!("{}abc     z\n\nend", "\n".repeat(rows - 1));
+    let mut holds = 1;
+    let text = pane
+        .selection_with_yield(generation, &selection, expected.len(), || {
+            holds += 1;
+            pane.set_scroll_offset_from_bottom(1);
+        })
+        .expect("scrolling preserves text");
+    assert_eq!(holds, 2);
+    assert_eq!(text, expected);
+    assert_eq!(
+        pane.extract_selection(generation, &selection, expected.len() - 1),
+        Err(SelectionError::TooLarge(expected.len()))
     );
 }
 
@@ -4497,7 +4557,7 @@ fn absolute_rows_survive_eviction() {
         Point::new(line, 5),
     );
     assert_eq!(
-        pane.extract_selection(position.screen_generation, &selection)
+        pane.extract_selection(position.screen_generation, &selection, usize::MAX)
             .as_deref(),
         Ok("001050")
     );
@@ -4512,7 +4572,7 @@ fn absolute_rows_survive_eviction() {
         position.history_origin.saturating_add(50)
     );
     assert_eq!(
-        pane.extract_selection(position.screen_generation, &selection)
+        pane.extract_selection(position.screen_generation, &selection, usize::MAX)
             .as_deref(),
         Ok("001050")
     );
@@ -4536,8 +4596,8 @@ fn absolute_rows_survive_eviction() {
         Point::new(evicted, 5),
     );
     assert_eq!(
-        pane.extract_selection(position.screen_generation, &gone),
-        Err(TerminalCopyMotionError::RowUnavailable)
+        pane.extract_selection(position.screen_generation, &gone, usize::MAX),
+        Err(SelectionError::Read(TerminalCopyMotionError::RowUnavailable))
     );
     let cursor = Point::new(evicted, 0);
     for motion in [

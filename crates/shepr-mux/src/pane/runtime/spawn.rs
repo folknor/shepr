@@ -279,6 +279,48 @@ pub struct PaneLaunchRequest<'a> {
     pub presentation: LaunchPresentation,
 }
 
+fn missing_session() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "agent-resume launches require the saved session reference",
+    )
+}
+
+// Resume runs the configured shell with a saved detection identity.
+// Drive runs the agent directly, even though its workspace is fresh.
+enum PaneProgram<'a> {
+    Fresh,
+    Restored,
+    Resume(&'a SessionRef),
+    Drive(&'a str, Vec<String>),
+}
+
+type SessionRef = shepr_agent::resume::AgentSessionRef;
+
+impl<'a> PaneProgram<'a> {
+    fn prepare(
+        self,
+        mut cmd: shepr_pty::PtyCommand,
+    ) -> (shepr_pty::PtyCommand, Option<&'a SessionRef>) {
+        let session = match self {
+            Self::Fresh => None,
+            Self::Restored => {
+                cmd.require_cwd();
+                None
+            }
+            Self::Resume(session) => {
+                cmd.require_cwd();
+                Some(session)
+            }
+            Self::Drive(program, args) => {
+                cmd.agent(program, args);
+                None
+            }
+        };
+        (cmd, session)
+    }
+}
+
 impl PaneLauncher {
     pub fn new(
         handles: PaneSpawnHandles,
@@ -288,7 +330,7 @@ impl PaneLauncher {
     ) -> Self {
         Self {
             handles,
-            inherited_command: pane_shell_command_builder(shell, LaunchKind::Fresh),
+            inherited_command: pane_shell_command_builder(shell),
             scrollback,
             local_host,
         }
@@ -307,19 +349,16 @@ impl PaneLauncher {
         self
     }
 
-    fn shell_command(&self, launch_kind: LaunchKind) -> shepr_pty::PtyCommand {
-        let mut cmd = self.inherited_command.clone();
-        if launch_kind.requires_cwd() {
-            cmd.require_cwd();
-        }
-        cmd
-    }
-
     /// Starts the pane's shell. Returns once the child is forked: nothing on
     /// this side of the launch touches the user's filesystem, and the child
     /// reports its chdir and exec through the launch settlement.
     pub fn launch(&self, request: PaneLaunchRequest<'_>) -> std::io::Result<PaneRuntime> {
-        self.launch_inner(request, None, None)
+        let program = match request.kind {
+            LaunchKind::Fresh => PaneProgram::Fresh,
+            LaunchKind::Restored => PaneProgram::Restored,
+            LaunchKind::AgentResume => return Err(missing_session()),
+        };
+        self.launch_inner(request, program)
     }
 
     pub fn launch_agent(
@@ -328,7 +367,10 @@ impl PaneLauncher {
         program: &str,
         args: Vec<String>,
     ) -> std::io::Result<PaneRuntime> {
-        self.launch_inner(request, None, Some((program, args)))
+        if request.kind == LaunchKind::AgentResume {
+            return Err(missing_session());
+        }
+        self.launch_inner(request, PaneProgram::Drive(program, args))
     }
 
     /// Starts a deferred agent-resume pane and gives its detector the saved
@@ -351,16 +393,14 @@ impl PaneLauncher {
                 kind: LaunchKind::AgentResume,
                 presentation,
             },
-            Some(session_ref),
-            None,
+            PaneProgram::Resume(session_ref),
         )
     }
 
     fn launch_inner(
         &self,
         request: PaneLaunchRequest<'_>,
-        resume_session_ref: Option<&shepr_agent::resume::AgentSessionRef>,
-        agent: Option<(&str, Vec<String>)>,
+        program: PaneProgram<'_>,
     ) -> std::io::Result<PaneRuntime> {
         let PaneLaunchRequest {
             pane_id,
@@ -370,12 +410,7 @@ impl PaneLauncher {
             kind: launch_kind,
             presentation,
         } = request;
-        if launch_kind == LaunchKind::AgentResume && resume_session_ref.is_none() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "agent-resume launches require the saved session reference",
-            ));
-        }
+        let (mut cmd, resume_session_ref) = program.prepare(self.inherited_command.clone());
         let resume_identity = resume_session_ref.map(|session_ref| {
             crate::pane::detect::ResumeDetectionIdentity::new(public_id, session_ref.kind())
         });
@@ -387,10 +422,6 @@ impl PaneLauncher {
         let scrollback = self.scrollback;
         let render_notify = &self.handles.render_notify;
         let render_dirty = &self.handles.render_dirty;
-        let mut cmd = self.shell_command(launch_kind);
-        if let Some((program, args)) = agent {
-            cmd.agent(program, args);
-        }
         cmd.cwd(cwd);
         apply_pane_terminal_env(&mut cmd);
         apply_pane_launch_env(&mut cmd, &launch_env);
@@ -530,6 +561,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_the_fresh_shell_can_leave_the_requested_directory() {
+        let _env = shepr_test_support::IsolatedEnv::new();
+        let shell =
+            shepr_test_support::fixture::resolved_shell(shepr_test_support::fixture::path_str());
+        let inherited = pane_shell_command_builder(PaneShellConfig::new(&shell, false));
+        let session = SessionRef::id("saved").expect("session id");
+        let shell_path = inherited.program();
+        for (program, executable, strict, resumes) in [
+            (PaneProgram::Fresh, shell_path, false, false),
+            (PaneProgram::Restored, shell_path, true, false),
+            (PaneProgram::Resume(&session), shell_path, true, true),
+            (
+                PaneProgram::Drive("agent", vec![]),
+                std::ffi::OsStr::new("agent"),
+                true,
+                false,
+            ),
+        ] {
+            let (cmd, identity) = program.prepare(inherited.clone());
+            assert_eq!(cmd.program(), executable);
+            assert_eq!(cmd.requires_cwd(), strict);
+            assert_eq!(identity.is_some(), resumes);
+        }
+    }
+
+    #[test]
     fn launcher_environment_is_stable_but_a_new_launcher_samples_again() {
         let env = shepr_test_support::IsolatedEnv::new();
         let scratch = shepr_test_support::ScratchDir::new("launcher-environment");
@@ -560,14 +617,14 @@ mod tests {
         ] {
             assert_eq!(
                 launcher
-                    .shell_command(LaunchKind::Fresh)
+                    .inherited_command
                     .get_env(shepr_core::env::EnvVar::Home),
                 Some(std::ffi::OsStr::new("/first")),
             );
         }
         assert_eq!(
             second
-                .shell_command(LaunchKind::Fresh)
+                .inherited_command
                 .get_env(shepr_core::env::EnvVar::Home),
             Some(std::ffi::OsStr::new("/second")),
         );

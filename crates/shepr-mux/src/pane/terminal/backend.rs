@@ -748,21 +748,89 @@ impl PaneTerminal {
             .map(|text| (revision, text))
     }
 
-    pub(crate) fn detection_text(&self) -> String {
-        self.core
-            .lock()
-            .ok()
-            .and_then(|core| terminal_detection_text(&core.terminal).ok())
-            .unwrap_or_default()
+    #[cfg(test)]
+    pub(super) fn detection_text(&self) -> String {
+        self.agent_detection_inputs()
+            .expect("live screen")
+            .screen_text
     }
 
-    pub(crate) fn extract_selection<P>(
+    pub(in crate::pane) fn extract_selection<P>(
         &self,
         generation: u64,
         selection: &shepr_vt::selection::Selection<P>,
-    ) -> Result<String, TerminalCopyMotionError> {
-        let core = self.copy_core(generation)?;
-        terminal_extract_selection(&core.terminal, selection)
+        max_bytes: usize,
+    ) -> Result<String, SelectionError> {
+        self.selection_with_yield(generation, selection, max_bytes, std::thread::yield_now)
+    }
+
+    pub(super) fn selection_with_yield<P>(
+        &self,
+        generation: u64,
+        selection: &shepr_vt::selection::Selection<P>,
+        max_bytes: usize,
+        mut between_chunks: impl FnMut(),
+    ) -> Result<String, SelectionError> {
+        let (start, end) = selection.ordered_rows();
+        let lock = || {
+            let core = self.copy_core(generation)?;
+            // Preserve the more specific eviction error even after output.
+            let first = copy_row(&core.terminal, start.row)?;
+            let last = copy_row(&core.terminal, end.row)?;
+            Ok::<_, TerminalCopyMotionError>((core, first, last))
+        };
+        let (mut core, first, last) = lock()?;
+        // Live output, clears and resizes invalidate a partial copy. Scrolling
+        // the viewport leaves retained text alone and must not cancel it.
+        let sequence = core.detection_seq();
+        let cols = usize::from(core.terminal.cols()).max(1);
+        let rows = (crate::limits::SELECTION_CHUNK_CELLS / cols).clamp(1, SCAN_CHUNK_ROWS);
+        let (left, right) = match selection.shape() {
+            shepr_vt::selection::SelectionShape::Range => (start.col, end.col),
+            shepr_vt::selection::SelectionShape::Lines => (0, u16::MAX),
+        };
+        let mut from = Point::new(first, left);
+        let through = Point::new(last, right);
+        let mut out = String::new();
+        let mut breaks = 0;
+        loop {
+            let mut chunk = core
+                .terminal
+                .selection_chunk(from, through, rows)
+                .map_err(|_| TerminalCopyMotionError::Unreadable)?;
+            drop(core);
+
+            // Grow the accumulated copy outside the lock. Trailing hard breaks
+            // cost nothing unless a later chunk supplies more content.
+            let len = chunk.trim_end_matches('\n').len();
+            if len == 0 {
+                breaks += chunk.len();
+            } else {
+                let size = out.len() + breaks + len;
+                if size > max_bytes {
+                    return Err(SelectionError::TooLarge(size));
+                }
+                let trailing = chunk.len() - len;
+                chunk.truncate(len);
+                if out.is_empty() && breaks == 0 {
+                    out = chunk;
+                } else {
+                    out.extend(std::iter::repeat_n('\n', breaks));
+                    out.push_str(&chunk);
+                }
+                breaks = trailing;
+            }
+            if last.0 - from.row.0 < rows {
+                return Ok(out);
+            }
+            from = Point::new(ScreenRow(from.row.0 + rows), 0);
+            between_chunks();
+            let (next, next_first, next_last) = lock()?;
+            if next.detection_seq() != sequence || (next_first, next_last) != (first, last) {
+                return Err(SelectionError::Changed);
+            }
+            core = next;
+        }
     }
 
     pub(crate) fn copy_motion(
@@ -776,9 +844,10 @@ impl PaneTerminal {
         // No target within reach keeps the cursor. A lost cursor row is an error.
         Ok(match motion {
             TerminalCopyMotion::Line(motion) => {
-                let selection =
-                    shepr_vt::selection::Selection::line_range((), cursor.row, cursor.row);
-                let text = terminal_extract_selection(terminal, &selection)?;
+                let row = copy_row(terminal, cursor.row)?;
+                let text = terminal
+                    .selection_text(Point::new(row, 0), Point::new(row, u16::MAX))
+                    .map_err(|_| TerminalCopyMotionError::Unreadable)?;
                 let width = terminal.cols();
                 drop(core);
                 let col = match motion {
@@ -1117,6 +1186,11 @@ mod tests {
 
         assert!(poison_result.is_err());
         assert!(terminal.agent_detection_inputs().is_none());
+        let selection = shepr_vt::selection::Selection::line_range((), AbsRow(0), AbsRow(0));
+        assert_eq!(
+            terminal.extract_selection(0, &selection, usize::MAX),
+            Err(SelectionError::Read(TerminalCopyMotionError::Unreadable))
+        );
         assert!(matches!(
             terminal.copy_core(0),
             Err(TerminalCopyMotionError::Unreadable)

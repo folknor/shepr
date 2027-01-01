@@ -467,8 +467,10 @@ mod tests {
         let msg = ClientShellSnapshot {
             usage: Vec::new(),
             codex_reset: Some(usage::CodexReset {
-                banked: true,
-                minutes: Some(42),
+                check: usage::ResetCheck::Checked,
+                announcement: Some(usage::Announcement::Banked(usage::ResetTime::In(
+                    std::num::NonZeroU64::new(42).ok_or("positive minutes")?,
+                ))),
             }),
             builds: crate::builds::Builds::Queue {
                 holder: Some(crate::builds::Build {
@@ -529,6 +531,18 @@ mod tests {
         };
         let decoded: ClientShellSnapshot = roundtrip(&msg)?;
         assert_eq!(msg, decoded);
+        let mut snapshot = msg;
+        for check in [
+            usage::ResetCheck::Pending,
+            usage::ResetCheck::Failed,
+            usage::ResetCheck::Checked,
+        ] {
+            snapshot.codex_reset = Some(usage::CodexReset {
+                check,
+                announcement: None,
+            });
+            assert_eq!(roundtrip(&snapshot)?, snapshot);
+        }
         Ok(())
     }
 

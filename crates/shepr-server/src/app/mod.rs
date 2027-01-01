@@ -25,7 +25,7 @@ pub(crate) mod state;
 mod terminal_titles;
 mod usage;
 
-pub(crate) use events::{Admitted, PaneDeath, PaneExitPrepared, PreparedPaneExit};
+pub(crate) use events::{Admitted, HeldPaneExit, PaneDeath, PaneExitPrepared, PreparedPaneExit};
 pub(crate) use pane_resize::PaneResizeTiming;
 pub(crate) use session::{CheckpointGeneration, HostCheckpointOutcome};
 
@@ -139,7 +139,6 @@ impl App {
     /// owns their bounded receiver; the app holds no API channel.
     pub(crate) fn open(
         config: &shepr_config::ValidatedServerConfig,
-        paths: &shepr_paths::AppPaths,
         lease: shepr_mux::persist::DataDirLease,
         clock: AppClock,
     ) -> (Self, AppOutputs) {
@@ -155,7 +154,7 @@ impl App {
 
         let master_session =
             master::owns_master(hostname.as_deref()).then(|| config.session().clone());
-        let paths = paths.clone();
+        let paths = config.paths().clone();
         let save_finished = std::sync::Arc::new(tokio::sync::Notify::new());
         // The launch settings go from the validated config straight to the
         // launcher, their one holder; `AppSettings` keeps no copy.
@@ -480,7 +479,7 @@ mod tests {
             );
             let lease = shepr_mux::persist::DataDirLease::acquire(paths.data_dir())
                 .expect("test session lease");
-            let (mut app, outputs) = Self::open(&config, &paths, lease, test_clock());
+            let (mut app, outputs) = Self::open(&config, lease, test_clock());
             // The fixture config carries an absent sentinel shell. App tests
             // that launch panes use the repo-built stand-in unless a test
             // explicitly installs a different shell as its subject.

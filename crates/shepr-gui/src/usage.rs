@@ -8,7 +8,7 @@ use gpui::{Div, FontWeight, div, prelude::*, px, relative, rgb};
 pub(super) use shepr_client::usage::master_accounts;
 use shepr_client::usage::{
     Account, CODEX_RESETS_URL, Standing, explanation, limit, login_problem, reply_age, report,
-    reset_notice,
+    reset_notice, reset_visible,
 };
 use shepr_layout::Style;
 use shepr_protocol::{
@@ -75,7 +75,7 @@ fn details(a: &Account, style: Style, reset: Option<CodexReset>) -> Div {
         .border_color(rgb(0x34404e))
         .child(div().font_weight(FontWeight::BOLD).child(a.label.clone()))
         .when_some(
-            reset.filter(|_| sample.provider == Provider::Codex),
+            reset.filter(|r| sample.provider == Provider::Codex && reset_visible(*r)),
             |d, reset| d.child(reset_banner(reset, style, "codex-reset-detail")),
         );
     for (host, health) in &a.hosts {
@@ -226,7 +226,8 @@ fn summary(a: &Account, style: Style) -> Div {
 
 /// How many lines the sidebar needs.
 pub(super) fn rows(accounts: &[Account], reset: Option<CodexReset>) -> usize {
-    usize::from(reset.is_some()) + accounts.iter().filter(|a| a.listed()).count()
+    usize::from(reset.is_some_and(reset_visible))
+        + accounts.iter().filter(|a| a.listed()).count()
 }
 
 /// Whether the sidebar has anything to say. The details card opens on the full list even
@@ -294,7 +295,7 @@ pub(super) fn usage(
             d.child(chrome::section(style, "Limits left", None))
         })
         // It applies to everybody, so it is no account. The card credits the source.
-        .when_some(reset, |d, reset| {
+        .when_some(reset.filter(|r| reset_visible(*r)), |d, reset| {
             let (name, when) = reset_notice(reset);
             let when = div().text_color(rgb(style.working)).child(when);
             d.child(columns(style, false, name.into(), div(), when).flex_none())

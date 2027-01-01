@@ -21,7 +21,7 @@
 
 mod readings;
 pub(super) use readings::ReplyLimits;
-use shepr_protocol::usage::{CodexReset, Reading};
+use shepr_protocol::usage::{CodexReset, Reading, ResetCheck};
 use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
@@ -271,20 +271,29 @@ impl App {
                 log_snapshot(&snapshot);
                 usage.latest = snapshot;
             }
-            let schedule = usage.resets.as_mut().and_then(|tracker| {
-                let schedule = tracker.poll(now, active);
+            let report = usage.resets.as_mut().map(|tracker| {
+                let report = tracker.poll(now, active);
                 if tracker.pending() {
                     usage.next_snapshot_read = now + USAGE_DISCOVERY_POLL;
                 }
-                schedule
+                report
             });
             if active {
-                let reset = schedule.map(|s| {
-                    let (reset, next) = readings::codex_reset(s, self.clock.wall_now);
-                    if let Some(delay) = next {
-                        usage.next_snapshot_read = usage.next_snapshot_read.min(now + delay);
-                    }
-                    reset
+                let reset = report.map(|(check, schedule)| {
+                    use shepr_usage::codex_resets::Check;
+                    let check = match check {
+                        Check::Pending => ResetCheck::Pending,
+                        Check::Failed => ResetCheck::Failed,
+                        Check::Checked => ResetCheck::Checked,
+                    };
+                    let announcement = schedule.map(|s| {
+                        let (reset, next) = readings::codex_reset(s, self.clock.wall_now);
+                        if let Some(delay) = next {
+                            usage.next_snapshot_read = usage.next_snapshot_read.min(now + delay);
+                        }
+                        reset
+                    });
+                    CodexReset { check, announcement }
                 });
                 let mut readings = if usage.worker.running() {
                     readings::project(&usage.latest, self.clock.wall_now, &usage.limits)
@@ -313,7 +322,19 @@ impl App {
     }
 
     pub(crate) fn codex_reset(&self) -> Option<CodexReset> {
-        self.usage.as_ref()?.codex_reset
+        // Only the Master host checks the feed. If tracking failed to
+        // start there, the check is unavailable even before the first poll.
+        self.master_session.as_ref()?;
+        Some(match &self.usage {
+            Some(usage) => usage.codex_reset.unwrap_or(CodexReset {
+                check: ResetCheck::Pending,
+                announcement: None,
+            }),
+            None => CodexReset {
+                check: ResetCheck::Failed,
+                announcement: None,
+            },
+        })
     }
 
     /// When the loop must next run usage tracking, if it is on.
@@ -715,6 +736,7 @@ fn log_snapshot(snapshot: &UsageSnapshot) {
         accounts = snapshot.accounts.len(),
         measured,
         sources = snapshot.sources.len(),
+        registry = ?snapshot.registry,
         "usage tracking updated"
     );
 }

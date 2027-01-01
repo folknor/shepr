@@ -142,7 +142,7 @@ impl Index {
         for name in c.machines {
             entries.push(&name, None, Kind::Machine, false)?;
         }
-        let mut global = !c.unknown.iter().any(|s| s == "hrafnar");
+        let mut global = c.profiles.as_ref();
         for (n, p) in c.entries {
             entries.push(&n, Some(&n), Kind::Project, false)?;
             if let Some(programs) = p.programs {
@@ -152,16 +152,16 @@ impl Index {
             }
             if Some(&n) == project.as_ref() {
                 if let Some(items) = p.profiles {
-                    if global {
+                    if global.is_some() {
                         entries.profiles(&items, Some(&n))?;
                     }
                 } else {
-                    global = false;
+                    global = None;
                 }
             }
         }
-        if global {
-            entries.profiles(&c.profiles, None)?;
+        if let Some(items) = global {
+            entries.profiles(items, None)?;
         }
         let (mut paths_incomplete, mut limited) = (false, false);
         if let Some(dir) = &root

@@ -1,9 +1,7 @@
 use super::MoveFailure;
 use crate::shell::LocationTarget;
-use shepr_protocol::{
-    BootId, ClientMessage, RequestId,
-    command::{EndpointCommand, EndpointReply, PaneTarget, WorkspaceTarget},
-};
+use shepr_protocol::{BootId, ClientMessage, RequestId, command::EndpointReply};
+
 /// The navigation a move must show on its first frame: the desired target (`Machine`: none),
 /// at most one request in flight, newer picks only replacing the desired target.
 #[derive(Debug)]
@@ -34,20 +32,7 @@ impl FocusLane {
             return None;
         }
         let target = self.desired;
-        let command = match &target {
-            // Picking a pane by location (an agent, a navigator row) shows
-            // it filling its workspace.
-            LocationTarget::Pane(pane_id) => {
-                EndpointCommand::PaneShow(PaneTarget { pane_id: *pane_id })
-            }
-            // and picking a workspace shows its whole layout.
-            LocationTarget::Workspace(workspace_id) => {
-                EndpointCommand::WorkspaceShow(WorkspaceTarget {
-                    workspace_id: *workspace_id,
-                })
-            }
-            LocationTarget::Machine => return None,
-        };
+        let command = target.show_command()?;
         let request_id = RequestId::allocate();
         self.in_flight = Some((request_id.clone(), target));
         Some(ClientMessage::ClientShellEndpointRequest {
@@ -80,6 +65,7 @@ impl FocusLane {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shepr_protocol::command::{EndpointCommand, WorkspaceTarget};
     fn target(id: &str) -> LocationTarget {
         LocationTarget::Workspace(crate::tests::test_workspace_id(id))
     }

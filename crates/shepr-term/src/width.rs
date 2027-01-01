@@ -3,39 +3,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::limits::MAX_UNICODE_CODEPOINT_WIDTH;
 
-pub fn is_halfwidth_voiced_mark(character: char) -> bool {
-    matches!(character, '\u{ff9e}' | '\u{ff9f}')
-}
-
-/// U+FF9E/U+FF9F on their own, which the terminal core gives a cell (as
-/// wcwidth does).
-pub fn is_halfwidth_katakana_voiced_mark(symbol: &str) -> bool {
-    let mut characters = symbol.chars();
-    let Some(mark) = characters.next() else {
-        return false;
-    };
-    characters.next().is_none() && is_halfwidth_voiced_mark(mark)
-}
-
-/// A halfwidth katakana letter followed by its voiced mark: two columns in the
-/// terminal core.
-pub fn is_halfwidth_katakana_voiced_grapheme(symbol: &str) -> bool {
-    let mut characters = symbol.chars();
-    let Some(base) = characters.next() else {
-        return false;
-    };
-    let Some(mark) = characters.next() else {
-        return false;
-    };
-    characters.next().is_none()
-        && ('\u{ff66}'..='\u{ff9d}').contains(&base)
-        && is_halfwidth_voiced_mark(mark)
-}
-
 pub fn unicode_codepoint_width(character: char) -> u8 {
-    if is_halfwidth_voiced_mark(character) {
-        return 1;
-    }
     u8::try_from(
         character
             .width()
@@ -45,37 +13,24 @@ pub fn unicode_codepoint_width(character: char) -> u8 {
     .unwrap_or(MAX_UNICODE_CODEPOINT_WIDTH)
 }
 
-/// Width of text under the terminal grid's per-codepoint and voiced-mark rules.
+/// Width of text under the terminal grid's per-codepoint rules.
 pub fn unicode_text_width(text: &str) -> usize {
     unicode_display_units(text).fold(0usize, |width, (_, unit_width)| {
         width.saturating_add(usize::from(unit_width))
     })
 }
 
-/// Grapheme width, a column for each halfwidth voiced mark included (which
-/// unicode-width gives them since 0.2.3).
-/// Grid text instead sums individual codepoints with [`unicode_text_width`].
-pub fn unicode_grapheme_width(text: &str) -> usize {
-    standard_grapheme_width(text)
-}
-
-/// Terminal column width of text under Ratatui's grapheme width rule, including the
-/// halfwidth voiced marks terminals display in their own cells.
+/// Grapheme width for layout. Grid cells instead sum scalar widths with
+/// [`unicode_text_width`], which can differ for emoji sequences.
 pub fn text_width(text: &str) -> usize {
-    unicode_grapheme_width(text)
-}
-
-/// Unicode grapheme width before the terminal voiced-mark override. Cell
-/// normalization uses this with explicit exceptions for terminal cell identity.
-pub fn standard_grapheme_width(text: &str) -> usize {
     text.width()
 }
+
+pub use text_width as unicode_grapheme_width;
 
 /// A codepoint and any following zero-width codepoints stored in its cell.
 ///
 /// This follows per-codepoint grid widths, not Unicode grapheme clusters.
-/// Halfwidth voiced marks use the terminal-specific one-cell override in
-/// [`unicode_codepoint_width`].
 pub struct UnicodeDisplayUnits<'a> {
     text: &'a str,
     characters: std::str::CharIndices<'a>,

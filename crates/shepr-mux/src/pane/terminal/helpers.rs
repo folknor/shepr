@@ -254,15 +254,7 @@ pub(super) fn terminal_detection_text(
         return Ok(String::new());
     };
     let screen_start = terminal.total_rows().saturating_sub(screen_rows);
-    let mut rows = Vec::with_capacity(screen_rows);
-    let mut scratch = String::new();
-    for row in start.max(screen_start)..=end {
-        let mut text = String::new();
-        terminal_screen_row_into(terminal, ScreenRow(row), &mut scratch, &mut text);
-        rows.push(text);
-    }
-    trim_trailing_blank_rows(&mut rows);
-    Ok(recent_text_from_rows(&rows, screen_rows))
+    terminal_text_rows(terminal, start.max(screen_start), end, screen_rows)
 }
 
 pub(super) struct RecentReadRange {
@@ -302,10 +294,9 @@ pub(super) fn terminal_recent_read_range(
         .0
         .min(total_rows.saturating_sub(1));
     let mut last_content_row = None;
-    let mut scratch = String::new();
     let mut text = String::new();
     for row in (viewport_start..total_rows).rev() {
-        terminal_screen_row_into(terminal, ScreenRow(row), &mut scratch, &mut text);
+        terminal_screen_row_into(terminal, ScreenRow(row), &mut text)?;
         if !text.trim().is_empty() {
             last_content_row = Some(row);
             break;
@@ -328,25 +319,6 @@ pub(super) fn terminal_set_scroll_offset_from_bottom(
     terminal.set_scroll_offset_from_bottom(offset_from_bottom);
 }
 
-pub(super) fn terminal_extract_selection<P>(
-    terminal: &shepr_vt::Terminal,
-    selection: &shepr_vt::selection::Selection<P>,
-) -> Result<String, TerminalCopyMotionError> {
-    let (start, end) = selection.ordered_rows();
-    let start_row = copy_row(terminal, start.row)?;
-    let end_row = copy_row(terminal, end.row)?;
-    let (start_col, end_col) = match selection.shape() {
-        shepr_vt::selection::SelectionShape::Range => (start.col, end.col),
-        shepr_vt::selection::SelectionShape::Lines => (0, terminal.cols().saturating_sub(1)),
-    };
-    terminal
-        .selection_text(
-            Point::new(start_row, start_col),
-            Point::new(end_row, end_col),
-        )
-        .map_err(|_| TerminalCopyMotionError::Unreadable)
-}
-
 pub(super) fn copy_row(
     terminal: &shepr_vt::Terminal,
     row: AbsRow,
@@ -356,22 +328,24 @@ pub(super) fn copy_row(
         .ok_or(TerminalCopyMotionError::RowUnavailable)
 }
 
-/// Writes screen row `y`'s plain text into `line`, trailing blanks trimmed
-/// (empty for a row that is not retained). Straight from the grid, with no
-/// per-cell copies: this runs per detection tick for every agent pane.
+/// A missing row invalidates the snapshot. A retained blank row is evidence
+/// in its own right, so only that row may produce an empty line.
 pub(super) fn terminal_screen_row_into(
     terminal: &shepr_vt::Terminal,
     y: ScreenRow,
-    scratch: &mut String,
     line: &mut String,
-) {
+) -> Result<(), shepr_vt::ReadError> {
+    let row = terminal
+        .screen_text_row(y)
+        .ok_or(shepr_vt::ReadError::RowNotRetained)?;
     line.clear();
-    terminal.visit_screen_row_text(y, scratch, |_, wide, text: &str| {
+    for (_, wide, text) in row.cells() {
         if wide != shepr_vt::CellWide::SpacerTail {
-            line.push_str(text);
+            text.append_to(line);
         }
-    });
+    }
     line.truncate(line.trim_end().len());
+    Ok(())
 }
 
 pub(super) fn terminal_blank_symbol_for_width(wide: shepr_vt::CellWide) -> &'static str {
@@ -416,13 +390,10 @@ pub(super) fn normalized_buffer_symbol(symbol: &str, wide: shepr_vt::CellWide) -
         return symbol;
     }
     let expected_width = usize::from(wide.columns());
-    let actual_width = shepr_vt::width::standard_grapheme_width(symbol);
-    if actual_width != expected_width
-        && !(wide == shepr_vt::CellWide::Narrow && actual_width == 2)
-        && !(wide == shepr_vt::CellWide::Narrow
-            && shepr_vt::is_halfwidth_katakana_voiced_mark(symbol))
-        && !(wide == shepr_vt::CellWide::Wide
-            && shepr_vt::is_halfwidth_katakana_voiced_grapheme(symbol))
+    let actual_width = shepr_vt::width::text_width(symbol);
+    // A variation selector can widen the displayed grapheme while the
+    // terminal still stores it in one cell.
+    if actual_width != expected_width && !(wide == shepr_vt::CellWide::Narrow && actual_width == 2)
     {
         terminal_blank_symbol_for_width(wide)
     } else {
@@ -623,10 +594,9 @@ fn terminal_text_rows(
     lines: usize,
 ) -> Result<String, shepr_vt::ReadError> {
     let mut rows = Vec::with_capacity(end.saturating_sub(start).saturating_add(1));
-    let mut scratch = String::new();
     for y in start..=end {
         let mut row = String::new();
-        terminal_screen_row_into(terminal, ScreenRow(y), &mut scratch, &mut row);
+        terminal_screen_row_into(terminal, ScreenRow(y), &mut row)?;
         rows.push(row);
     }
     trim_trailing_blank_rows(&mut rows);
@@ -642,8 +612,7 @@ pub(super) fn terminal_recent_text(
     else {
         return Ok(String::new());
     };
-    let text = terminal_text_rows(terminal, start, end, lines)?;
-    Ok(text)
+    terminal_text_rows(terminal, start, end, lines)
 }
 
 #[cfg(test)]

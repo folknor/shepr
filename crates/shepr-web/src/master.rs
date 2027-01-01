@@ -6,10 +6,92 @@ use shepr_api::{
     client::{ApiClient, ApiClientDeadlineError, ApiClientError},
     schema::{
         Method, Request, ResponseResult,
-        master::{Account, Command, Event, State},
+        master::{Account, Action, Command, Event, State},
     },
 };
+use shepr_client::MasterPane;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+// The browser carries a single-use reference. The report evidence stays
+// on this socket, shared only by its Master and fleet workers.
+pub(crate) type Ticket = Arc<Mutex<Option<(u64, MasterPane)>>>;
+
+#[derive(Default)]
+pub(crate) struct Follow {
+    pub(crate) ticket: Ticket,
+    serial: u64,
+    order: Option<(String, String, usize)>,
+    next: usize,
+    running: Option<Action>,
+    issued: bool,
+}
+
+impl Follow {
+    fn clear(&mut self) {
+        self.order = None;
+        self.running = None;
+        self.issued = false;
+        if let Ok(mut ticket) = self.ticket.lock() {
+            *ticket = None;
+        }
+    }
+
+    // Read can split Running and Report. Keep only the preceding action,
+    // indexed by the exact next event. Earlier/Recent never issue tickets.
+    fn append(&mut self, start: usize, events: &[Event], rendered: &mut [Value]) {
+        let Some((_, _, order)) = self.order else {
+            return;
+        };
+        if start != self.next || events.iter().enumerate().any(|(i, event)| {
+            start + i > order && MasterPane::boundary(event)
+        }) {
+            self.clear();
+            return;
+        }
+        self.next += events.len();
+        if self.issued {
+            return;
+        }
+        for (i, event) in events.iter().enumerate() {
+            let index = start + i;
+            if index < order {
+                continue;
+            }
+            if index == order {
+                if !matches!(event, Event::Owner { .. }) {
+                    self.clear();
+                    return;
+                }
+                continue;
+            }
+            if let Some(action) = self.running.take() {
+                match MasterPane::pair(&action, event) {
+                    Ok(None) => {}
+                    Err(_) => {
+                        self.clear();
+                        return;
+                    }
+                    Ok(Some(link)) => {
+                        self.issued = true;
+                        self.serial += 1;
+                        if let Ok(mut ticket) = self.ticket.lock() {
+                            rendered[i]["open"] = json!({
+                                "machine":link.machine, "pane_id":link.pane_id.to_string(),
+                                "ticket":self.serial
+                            });
+                            *ticket = Some((self.serial, link));
+                        }
+                        return;
+                    }
+                }
+            }
+            if let Event::Running { action } = event {
+                self.running = Some(action.clone());
+            }
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -61,7 +143,7 @@ fn request(
     .map(|r| r.result)
 }
 // Both presentations share Markdown semantics, copy text and action wording.
-// Keep only the routing fields needed to verify a live open-pane request.
+// Only the publish approval needs a distinct speech policy.
 fn render(events: &[Event]) -> Vec<Value> {
     events
         .iter()
@@ -69,25 +151,27 @@ fn render(events: &[Event]) -> Vec<Value> {
             Event::Answer { text } => json!({"kind":"answer","document":shepr_chat::render(text)}),
             Event::Running { action } | Event::Approval { action } => {
                 let (description, task) = action.description();
-                let mut value = json!(event);
-                value["description"] = json!(description);
-                value["task"] = json!(task);
-                if let Some(fields) = value["action"].as_object_mut() {
-                    fields.retain(|k, _| {
-                        matches!(k.as_str(), "drive" | "machine" | "pane_id" | "show")
-                    });
-                }
-                value
+                json!({
+                    "kind":if matches!(event, Event::Running { .. }) { "running" } else { "approval" },
+                    "publish":matches!(action, Action::Publish { .. }),
+                    "description":description, "task":task
+                })
             }
-            Event::Report { output, started } => {
-                json!({"kind":"report","output":Event::without_offer(output),"started":started})
+            Event::Report { output, .. } => {
+                json!({"kind":"report","output":Event::without_offer(output)})
             }
             _ => json!(event),
         })
         .collect()
 }
 
-fn poll(api: &ApiClient, boot: &shepr_protocol::BootId, id: &str, after: usize) -> Option<Value> {
+fn poll(
+    follow: &mut Follow,
+    api: &ApiClient,
+    boot: &shepr_protocol::BootId,
+    id: &str,
+    after: usize,
+) -> Option<Value> {
     let (conversation, runtime) = match request(api, boot, Command::Status) {
         Ok(ResponseResult::MasterStatus {
             conversation,
@@ -104,26 +188,35 @@ fn poll(api: &ApiClient, boot: &shepr_protocol::BootId, id: &str, after: usize) 
     };
     let end = conversation.revision;
     let reset = conversation.id != id || after > end;
+    if reset || follow.order.as_ref().is_some_and(|(server, chat, _)| {
+        server != boot.as_str() || chat != id
+    }) {
+        follow.clear();
+    }
     let mut result = json!({"type":"poll","orderBytes":shepr_api::MAX_MASTER_ORDER_BYTES,"orderWarning":shepr_api::schema::master::order_warning(),"conversation":conversation,"expired":runtime.expired,"held":runtime.held.is_some(),"reset":reset,"events":[],"start":if reset{0}else{after},"draft":""});
     if end != 0 && (reset || end != after || conversation.state == State::Working) {
         let cmd = if reset {
             Command::Recent {
-                id: conversation.id,
+                id: conversation.id.clone(),
                 before: end,
             }
         } else {
             Command::Read {
-                id: conversation.id,
+                id: conversation.id.clone(),
                 after,
             }
         };
         let ResponseResult::MasterPage(page) = request(api, boot, cmd).ok()? else {
             return None;
         };
-        if page.conversation.revision != end {
+        if page.conversation.revision != end || page.conversation.id != conversation.id {
             return Some(json!({"type":"retry"}));
         }
-        result["events"] = json!(render(&page.events));
+        let mut rendered = render(&page.events);
+        if !reset {
+            follow.append(after, &page.events, &mut rendered);
+        }
+        result["events"] = Value::Array(rendered);
         result["times"] = json!(page.times);
         if !page.draft.is_empty() {
             result["draft"] = shepr_chat::render(&page.draft);
@@ -135,19 +228,24 @@ fn poll(api: &ApiClient, boot: &shepr_protocol::BootId, id: &str, after: usize) 
     Some(result)
 }
 
-pub(crate) fn handle(api: &ApiClient, mut msg: Value, accounts: Vec<Account>) -> Value {
+pub(crate) fn handle(
+    follow: &mut Follow,
+    api: &ApiClient,
+    mut msg: Value,
+    accounts: Vec<Account>,
+) -> Value {
     let serial = msg["serial"].take();
     let op = msg["op"].clone();
     if let Some(fields) = msg.as_object_mut() {
         fields.remove("serial");
     }
-    let mut reply = dispatch(api, msg, accounts);
+    let mut reply = dispatch(follow, api, msg, accounts);
     reply["serial"] = serial;
     reply["op"] = op;
     reply
 }
 
-fn dispatch(api: &ApiClient, msg: Value, accounts: Vec<Account>) -> Value {
+fn dispatch(follow: &mut Follow, api: &ApiClient, msg: Value, accounts: Vec<Account>) -> Value {
     let offline = || json!({"type":"offline","error":"Master unavailable on speilegg. Check the server and build."});
     let Ok(input) = serde_json::from_value::<Input>(msg) else {
         return json!({"type":"error","error":"Invalid request"});
@@ -157,7 +255,7 @@ fn dispatch(api: &ApiClient, msg: Value, accounts: Vec<Account>) -> Value {
         _ => return offline(),
     };
     let cmd = match input {
-        Input::Poll { id, after } => return poll(api, &boot, &id, after).unwrap_or_else(offline),
+        Input::Poll { id, after } => return poll(follow, api, &boot, &id, after).unwrap_or_else(offline),
         Input::Earlier { id, before } => {
             return match request(api, &boot, Command::Recent { id, before }) {
                 Ok(ResponseResult::MasterPage(page)) => {
@@ -189,19 +287,21 @@ fn dispatch(api: &ApiClient, msg: Value, accounts: Vec<Account>) -> Value {
         },
         Input::Interrupt { id, revision } => Command::Interrupt { id, revision },
     };
-    let order = if let Command::Say { revision, .. } = &cmd {
-        Some(*revision)
+    let order = if let Command::Say { id, revision, text, .. } = &cmd {
+        follow.clear();
+        Some((id.clone(), *revision, text.clone()))
     } else {
         None
     };
     match request(api, &boot, cmd) {
         Ok(ResponseResult::MasterPage(page)) => {
-            let follow = order.and_then(|index| match page.events.first() {
-                Some(Event::Owner { .. }) => Some(index),
-                Some(Event::Held { .. }) => index.checked_add(2),
-                _ => None,
+            let index = order.and_then(|(id, revision, text)| {
+                let index = MasterPane::acknowledged(&id, revision, &text, &page)?;
+                follow.next = revision;
+                follow.order = Some((boot.as_str().into(), id, index));
+                Some(index)
             });
-            json!({"type":"accepted","follow":follow})
+            json!({"type":"accepted","follow":index})
         }
         Err(ApiClientDeadlineError::Connect(_)) => offline(),
         Err(ApiClientDeadlineError::Request(ApiClientError::ErrorResponse(r)))
@@ -218,6 +318,43 @@ fn dispatch(api: &ApiClient, msg: Value, accounts: Vec<Account>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_split_report_needs_the_senders_unbroken_turn() {
+        let first = [
+            Event::Owner { text: "show".into() },
+            Event::Running {
+                action: Action::Show {
+                    machine: "desk".into(),
+                    pane_id: "w2:p1".parse().expect("pane"),
+                },
+            },
+        ];
+        let second = [Event::Report {
+            started: None,
+            output: json!({"machine":"desk","boot_id":"old","pane_id":"w2:p1","agent":"claude"}),
+        }];
+        for case in ["sender", "reader", "gap", "later"] {
+            let mut follow = Follow::default();
+            if case != "reader" {
+                follow.order = Some(("master".into(), "chat".into(), 0));
+            }
+            follow.append(0, &first, &mut render(&first));
+            let mut events = second.to_vec();
+            if case == "later" {
+                events.push(Event::NewSession);
+            }
+            let mut rendered = render(&events);
+            follow.append(if case == "gap" { 3 } else { 2 }, &events, &mut rendered);
+            let ticket = follow.ticket.lock().expect("ticket");
+            assert_eq!(rendered[0]["open"]["ticket"].is_u64(), case == "sender");
+            assert_eq!(ticket.is_some(), case == "sender");
+            if let Some((_, link)) = ticket.as_ref() {
+                assert!(link.probe("old", 1).is_some());
+                assert!(link.probe("new", 1).is_none());
+            }
+        }
+    }
+
     #[test]
     fn only_revision_bound_mutations() {
         for input in [

@@ -1,6 +1,6 @@
-//! Subscription usage of the Claude and Codex accounts on this host: the
-//! remaining five-hour and weekly limits, read from the providers' usage
-//! endpoints with the credentials the agents themselves keep.
+//! Host subscription limits from Claude and Codex usage endpoints and
+//! Antigravity's agy CLI. A separate anonymous Codex Resets feed reports
+//! fleet announcements independently of account measurements.
 //!
 //! For Claude and Codex it never refreshes a token, logs in or writes an
 //! agent file. A credential that expires or is rejected stops being used
@@ -51,9 +51,8 @@ mod worker;
 
 pub use credentials::Generation;
 pub use model::{
-    AccountKey, AccountView, Availability, ClaudeLimit, ClaudeMeasurement, CodexGroup,
-    CodexGroupId, CodexMeasurement, CodexWindow, EndpointHealth, FailureClass, IdentityProblem,
-    Measurement, Plan, ReadFailure, RegistryHealth, SourceView, UsageSnapshot,
+    AccountKey, AccountView, Availability, EndpointHealth, FailureClass, IdentityProblem, Limit,
+    LimitScope, Measurement, ReadFailure, RegistryHealth, SourceView, UsageSnapshot,
 };
 pub use reader::{ClaudeLogin, SavedLogin, active_claude_login};
 pub use schedule::retry_delay;

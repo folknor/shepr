@@ -11,6 +11,7 @@ mod login;
 mod master;
 mod menus;
 mod meters;
+mod preferences;
 mod refusal;
 mod runs;
 mod session;
@@ -37,6 +38,14 @@ enum TitleGesture {
     Idle,
     Pressed(Point<gpui::Pixels>),
     Moving,
+}
+
+struct Preferences {
+    initial: settings::Initial,
+    problems: preferences::Problems,
+    voice: voice::Dictation,
+    writer: preferences::Writer,
+    reports: preferences::Reports,
 }
 
 struct Desktop {
@@ -95,6 +104,7 @@ impl Desktop {
 
     fn new(
         startup: String,
+        preferences: Preferences,
         config: shepr_config::ValidatedClientConfig,
         reaper: &std::sync::mpsc::Sender<Result<(session::Sender, Worker), String>>,
         (layout, live, source): (Layout, live::Live, live::Source),
@@ -120,11 +130,22 @@ impl Desktop {
         .detach();
         live::shot::listen(window, cx);
         Self::watch_layout(cx, source);
-        let mut settings = settings::Settings::load(cx);
+        let Preferences { initial, problems, voice, writer, mut reports } = preferences;
+        let meters = initial.meters.then(meters::Meters::default);
+        let builds = builds::Panel::new(initial.builds);
+        let settings = settings::Settings::load(cx, initial, writer, problems);
         settings.apply_text(cx);
-        let meters = settings.flag("meters").then(meters::Meters::default);
-        let builds = builds::Panel::new(settings.flag("builds"));
-        let voice = voice::Dictation::new(&mut settings.problems);
+        cx.spawn(async move |this, cx| {
+            while let Some(saved) = reports.recv().await {
+                if this.update(cx, |this, cx| {
+                    this.preference_saved(saved, cx);
+                    cx.notify();
+                }).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         let mut layout = layout;
         settings.apply(&mut layout.style);
         let mut viewport = frame::Frame::new(window).size;
@@ -873,7 +894,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             .collect::<Vec<_>>()
             .join("\n")
     })?;
-    let log = paths.gui_directory().join("shepr-gui.log");
+    let log = paths.gui_log();
     let startup = shepr_platform::logging::init_file_logging(&log)?
         .unavailable
         .map_or_else(String::new, |failure| {
@@ -883,6 +904,18 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                 failure.reason
             )
         });
+    let mut store = preferences::Store::new(paths.gui_directory());
+    let settings = settings::Initial::read(&mut store);
+    let voice = voice::Dictation::new(&mut store);
+    let problems = std::mem::take(&mut store.problems);
+    let (writer, reports, saves) = preferences::Writer::start(store)?;
+    let preferences = Preferences {
+        initial: settings,
+        problems,
+        voice,
+        writer: writer.clone(),
+        reports,
+    };
     let initial = live::initial();
     let (reaper, workers) = std::sync::mpsc::channel();
     gpui_platform::application().run(move |cx: &mut App| {
@@ -892,7 +925,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             return;
         }
         let failed = reaper.clone();
-        let zoom = settings::opening_zoom();
+        let zoom = preferences.initial.zoom();
         let display = cx.primary_display().map(|display| display.bounds());
         let bounds = layout::opening_bounds(display, zoom);
         let opening = cx.open_window(
@@ -905,8 +938,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             },
             move |window, cx| {
                 window.set_window_title("shepr");
-                let desktop =
-                    cx.new(|cx| Desktop::new(startup, config, &reaper, initial, window, cx));
+                let desktop = cx.new(|cx| {
+                    Desktop::new(startup, preferences, config, &reaper, initial, window, cx)
+                });
                 cx.new(|_| voice::Root(desktop))
             },
         );
@@ -924,15 +958,19 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         })
         .detach();
     });
-    for session in workers.try_iter() {
+    let sessions = workers.try_iter().try_for_each(|session| {
         // The event loop can end without releasing the window, so ask again
         // here or the join could wait for good.
         let worker = session.map(|(actions, worker)| {
             let _result = actions.send(Action::Close);
             worker
         });
-        finish(worker)?;
-    }
+        finish(worker)
+    });
+    // Drain edits even if the session failed. A slow state directory must
+    // not hold up the Close above.
+    writer.finish(saves)?;
+    sessions?;
     Ok(std::process::ExitCode::SUCCESS)
 }
 

@@ -34,7 +34,7 @@ impl std::fmt::Debug for PtyCommand {
         f.debug_struct("PtyCommand")
             .field("login", &self.login)
             .field("agent", &self.agent.is_some())
-            .field("cwd_required", &self.cwd_required)
+            .field("cwd_required", &self.requires_cwd())
             .finish_non_exhaustive()
     }
 }
@@ -121,7 +121,6 @@ impl PtyCommand {
     /// entries, and only try them in the child, after the required chdir.
     pub fn agent(&mut self, name: &str, args: Vec<String>) {
         self.agent = Some((name.to_owned(), args));
-        self.require_cwd();
     }
 
     /// Working directory. Unless [`Self::require_cwd`] is set, a directory the
@@ -141,11 +140,16 @@ impl PtyCommand {
         self.cwd_required = true;
     }
 
+    /// A direct exec always belongs to its project, even in a fresh pane.
+    pub fn requires_cwd(&self) -> bool {
+        self.agent.is_some() || self.cwd_required
+    }
+
     /// The directories the child tries, in order, deduplicated. Each is
     /// absolute: a relative `HOME` or passwd home is skipped, so whichever the
     /// child enters can be reported back as an `AbsolutePath`.
     fn cwd_candidates(&self, passwd_home: Option<&OsStr>) -> io::Result<Vec<AbsolutePath>> {
-        if self.cwd_required {
+        if self.requires_cwd() {
             let requested = self.cwd.clone().ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -175,6 +179,23 @@ impl PtyCommand {
         Ok(candidates)
     }
 
+    /// An explicit absolute launcher already identifies the executable.
+    /// For names, never search the project through relative or empty PATH
+    /// entries. Only the child tries these paths, after entering the project.
+    fn agent_programs(&self, name: &str) -> io::Result<Vec<CString>> {
+        if std::path::Path::new(name).is_absolute() {
+            return Ok(vec![c_string(OsStr::new(name), "agent path")?]);
+        }
+        let programs = std::env::split_paths(self.get_env(EnvVar::Path).unwrap_or_default())
+            .filter(|path| path.is_absolute())
+            .map(|path| c_string(path.join(name).as_os_str(), "agent path"))
+            .collect::<io::Result<Vec<_>>>()?;
+        if programs.is_empty() {
+            return Err(io::Error::other("no absolute PATH entry for agent"));
+        }
+        Ok(programs)
+    }
+
     /// The launch as the forked child runs it: the absolute shell path, its
     /// argv (a login shell gets `-name` as argv0 and no arguments), and for
     /// each cwd candidate exactly this command's environment with `PWD` set to
@@ -191,13 +212,7 @@ impl PtyCommand {
             program_path.as_os_str().to_owned()
         };
         let (programs, argv) = if let Some((name, args)) = &self.agent {
-            let programs = std::env::split_paths(self.get_env(EnvVar::Path).unwrap_or_default())
-                .filter(|path| path.is_absolute())
-                .map(|path| c_string(path.join(name).as_os_str(), "agent path"))
-                .collect::<io::Result<Vec<_>>>()?;
-            if programs.is_empty() {
-                return Err(io::Error::other("no absolute PATH entry for agent"));
-            }
+            let programs = self.agent_programs(name)?;
             let argv = std::iter::once(name)
                 .chain(args)
                 .map(|arg| c_string(OsStr::new(arg), "agent argument"))
@@ -479,6 +494,25 @@ mod tests {
         for output in [format!("{cmd:?}"), format!("{cmd:#?}")] {
             assert!(!output.contains("private-value"));
             assert!(!output.contains("private-prompt"));
+        }
+    }
+
+    #[test]
+    fn absolute_agent_is_tried_once_even_without_search_directories() {
+        let _env = shepr_test_support::IsolatedEnv::new();
+        let mut cmd = PtyCommand::interactive_shell(&test_shell(fixture::path_str()), false);
+        cmd.cwd(&abs("/project"));
+        for path in [None, Some(""), Some(".:relative"), Some("/a::relative:/b")] {
+            cmd.env_remove(EnvVar::Path);
+            if let Some(path) = path {
+                cmd.env(EnvVar::Path, path);
+            }
+            cmd.agent("/chosen/agent", vec![]);
+            let spec = cmd.launch_spec(None).expect("absolute launch");
+            assert_eq!(spec.programs, [CString::new("/chosen/agent").expect("path")]);
+            assert_eq!(spec.argv, spec.programs);
+            cmd.agent("agent", vec![]);
+            assert_eq!(cmd.launch_spec(None).is_ok(), path == Some("/a::relative:/b"));
         }
     }
 

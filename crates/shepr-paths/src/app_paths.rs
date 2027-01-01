@@ -76,6 +76,10 @@ impl AppPaths {
         self.client_state_dir.join("gui")
     }
 
+    pub fn gui_log(&self) -> PathBuf {
+        self.gui_directory().join(crate::layout::GUI_LOG_FILE_NAME)
+    }
+
     /// The client log in this build profile's client-owned state directory.
     pub fn client_log(&self) -> PathBuf {
         client_log_path(&self.client_state_dir)
@@ -501,6 +505,10 @@ mod tests {
         assert_eq!(
             paths.server_log().as_path(),
             Path::new("/r/state/shepr-server.log")
+        );
+        assert_eq!(
+            paths.gui_log().as_path(),
+            Path::new("/r/state-client/gui/shepr-gui.log")
         );
         assert_eq!(
             paths.client_log().as_path(),

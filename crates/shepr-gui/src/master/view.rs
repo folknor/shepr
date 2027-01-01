@@ -135,7 +135,7 @@ impl Desktop {
             .child(label)
             .when(target.is_some(), |d| {
                 d.cursor_pointer().hover(|s| s.bg(rgb(0x315660))).on_click(
-                    cx.listener(move |this, _, _, cx| this.visit(link.clone(), false, cx)),
+                    cx.listener(move |this, _, _, cx| this.visit(link.clone(), None, cx)),
                 )
             })
     }

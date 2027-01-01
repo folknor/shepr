@@ -107,8 +107,8 @@ pub(super) fn preview(context: &[Event]) -> Option<Action> {
     None
 }
 
-fn answer(text: String) -> Event {
-    Event::Answer { text }
+fn notice(text: String) -> Event {
+    Event::Notice { text }
 }
 
 pub(super) fn unavailable(
@@ -119,25 +119,14 @@ pub(super) fn unavailable(
     let (Event::Running { action } | Event::Approval { action }) = event else {
         return None;
     };
-    let machine = match action {
-        Action::List {
-            machine: Some(m), ..
-        }
-        | Action::Show { machine: m, .. }
-        | Action::Read { machine: m, .. }
-        | Action::Prompt { machine: m, .. }
-        | Action::Start { machine: m, .. }
-        | Action::Project { machine: m, .. }
-        | Action::Wait { machine: m, .. } => m,
-        _ => return None,
-    };
+    let machine = action.machine()?;
     if routes.refused(machine) {
-        return Some(answer(format!(
+        return Some(notice(format!(
             "SSH refused login on {machine}. I won't try it again in this turn."
         )));
     }
     if matches!(action, Action::Project { .. }) && !routes.can_preview() {
-        return Some(answer(
+        return Some(notice(
             "I skipped the fleet sync check because SSH refused a login this turn.".into(),
         ));
     }
@@ -158,8 +147,8 @@ pub(super) fn unavailable(
                 continue;
             }
             let row = machine_row(output, machine);
-            if row["machine"] == *machine && row["outcome"] == "failed" {
-                return Some(answer(format!(
+            if row["machine"] == machine && row["outcome"] == "failed" {
+                return Some(notice(format!(
                     "I couldn't complete that request on {machine}. The last observation failed."
                 )));
             }
@@ -226,14 +215,14 @@ pub(super) fn repeated(action: &Action, context: &[Event]) -> bool {
 }
 
 pub(super) fn duplicate() -> Event {
-    answer("I already tried that in this turn. I won't repeat it.".into())
+    notice("I already tried that in this turn. I won't repeat it.".into())
 }
 
 /// One repeated send refuses its whole batch. Accepted: the other sends wait
 /// for a fresh order. Orders in a batch run in sequence and can build on each
 /// other, and an unconfirmed send already stops the batch it was in.
 pub(super) fn duplicate_batch() -> Event {
-    answer(
+    notice(
         "I already tried part of that in this turn, so I sent none of it. Order the rest again."
             .into(),
     )
@@ -285,15 +274,15 @@ pub(super) fn check(
         };
         let preview = *operation == shepr_api::schema::master::DeployOperation::Preview;
         if !super::deploy::line_id(project) {
-            return answer("Master deploy needs an ASCII project name using letters, digits, underscores or hyphens, without a leading hyphen.".into());
+            return notice("Master deploy needs an ASCII project name using letters, digits, underscores or hyphens, without a leading hyphen.".into());
         }
         let names = |name: &str| super::deploy::named(text, name);
         if preview && (!names(project) || !names(target)
             || context[index+1..].iter().any(|event|matches!(event,Event::Running{action} if !matches!(action,Action::List{..})))) {
-            return answer("Please give a separate deploy order naming the exact project and target.".into());
+            return notice("Please give a separate deploy order naming the exact project and target.".into());
         }
         if project.is_empty() || target.is_empty() {
-            return answer("Which project and deploy target do you mean?".into());
+            return notice("Which project and deploy target do you mean?".into());
         }
         return invoke(action, strict);
     }
@@ -321,7 +310,7 @@ pub(super) fn check(
         }
         if tool.writes() {
             if current.clone().any(|event| matches!(event, Event::Running { action: Action::Bz { tool } } if tool.writes())) {
-                return answer("Please give a separate order for another bz change.".into());
+                return notice("Please give a separate order for another bz change.".into());
             }
             ask = true;
         }
@@ -345,7 +334,7 @@ pub(super) fn check(
                     Event::Report { output, .. } => Some(machine_row(output, machine)),
                     _ => None,
                 })
-                .find(|row| row["machine"] == *machine && row["workspaces"].is_array());
+                .find(|row| row["machine"] == machine && row["workspaces"].is_array());
             match listing {
                 None => Some(Action::List {
                     show: false,
@@ -364,13 +353,13 @@ pub(super) fn check(
                             .zip(Profiles::deserialize(local).ok())
                             .and_then(|(global, local)| merge_profiles(global, local));
                         let Some(profiles) = profiles else {
-                            return answer(format!(
+                            return notice(format!(
                                 "Unknown or conflicting profiles for {project} on {machine}."
                             ));
                         };
                         let selected = match select_profile(&profiles, *agent, name) {
                             Ok(selected) => selected,
-                            Err(error) => return answer(format!("{name} on {machine}: {error}")),
+                            Err(error) => return notice(format!("{name} on {machine}: {error}")),
                         };
                         let owner = context.iter().rev().find_map(|e| match e {
                             Event::Owner { text } => Some(text),
@@ -379,7 +368,7 @@ pub(super) fn check(
                         if !owner.is_some_and(|order| {
                             crate::server::headless::named_profile(order, name, profiles.keys())
                         }) {
-                            return answer(format!(
+                            return notice(format!(
                                 "Please name one unambiguous profile for {project} on {machine}."
                             ));
                         }
@@ -388,7 +377,7 @@ pub(super) fn check(
                     None
                 }
                 Some(_) => {
-                    return answer(format!(
+                    return notice(format!(
                         "I couldn't find {project} on {machine}. Which project did you mean?"
                     ));
                 }
@@ -414,7 +403,7 @@ pub(super) fn check(
             if let Some(row) = read {
                 let (Some(token), Some(path)) = (row["offer"].as_str(), row["directory"].as_str())
                 else {
-                    return answer(format!(
+                    return notice(format!(
                         "The agent on {machine} can't take a follow-up yet. I haven't sent anything. Check the pane for a question or wait for the agent to finish."
                     ));
                 };

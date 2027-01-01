@@ -116,16 +116,19 @@ impl std::fmt::Display for ServerReady {
 ///
 /// A detached thread reports readiness after the gate opens. A blocked
 /// foreground stderr can delay or lose the report without delaying service.
+///
+/// The daemon still supplies a paths argument. Only the validated config
+/// selects the socket, data directory and startup cwd.
 pub fn run_server(
     config: &shepr_config::ValidatedServerConfig,
-    paths: &shepr_paths::AppPaths,
+    _paths: &shepr_paths::AppPaths,
     on_ready: impl FnOnce(&ServerReady) + Send + 'static,
 ) -> Result<(), RunServerError> {
     let StartedServer {
         runtime: rt,
         mut server,
         ready,
-    } = start_server(config, paths, start_file_logging, |step| {
+    } = start_server(config, start_file_logging, |step| {
         debug!(?step, "server startup step done");
     })?;
 
@@ -181,13 +184,13 @@ struct StartedServer {
 /// [`StartupStep`] as it completes.
 fn start_server(
     config: &shepr_config::ValidatedServerConfig,
-    paths: &shepr_paths::AppPaths,
     start_logging: impl FnOnce(
         &std::path::Path,
     )
         -> Result<shepr_platform::logging::FileLoggingOutcome, RunServerError>,
     mut on_step: impl FnMut(StartupStep),
 ) -> Result<StartedServer, RunServerError> {
+    let paths = config.paths();
     shepr_mux::pane::init_osc_evidence_capture().map_err(RunServerError::PaneLaunch)?;
     let socket = paths.server_address().socket().to_path_buf();
 
@@ -256,7 +259,7 @@ fn start_server(
             api,
             file_logging,
         } = reserved;
-        let (mut app, outputs) = app::App::open(config, paths, lease, super::sample_app_clock());
+        let (mut app, outputs) = app::App::open(config, lease, super::sample_app_clock());
         app.publish_session_save_status();
         app.start_usage_tracking(outputs.waker());
         app.start_build_watch(outputs.waker());
@@ -536,7 +539,6 @@ mod startup_tests {
 
         let started = start_server(
             &config,
-            &paths,
             |server_log| {
                 assert_eq!(server_log, paths.server_log().as_path());
                 lease_held_and_unbound("file logging");

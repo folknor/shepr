@@ -32,22 +32,25 @@ type Request = (Command, Box<dyn FnOnce(ApiResult) + Send>);
 type Job = BoxFuture<'static, (Event, Vec<Action>)>;
 
 #[derive(Debug)]
-struct CallFailure(&'static str);
+struct CallFailure(String);
 
 impl std::fmt::Display for CallFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+        f.write_str(&self.0)
     }
 }
 
 impl std::error::Error for CallFailure {}
 
 fn failure(message: &'static str) -> io::Error {
-    io::Error::other(CallFailure(message))
+    io::Error::other(CallFailure(message.into()))
 }
 
-fn safe_reason(error: &io::Error) -> Option<&'static str> {
-    error.get_ref()?.downcast_ref::<CallFailure>().map(|e| e.0)
+fn safe_reason(error: &io::Error) -> Option<&str> {
+    error
+        .get_ref()?
+        .downcast_ref::<CallFailure>()
+        .map(|e| e.0.as_str())
 }
 
 pub(super) fn owns_master(host: Option<&shepr_platform::HostNames>) -> bool {
@@ -58,6 +61,7 @@ pub(super) fn owns_master(host: Option<&shepr_platform::HostNames>) -> bool {
 }
 
 struct Location {
+    client_config: Option<PathBuf>,
     limits: super::usage::ReplyLimits,
     drive: fn(&Location) -> io::Result<PathBuf>,
     directory: PathBuf,
@@ -120,6 +124,7 @@ impl super::App {
         };
         if self.master.is_none() {
             let location = Location {
+                client_config: self.paths.client_config_file(),
                 limits: self
                     .usage
                     .as_ref()
@@ -206,7 +211,7 @@ fn unavailable() -> ApiError {
 #[derive(Default)]
 struct Turn {
     interrupt: Option<oneshot::Sender<()>>,
-    routes: Arc<routes::Routes>,
+    routes: Option<Arc<routes::Routes>>,
     pending: Option<Event>,
     orders: Option<Vec<Event>>,
     draft: Option<watch::Receiver<String>>,
@@ -332,7 +337,7 @@ impl Service {
         self.turn.draft = Some(rx);
         self.job = Some(Box::pin(async move {
             let event = deploy::observe(&path, &project, &target, &tx).await;
-            (event, vec![])
+            (process::deploy_result(event), vec![])
         }));
     }
 
@@ -402,7 +407,7 @@ impl Service {
             }
             _ => "Stopped by the owner.",
         };
-        self.history.record(Event::Answer { text: text.into() })?;
+        self.history.record(Event::Notice { text: text.into() })?;
         Ok(Ok(ResponseResult::MasterPage(
             self.history.page(revision, String::new())?,
         )))
@@ -649,18 +654,24 @@ impl Service {
         ) {
             return self.advance(event);
         }
-        // Preflight resumes its exact proposal. Advance the batch only
-        // after the send and its receipt wait have both finished.
+        if event.state() == State::Idle {
+            return self.advance(event);
+        }
         let turn = &mut self.turn;
+        let Some(routes) = &mut turn.routes else {
+            return self.advance(Event::Fault {
+                message: "Missing pinned machine routes. Give a new order.".into(),
+            });
+        };
         if let Event::Report { output, .. } = &event {
-            Arc::make_mut(&mut turn.routes).observe(output);
+            Arc::make_mut(routes).observe(output);
         }
         if let Event::Running { action } | Event::Approval { action } = &event
             && let Some(text) = std::iter::once(action)
                 .chain(&orders)
-                .find_map(|a| turn.routes.missing(a))
+                .find_map(|a| routes.missing(a))
         {
-            return self.advance(Event::Answer { text });
+            return self.advance(Event::Notice { text });
         }
         if let Event::Running { action } | Event::Approval { action } = &event {
             let proposed = std::iter::once(action).chain(&orders);
@@ -683,6 +694,8 @@ impl Service {
                 });
             }
         }
+        // Preflight resumes its exact proposal. Advance the batch only
+        // after the send and its receipt wait have both finished.
         let mut plan = turn.pending.take();
         if plan.is_none()
             && turn.orders.as_ref().is_some_and(|v| !v.is_empty())
@@ -740,7 +753,7 @@ impl Service {
                     for next in std::iter::once(action).chain(orders.iter_mut().rev()) {
                         match next {
                             Action::Show { .. } if !allowed => {
-                                return self.advance(Event::Answer {
+                                return self.advance(Event::Notice {
                                     text: "Please ask me directly to open that pane.".into(),
                                 });
                             }
@@ -780,9 +793,9 @@ impl Service {
                     );
                 }
             }
-            while let Some(explanation) = policy::unavailable(&event, &context, &turn.routes) {
+            while let Some(explanation) = policy::unavailable(&event, &context, routes) {
                 if turn.orders.is_some()
-                    && let Event::Answer { text } = &explanation
+                    && let Event::Notice { text } = &explanation
                 {
                     self.history.record(skipped(&event, text))?;
                 }
@@ -844,7 +857,8 @@ impl Service {
             }
             _ => event,
         };
-        if event.state() == State::Idle || matches!(event, Event::Owner { .. }) {
+        let new_order = matches!(event, Event::Owner { .. });
+        if event.state() == State::Idle || new_order {
             self.turn = Turn::default();
         } else {
             self.turn.draft = None;
@@ -862,11 +876,29 @@ impl Service {
             self.history.stage(Event::Advisory { text });
         }
         self.history.record(event)?;
+        if new_order {
+            let routes = self
+                .location
+                .client_config
+                .as_deref()
+                .ok_or_else(|| failure("Cannot locate client.toml for machine routes"))
+                .and_then(routes::Routes::load);
+            match routes {
+                Ok(routes) => self.turn.routes = Some(Arc::new(routes)),
+                Err(error) => {
+                    return self.advance(Event::Fault {
+                        message: safe_reason(&error)
+                            .unwrap_or("Cannot read machine routes")
+                            .into(),
+                    });
+                }
+            }
+        }
         if let Some(action) = wait {
             return self.advance(Event::Running { action });
         }
         if check_projects
-            && self.turn.routes.can_preview()
+            && self.turn.routes.as_ref().is_some_and(|r| r.can_preview())
             && let Some(project) = policy::preview(&self.history.context()?)
         {
             if Self::fits(&self.history, std::iter::once(&project)) {
@@ -880,6 +912,11 @@ impl Service {
             return Ok(());
         }
         let turn = &mut self.turn;
+        let Some(routes) = turn.routes.clone() else {
+            return self.advance(Event::Fault {
+                message: "Missing pinned machine routes. Give a new order.".into(),
+            });
+        };
         if matches!(self.history.last(), Some(Event::Report { .. })) {
             turn.orders = None;
         }
@@ -914,7 +951,6 @@ impl Service {
             turn.interrupt = Some(stop);
             Some((resume, recovering, count, report, readings, cancel))
         };
-        let routes = Arc::clone(&turn.routes);
         let record = shepr_paths::deploy_record(
             &location.directory,
             &self.history.summary().id,
@@ -934,8 +970,12 @@ impl Service {
                     if cancel.try_recv().is_ok() {
                         return Err(io::Error::from(io::ErrorKind::Interrupted));
                     }
-                    let labels = routes.labels()?;
+                    let labels = routes.labels();
                     let mut extra = serde_json::json!({"actions_remaining":remaining});
+                    let refused = routes.refused_labels();
+                    if !refused.is_empty() {
+                        extra["login_refused"] = serde_json::json!(refused);
+                    }
                     if let Some(readings) = readings {
                         readings.attach(&mut extra, &labels, resume.is_none());
                         if extra.get("limits").is_some() {
@@ -943,7 +983,7 @@ impl Service {
                             report.send_modify(|r| r.snapshot = Some(snapshot));
                         }
                     }
-                    let input = model_input(&context, count, recovering, Ok(labels), &extra)?;
+                    let input = model_input(&context, count, recovering, labels, &extra)?;
                     process::claude(&location, resume.as_deref(), input, draft, report, cancel)
                         .await
                 }
@@ -996,7 +1036,7 @@ fn model_input(
     context: &[Event],
     count: usize,
     recovering: bool,
-    machines: io::Result<serde_json::Value>,
+    machines: serde_json::Value,
     extra: &serde_json::Value,
 ) -> io::Result<String> {
     let owner = context
@@ -1011,6 +1051,8 @@ fn model_input(
             .filter_map(|e| match e {
                 Event::Owner { text } => Some(("owner", text)),
                 Event::Answer { text } => Some(("answer", text)),
+                Event::Notice { text } => Some(("server", text)),
+                Event::DeployResult { text } => Some(("deploy", text)),
                 _ => None,
             })
             .take(crate::limits::MASTER_RECAP_MESSAGES)
@@ -1035,7 +1077,6 @@ fn model_input(
             .is_some_and(|rows| rows.iter().any(|e| matches!(e, Event::Owner { .. })));
         if abandoned { owner } else { start }
     };
-    let machines = machines?;
     for e in &context[start..] {
         if matches!(
             e,
@@ -1066,6 +1107,11 @@ fn model_input(
         && let Some(remaining) = extra.get("actions_remaining")
     {
         row["actions_remaining"] = remaining.clone();
+        if let Some(refused) = extra.get("login_refused") {
+            // A resumed call may receive only the new report.
+            row["machines"] = machines;
+            row["login_refused"] = refused.clone();
+        }
     }
     Ok(serde_json::to_string(&rows)?)
 }

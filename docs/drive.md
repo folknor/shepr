@@ -89,19 +89,28 @@ in its arguments for the lifetime of that process.
 
 Each machine's list includes a `catalog`. Its `entries` map gives the path,
 sources, directory presence and configured deploy destination and kind.
-A null path means conflicting or unsupported paths. A null presence
-means unknown. Only existing, unambiguous directories appear in `projects`.
+A null path means conflicting or unsupported paths. A false `present`
+means missing. A non-directory or failed check gives null, as does a null
+path. Only existing, unambiguous directories appear in `projects`.
 Use exact names. Different symlinks to the same directory agree. Other
 disagreements block starting and checking that name until resolved.
-Missing or unreadable sources appear in `catalog.unknown`. Other sources
-still work.
+Read `catalog.unknown` for source problems and each entry's optional
+`unknown` for checkout, deploy target and profile layer problems. Each
+item gives a fixed `source` label and a `problem` such as `Missing`,
+`Unreadable`, `Malformed` or `Conflict`. An invalid project name does
+not disable profiles for other projects.
 
 Drive reads the target host's short hostname and its own files. It uses
 hrafnar's host project paths (absolute, ~, $HOME or ${HOME}, no arbitrary
 environment expansion), cowbell's top-level repos with host root, only
 and skip rules, and deploy's project tables and default host. Deploy
-always uses `~/Programs/PROJECT`. Dotted destinations have private identifiers
-so network addresses stay out of history. Configured destinations can exist
+always uses `~/Programs/PROJECT`. Catalog machine names, fleet lists and
+deploy destinations use the same stable `private-v1-` identifier for a
+dotted host, ignoring ASCII case. This hides the spelling but someone
+can check guesses. Undotted names are public, including short hostnames.
+Names starting with `private-` or `alias-` get an extra `alias-` prefix.
+Use the current catalog spelling when ordering a deploy. Older private
+identifiers no longer match. Configured destinations can exist
 without a local directory. Neither checkout proves the installed tool is
 current. Listing does no fetch, survey or sync.
 
@@ -226,8 +235,10 @@ cancels the jump. A decision in another client can still release the order.
 In the GUI, click Master or press Ctrl+Shift+M. Master has one conversation
 and a draft in each window. Use Enter to send, Shift+Enter for a line
 break, Ctrl+V to paste and Esc to return to panes. Click Open pane on a
-start to visit its machine and pane. The window checks the launch origin
-and server boot first.
+start to visit its machine and pane. The window uses its current connection
+to check the launch origin on that server. For an existing agent it also
+checks the reported boot and agent. The check and the wait for the pane
+share a ten-second timeout.
 
 Ask "Start Claude in shepr on bygg and take me there" or "Show me the
 agent in cowbell". Only the window that sent the order can move. Master
@@ -267,7 +278,9 @@ Claude may compact long conversations. Master marks reported compactions
 in chat. If Claude reports that the saved conversation does not exist,
 Master announces it and starts fresh with short recent excerpts and the
 current order and reports. Any other failure to resume stops the turn and
-keeps the session. Choose New session if it persists.
+keeps the session. Choose New session if it persists. New history entries
+distinguish server notices and deploy summaries from Claude replies.
+Older entries keep their original attribution.
 
 The window's model line shows the latest input tokens including cache reads and
 writes as a fraction of the reported model window. Hover for counts and
@@ -330,10 +343,10 @@ Use your own words in Norwegian or English. Master answers in English,
 including questions and reports. It keeps the task in your language.
 For example, try "Kan du
 starte en i sjepr på bygg og be den rydde opp i testene?" or "Tell the
-one in shepr to explain that failure." The model gets the configured
+one in shepr to explain that failure." The model gets the available
 machine labels and can list project directories, workspaces and states.
 It can correct a clear sound-alike. If the named machine is missing,
-Master should tell you which machines are configured before proposing
+Master should tell you which machines are available before proposing
 anything. The server rejects unconfigured targets across the whole batch.
 Recognizing the spoken name still depends on the model.
 It should ask which one you
@@ -367,8 +380,22 @@ to 12 actions including checks and receipt waits. Each send reserves one
 action for its wait. A batch takes at most 5 sends and must fit before
 preflight. Lookups it needs on the way can still use up the actions. The
 batch then stops and Master lists the sends that were not made. Project
-freshness previews use spare actions after delivery. A change to the pinned
-machine routes requires a fresh order. Pending approvals and unexecuted batch
+freshness previews use spare actions after delivery.
+
+Master pins the effective machine labels and SSH targets from the server
+host's `client.toml` for each order, including the effect of `fleet_clients`.
+Before each drive call, including receipt waits, unreadable or malformed
+TOML stops that call. A change to the pinned machine routes requires a fresh
+order. Check the pane before repeating a send whose receipt is unknown.
+Edits to keys or colours that leave valid TOML do not affect the pin.
+
+Master lists the first label for each identical SSH target on a fleet
+query. Explicit orders can name any alias. After SSH refuses a login,
+Master skips every label with that target for the rest of the turn.
+Different SSH strings may reach the same server. Master cannot detect
+changes in where SSH sends an unchanged alias.
+
+Pending approvals and unexecuted batch
 entries expire on server restart. A submitted message awaiting Continue
 or New session survives restart.
 

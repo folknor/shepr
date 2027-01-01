@@ -387,13 +387,15 @@ fn stop_socket_with_budgets(
             StopRequestAnswer::Busy => {
                 // clock-io-ok: a busy retry waits within the real request window.
                 let remaining = request_deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
+                if !remaining.is_zero() {
+                    std::thread::sleep(STOP_WAIT_POLL.min(remaining));
+                }
+                if stop_now() >= request_deadline {
                     return Err(ServerStopError::RequestBusy {
                         timeout: request_timeout,
                         socket: socket_path.to_path_buf(),
                     });
                 }
-                std::thread::sleep(STOP_WAIT_POLL.min(remaining));
             }
             answer => break answer,
         }
@@ -439,33 +441,37 @@ fn wait_for_stopped_server(
     deadline: Instant,
     expected_boot_id: Option<&BootId>,
 ) -> Result<(), ServerStopError> {
-    let stopped = if let Some(expected_boot_id) = expected_boot_id {
-        match wait_until_boot_stops(socket_path, expected_boot_id, deadline)? {
-            BootStopWait::Gone => true,
-            BootStopWait::Changed(actual_boot_id) => {
-                return Err(ServerStopError::OccupantChanged {
-                    expected_boot_id: expected_boot_id.clone(),
-                    actual_boot_id,
-                });
-            }
-            BootStopWait::TimedOut => false,
+    let timed_out = || ServerStopError::TimedOut {
+        timeout,
+        socket: socket_path.to_path_buf(),
+    };
+    let confirm = |expected: &BootId, end| {
+        match wait_until_boot_stops(socket_path, expected, end)? {
+            BootStopWait::Gone => Ok(()),
+            BootStopWait::Changed(actual_boot_id) => Err(ServerStopError::OccupantChanged {
+                expected_boot_id: expected.clone(),
+                actual_boot_id,
+            }),
+            BootStopWait::TimedOut => Err(timed_out()),
         }
+    };
+    if let Some(expected) = expected_boot_id {
+        confirm(expected, deadline)?;
     } else {
         // Success here is "the socket stopped accepting connections", so an
         // unconditional stop cannot tell its server's exit from a successor
         // that binds the socket within the wait; that case reports `TimedOut`.
         // Accepted: only an operator action starts a server, and a conditional
         // stop (which names the boot) is the form that detects a successor.
-        wait_until_stopped_until(socket_path, deadline).map_err(|source| ServerStopError::Io {
-            context: "could not check whether the server stopped".to_owned(),
-            source,
-        })?
-    };
-    if !stopped {
-        return Err(ServerStopError::TimedOut {
-            timeout,
-            socket: socket_path.to_path_buf(),
-        });
+        let stopped = wait_until_stopped_until(socket_path, deadline).map_err(|source| {
+            ServerStopError::Io {
+                context: "could not check whether the server stopped".to_owned(),
+                source,
+            }
+        })?;
+        if !stopped {
+            return Err(timed_out());
+        }
     }
     let mut socket_deadline = deadline;
     if let Some((lease_path, lease_timeout)) = lease {
@@ -509,22 +515,9 @@ fn wait_for_stopped_server(
         socket_deadline = socket_deadline.max(lease_deadline);
     }
     if let Some(expected_boot_id) = expected_boot_id {
-        match wait_until_socket_stopped_or_new_boot(socket_path, expected_boot_id, socket_deadline)?
-        {
-            BootStopWait::Gone => {}
-            BootStopWait::Changed(actual_boot_id) => {
-                return Err(ServerStopError::OccupantChanged {
-                    expected_boot_id: expected_boot_id.clone(),
-                    actual_boot_id,
-                });
-            }
-            BootStopWait::TimedOut => {
-                return Err(ServerStopError::TimedOut {
-                    timeout,
-                    socket: socket_path.to_path_buf(),
-                });
-            }
-        }
+        // Repeat after the lease. Every Gone now requires both a failed
+        // status connect and independent socket evidence.
+        confirm(expected_boot_id, socket_deadline)?;
         // clock-io-ok: the final probe is one real socket request.
         let final_probe_deadline = Instant::now() + STOP_STATUS_PROBE_TIMEOUT;
         match probe_boot(socket_path, expected_boot_id, final_probe_deadline)? {
@@ -539,45 +532,49 @@ fn wait_for_stopped_server(
                 // The lease wait may have extended the socket deadline beyond
                 // the original stop budget; keep using that later budget if
                 // the expected boot answers or this final probe times out.
-                match wait_until_boot_stops(socket_path, expected_boot_id, socket_deadline)? {
-                    BootStopWait::Gone => {}
-                    BootStopWait::Changed(actual_boot_id) => {
-                        return Err(ServerStopError::OccupantChanged {
-                            expected_boot_id: expected_boot_id.clone(),
-                            actual_boot_id,
-                        });
-                    }
-                    BootStopWait::TimedOut => {
-                        return Err(ServerStopError::TimedOut {
-                            timeout,
-                            socket: socket_path.to_path_buf(),
-                        });
-                    }
-                }
+                confirm(expected_boot_id, socket_deadline)?;
             }
         }
     }
     Ok(())
 }
 
-/// Waits until `deadline` for the data directory lease at `lease_path` to be
-/// free, by taking and dropping its lock. A directory with no lease file has
-/// never been served, so there is nothing to wait for (and nothing is created).
-fn wait_for_lease_release(lease_path: &Path, deadline: Instant) -> io::Result<bool> {
-    if !lease_path.try_exists()? {
-        return Ok(true);
-    }
-    loop {
-        if data_dir_lease_is_free(lease_path)? {
-            return Ok(true);
-        }
-        // clock-io-ok: polls another process's lock while it shuts down.
-        let remaining = deadline.saturating_duration_since(Instant::now());
+/// Take a fresh sample after each observation, including successful ones.
+/// A slow lease or socket probe can spend the entire remaining phase.
+fn poll_stop<T, E>(
+    deadline: Instant,
+    expired: T,
+    mut observe: impl FnMut() -> Result<Option<T>, E>,
+    mut now: impl FnMut() -> Instant,
+    mut sleep: impl FnMut(Duration),
+) -> Result<T, E> {
+    while now() < deadline {
+        let result = observe()?;
+        let remaining = deadline.saturating_duration_since(now());
         if remaining.is_zero() {
-            return Ok(false);
+            break;
         }
-        std::thread::sleep(STOP_WAIT_POLL.min(remaining));
+        if let Some(result) = result {
+            return Ok(result);
+        }
+        sleep(STOP_WAIT_POLL.min(remaining));
     }
+    Ok(expired)
+}
+
+fn stop_now() -> Instant {
+    // clock-io-ok: measures real socket and lease waits during shutdown.
+    Instant::now()
+}
+
+fn wait_for_lease_release(lease_path: &Path, deadline: Instant) -> io::Result<bool> {
+    poll_stop(
+        deadline,
+        false,
+        || Ok(data_dir_lease_is_free(lease_path)?.then_some(true)),
+        stop_now,
+        std::thread::sleep,
+    )
 }
 
 // Flock has no nonintrusive ownership query. This brief exclusive probe can
@@ -585,7 +582,8 @@ fn wait_for_lease_release(lease_path: &Path, deadline: Instant) -> io::Result<bo
 // daemon that loses the probe. Keeping it lets a stop detect a successor that
 // acquired the lease before the socket appeared.
 fn data_dir_lease_is_free(lease_path: &Path) -> io::Result<bool> {
-    shepr_platform::DataDirectoryLease::probe(lease_path)
+    // Never create a lease file for a directory that was never served.
+    Ok(!lease_path.try_exists()? || shepr_platform::DataDirectoryLease::probe(lease_path)?)
 }
 
 // The boot probe says which process answers; the socket check says whether
@@ -593,7 +591,7 @@ fn data_dir_lease_is_free(lease_path: &Path) -> io::Result<bool> {
 enum BootProbe {
     Gone,
     Expected,
-    /// A timeout proves neither absence nor the identity of the occupant.
+    /// A closed peer, busy response or timeout proves neither absence nor identity.
     Unanswered,
     Changed(BootId),
 }
@@ -615,26 +613,35 @@ fn probe_boot(
     expected_boot_id: &BootId,
     deadline: Instant,
 ) -> Result<BootProbe, ServerStopError> {
-    // clock-io-ok: bounds one real status request on the socket.
-    let probe_deadline = (Instant::now() + STOP_STATUS_PROBE_TIMEOUT).min(deadline);
-    match crate::status::read_runtime_status_until(socket_path, probe_deadline) {
+    use crate::status::ProbeFailure;
+
+    let probe_deadline = (stop_now() + STOP_STATUS_PROBE_TIMEOUT).min(deadline);
+    let result = crate::status::read_runtime_status_until(socket_path, probe_deadline);
+    if stop_now() >= probe_deadline {
+        return Ok(BootProbe::Unanswered);
+    }
+    match result {
         Ok(status) if &status.boot_id == expected_boot_id => Ok(BootProbe::Expected),
         Ok(status) => Ok(BootProbe::Changed(status.boot_id)),
-        // A busy listener can miss a probe budget without exiting. Keep
-        // polling until the stop deadline; a timeout is not evidence of exit.
-        Err(
-            ApiClientDeadlineError::Connect(error)
-            | ApiClientDeadlineError::Request(ApiClientError::Io(error)),
-        ) if matches!(
-            shepr_platform::ipc::classify_stream_error(error.kind()),
-            shepr_platform::ipc::StreamFailure::TimedOut
-        ) =>
-        {
+        Err(ProbeFailure::NoListener) => {
+            // Even the final probe must distinguish a stale socket from a
+            // regular file (both can refuse connect) or a new listener.
+            let remaining = probe_deadline.saturating_duration_since(stop_now());
+            let stopped = server_socket_is_stopped_within(socket_path, remaining)
+                .map_err(|source| ServerStopError::Io {
+                    context: "could not check whether the server stopped".to_owned(),
+                    source,
+                })?;
+            if stopped && stop_now() < probe_deadline {
+                Ok(BootProbe::Gone)
+            } else {
+                Ok(BootProbe::Unanswered)
+            }
+        }
+        Err(ProbeFailure::PeerClosed | ProbeFailure::Busy | ProbeFailure::TimedOut) => {
             Ok(BootProbe::Unanswered)
         }
-        Err(error) if crate::status::status_probe_is_busy(&error) => Ok(BootProbe::Unanswered),
-        Err(error) if crate::status::status_probe_has_no_answer(&error) => Ok(BootProbe::Gone),
-        Err(error) => Err(status_probe_error(error)),
+        Err(ProbeFailure::Invalid(error)) => Err(status_probe_error(error)),
     }
 }
 
@@ -643,67 +650,17 @@ fn wait_until_boot_stops(
     expected_boot_id: &BootId,
     deadline: Instant,
 ) -> Result<BootStopWait, ServerStopError> {
-    loop {
-        // clock-io-ok: the wait bounds real status probes of a shutting-down server.
-        if deadline.saturating_duration_since(Instant::now()).is_zero() {
-            return Ok(BootStopWait::TimedOut);
-        }
-        match probe_boot(socket_path, expected_boot_id, deadline)? {
-            BootProbe::Gone => return Ok(BootStopWait::Gone),
-            BootProbe::Changed(actual_boot_id) => {
-                return Ok(BootStopWait::Changed(actual_boot_id));
-            }
-            BootProbe::Expected | BootProbe::Unanswered => {}
-        }
-        // clock-io-ok: polls the server status while its real shutdown proceeds.
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Ok(BootStopWait::TimedOut);
-        }
-        std::thread::sleep(STOP_WAIT_POLL.min(remaining));
-    }
-}
-
-/// Waits for the socket to go while checking that a successor has not taken
-/// the address during lease retirement or socket removal.
-fn wait_until_socket_stopped_or_new_boot(
-    socket_path: &Path,
-    expected_boot_id: &BootId,
-    deadline: Instant,
-) -> Result<BootStopWait, ServerStopError> {
-    loop {
-        // clock-io-ok: the wait bounds real probes of a shutting-down server.
-        if deadline.saturating_duration_since(Instant::now()).is_zero() {
-            return Ok(BootStopWait::TimedOut);
-        }
-        match probe_boot(socket_path, expected_boot_id, deadline)? {
-            BootProbe::Gone | BootProbe::Expected | BootProbe::Unanswered => {}
-            BootProbe::Changed(actual_boot_id) => {
-                return Ok(BootStopWait::Changed(actual_boot_id));
-            }
-        }
-        // clock-io-ok: the liveness connect gets what is left of the real wait.
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Ok(BootStopWait::TimedOut);
-        }
-        let socket_stopped =
-            server_socket_is_stopped_within(socket_path, remaining).map_err(|source| {
-                ServerStopError::Io {
-                    context: "could not check whether the server stopped".to_owned(),
-                    source,
-                }
-            })?;
-        if socket_stopped {
-            return Ok(BootStopWait::Gone);
-        }
-        // clock-io-ok: polls the server socket while the named process exits.
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Ok(BootStopWait::TimedOut);
-        }
-        std::thread::sleep(STOP_WAIT_POLL.min(remaining));
-    }
+    poll_stop(
+        deadline,
+        BootStopWait::TimedOut,
+        || match probe_boot(socket_path, expected_boot_id, deadline)? {
+            BootProbe::Gone => Ok(Some(BootStopWait::Gone)),
+            BootProbe::Changed(id) => Ok(Some(BootStopWait::Changed(id))),
+            BootProbe::Expected | BootProbe::Unanswered => Ok(None),
+        },
+        stop_now,
+        std::thread::sleep,
+    )
 }
 
 fn wait_for_lease_release_or_new_boot(
@@ -712,42 +669,30 @@ fn wait_for_lease_release_or_new_boot(
     socket_path: &Path,
     expected_boot_id: &BootId,
 ) -> Result<LeaseWait, ServerStopError> {
-    if !lease_path
-        .try_exists()
-        .map_err(|source| ServerStopError::Io {
-            context: format!(
-                "could not check whether the server released {}",
-                lease_path.display()
-            ),
-            source,
-        })?
-    {
-        return Ok(LeaseWait::Released);
-    }
-    loop {
-        let free = data_dir_lease_is_free(lease_path).map_err(|source| ServerStopError::Io {
-            context: format!(
-                "could not check whether the server released {}",
-                lease_path.display()
-            ),
-            source,
-        })?;
-        if free {
-            return Ok(LeaseWait::Released);
-        }
-        // clock-io-ok: polls another process's lock while it shuts down.
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Ok(LeaseWait::Held);
-        }
-        match probe_boot(socket_path, expected_boot_id, deadline)? {
-            BootProbe::Changed(actual_boot_id) => {
-                return Ok(LeaseWait::NewBoot(actual_boot_id));
+    poll_stop(
+        deadline,
+        LeaseWait::Held,
+        || {
+            let free = data_dir_lease_is_free(lease_path).map_err(|source| ServerStopError::Io {
+                context: format!(
+                    "could not check whether the server released {}",
+                    lease_path.display()
+                ),
+                source,
+            })?;
+            if free {
+                return Ok(Some(LeaseWait::Released));
             }
-            BootProbe::Gone | BootProbe::Expected | BootProbe::Unanswered => {}
-        }
-        std::thread::sleep(STOP_WAIT_POLL.min(remaining));
-    }
+            if stop_now() < deadline
+                && let BootProbe::Changed(id) = probe_boot(socket_path, expected_boot_id, deadline)?
+            {
+                return Ok(Some(LeaseWait::NewBoot(id)));
+            }
+            Ok(None)
+        },
+        stop_now,
+        std::thread::sleep,
+    )
 }
 
 fn status_probe_error(error: ApiClientDeadlineError) -> ServerStopError {
@@ -918,22 +863,16 @@ fn server_socket_is_stopped_within(socket: &Path, timeout: Duration) -> io::Resu
 }
 
 fn wait_until_stopped_until(socket_path: &Path, deadline: Instant) -> io::Result<bool> {
-    loop {
-        // clock-io-ok: polls another process's socket while it exits.
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Ok(false);
-        }
-        if server_socket_is_stopped_within(socket_path, remaining)? {
-            return Ok(true);
-        }
-        // clock-io-ok: the poll sleeps within the same real wait.
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Ok(false);
-        }
-        std::thread::sleep(STOP_WAIT_POLL.min(remaining));
-    }
+    poll_stop(
+        deadline,
+        false,
+        || {
+            let remaining = deadline.saturating_duration_since(stop_now());
+            Ok(server_socket_is_stopped_within(socket_path, remaining)?.then_some(true))
+        },
+        stop_now,
+        std::thread::sleep,
+    )
 }
 
 #[cfg(test)]
@@ -981,16 +920,16 @@ mod tests {
     }
 
     #[test]
-    fn stop_error_display_names_the_one_reachable_socket() {
+    fn stop_timeout_names_the_socket_without_claiming_it_still_listens() {
         let error = ServerStopError::TimedOut {
             timeout: Duration::from_millis(75),
             socket: PathBuf::from("/run/test.sock"),
         };
         assert_eq!(
             error.to_string(),
-            "the server did not stop within 75ms; the socket at /run/test.sock is still \
-             reachable. The server may still be finishing shutdown; wait for it to finish and \
-             inspect the server log before retrying or forcing it to exit"
+            "could not confirm shutdown at /run/test.sock within 75ms. The server may still be \
+             finishing shutdown; wait for it to finish and inspect the server log before \
+             retrying or forcing it to exit"
         );
     }
 
@@ -1778,7 +1717,7 @@ mod tests {
     }
 
     #[test]
-    fn a_conditional_stop_uses_the_lease_deadline_for_the_socket() {
+    fn a_conditional_stop_cannot_spend_the_lease_budget_on_a_peer_that_keeps_closing() {
         let scratch = ScratchDir::new("stop-lease-socket");
         let path = scratch.socket_root().join("server.sock");
         let lease_path = shepr_paths::data_dir_lease_path(scratch.path());
@@ -1787,58 +1726,53 @@ mod tests {
             shepr_platform::ipc::LockWait::FailIfHeld,
         )
         .expect("lease");
-        // Answers the stop, then keeps listening and closes every later
-        // connection unanswered: the boot reads as gone while the socket
-        // still accepts, until the test lets the listener go. (A listener
-        // that merely stays silent is not evidence of exit; the stop keeps
-        // waiting on it within its own budget.)
-        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind socket");
-        let (held_tx, held_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let answer = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("stop");
-            let mut request = String::new();
-            BufReader::new(stream.try_clone().expect("clone"))
-                .read_line(&mut request)
-                .expect("request");
-            stream
-                .write_all(operator_stop_ok().as_bytes())
-                .expect("answer");
-            drop(stream);
-            listener.set_nonblocking(true).expect("nonblocking");
-            held_tx.send(()).expect("listener retained");
-            while release_rx.try_recv().is_err() {
-                // Dropping the accepted stream closes it without an answer.
-                drop(listener.accept());
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        });
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let stop = std::thread::spawn(move || {
-            done_tx
-                .send(stop_socket_with_timeout(
-                    &path,
-                    Some((&lease_path, Duration::from_millis(500))),
-                    Duration::from_millis(75),
-                    StopOrigin::Operator(Some(&"17-23".parse().expect("boot identity"))),
-                ))
-                .expect("result");
-        });
-        held_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("listener retained");
-        assert!(done_rx.recv_timeout(Duration::from_millis(125)).is_err());
-        drop(held_lease);
-        assert!(
-            done_rx.recv_timeout(Duration::from_millis(75)).is_err(),
-            "lease release alone must not finish the stop"
+        // Closing every ping cannot establish absence, even if a separate
+        // lease wait would give the listener more time to disappear.
+        let (running, server) = serve_reply(&path, String::new());
+        let boot = "17-23".parse().expect("boot");
+        let timeout = Duration::from_millis(250);
+        let result = wait_for_stopped_server(
+            &path,
+            Some((&lease_path, Duration::from_millis(500))),
+            timeout,
+            Instant::now() + timeout,
+            Some(&boot),
         );
-        release_tx.send(()).expect("release the listener");
-        done_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("stop completes")
-            .expect("stopped");
-        answer.join().expect("answer thread");
-        stop.join().expect("stop thread");
+        running.store(false, Ordering::Relaxed);
+        let requests = server.join().expect("server");
+        drop(held_lease);
+        assert!(!requests.is_empty());
+        assert!(matches!(result, Err(ServerStopError::TimedOut { .. })));
+    }
+
+    #[test]
+    fn a_boot_probe_requires_an_absent_or_stale_socket() {
+        let scratch = ScratchDir::new("stop-boot-absence");
+        let path = scratch.socket_root().join("server.sock");
+        let boot = "17-23".parse().expect("boot");
+        let probe = || probe_boot(&path, &boot, Instant::now() + STOP_STATUS_PROBE_TIMEOUT);
+        assert!(matches!(probe(), Ok(BootProbe::Gone)));
+        std::fs::write(&path, b"regular file").expect("non-socket");
+        assert!(matches!(probe(), Err(ServerStopError::Io { .. })));
+    }
+
+    #[test]
+    fn an_observation_at_expiry_neither_wins_nor_sleeps() {
+        let start = Instant::now();
+        let deadline = start + STOP_WAIT_POLL;
+        for answer in [Some(true), None] {
+            let time = std::cell::Cell::new(start);
+            let result = poll_stop(
+                deadline,
+                false,
+                || {
+                    time.set(deadline);
+                    Ok::<_, io::Error>(answer)
+                },
+                || time.get(),
+                |_| panic!("no time left to sleep"),
+            );
+            assert!(!result.expect("expired poll"));
+        }
     }
 }

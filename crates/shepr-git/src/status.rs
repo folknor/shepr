@@ -14,9 +14,9 @@ use super::{
         ConfigCtx, Dependencies, deps_current, read_config_for_status, stamp, upstream_full_ref,
     },
     discovery::{
-        GitWorktreeInfo, SymbolicHeadProbe, canonicalize_best_effort_path,
+        Discovery, GitWorktreeInfo, SymbolicHeadProbe, canonicalize_best_effort_path, discover,
         git_ref_storage_is_reftable, git_rev_parse_verify_with_errors, git_symbolic_head_full,
-        git_trimmed_stdout, git_worktree_info_with_errors, read_head, read_ref_oid_for_full_ref,
+        git_trimmed_stdout, read_head, read_ref_oid_for_full_ref,
     },
 };
 
@@ -24,7 +24,7 @@ use super::{
 pub(crate) enum GitStatusCacheEntry {
     Miss {
         retry_after: Instant,
-        repo_root: Option<PathBuf>,
+        cause: MissCause,
         read_errors: Vec<GitReadError>,
     },
     Hit {
@@ -32,6 +32,12 @@ pub(crate) enum GitStatusCacheEntry {
         ahead_behind: AheadBehindState,
         read_errors: Vec<GitReadError>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MissCause {
+    OutsideRepository,
+    ReadFailed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,31 +63,50 @@ impl GitStatusCacheEntry {
         matches!(self, Self::Miss { retry_after, .. } if *retry_after > now)
     }
 
-    fn can_reuse_fingerprint(&self, fingerprint: &GitStatusFingerprint, now: Instant) -> bool {
-        match self {
-            Self::Hit {
-                fingerprint: cached_fingerprint,
-                ahead_behind,
-                ..
-            } if cached_fingerprint.as_ref() == fingerprint => match ahead_behind {
-                AheadBehindState::Failed { retry_after } => *retry_after > now,
-                AheadBehindState::NotComputed | AheadBehindState::Known(_) => true,
-            },
-            Self::Miss { .. } | Self::Hit { .. } => false,
+    /// Fingerprint equality excludes config read times. Keep a new probe's
+    /// diagnostics and retry clock even when its counts are reusable.
+    fn reusable_counts(
+        &self,
+        current: &GitStatusFingerprint,
+        now: Instant,
+        errors: &mut Vec<GitReadError>,
+    ) -> Option<AheadBehindState> {
+        let Self::Hit {
+            fingerprint,
+            ahead_behind,
+            read_errors,
+        } = self else {
+            return None;
+        };
+        if fingerprint.as_ref() != current {
+            return None;
         }
+        if let AheadBehindState::Failed { retry_after } = ahead_behind
+            && *retry_after <= now
+        {
+            return None;
+        }
+
+        // A cached config refusal or stable reftable can skip a probe.
+        // Preserve its diagnostic while the same read is in use.
+        let config_time = |fp: &GitStatusFingerprint| {
+            fp.repository_context.config.as_ref().map(|ctx| ctx.read_at)
+        };
+        if errors.is_empty()
+            && (matches!(ahead_behind, AheadBehindState::Failed { .. })
+                || config_time(fingerprint) == config_time(current))
+        {
+            errors.extend_from_slice(read_errors);
+        }
+        Some(*ahead_behind)
     }
 
     pub(crate) fn snapshot(&self) -> GitStatusSnapshot {
         match self {
-            Self::Miss {
-                repo_root,
-                read_errors,
-                ..
-            } => GitStatusSnapshot {
-                branch: if repo_root.is_none() && read_errors.is_empty() {
-                    GitBranch::OutsideRepository
-                } else {
-                    GitBranch::ReadFailed
+            Self::Miss { cause, .. } => GitStatusSnapshot {
+                branch: match cause {
+                    MissCause::OutsideRepository => GitBranch::OutsideRepository,
+                    MissCause::ReadFailed => GitBranch::ReadFailed,
                 },
                 ahead_behind: None,
             },
@@ -92,7 +117,12 @@ impl GitStatusCacheEntry {
             } => GitStatusSnapshot {
                 // Preserve HEAD outcome at admission; presentation chooses
                 // whether to draw anything besides a named branch.
-                branch: head_branch(fingerprint),
+                branch: match &fingerprint.head {
+                    GitHeadIdentity::Branch { short_name, .. } => {
+                        GitBranch::Named(short_name.clone())
+                    }
+                    GitHeadIdentity::Detached { .. } => GitBranch::Detached,
+                },
                 ahead_behind: match ahead_behind {
                     AheadBehindState::Known(ahead_behind) => Some(*ahead_behind),
                     AheadBehindState::NotComputed | AheadBehindState::Failed { .. } => None,
@@ -106,14 +136,6 @@ impl GitStatusCacheEntry {
             Self::Miss { read_errors, .. } | Self::Hit { read_errors, .. } => read_errors,
         }
     }
-}
-
-fn head_branch(fingerprint: &GitStatusFingerprint) -> GitBranch {
-    fingerprint
-        .branch_name()
-        .map_or(GitBranch::Detached, |name| {
-            GitBranch::Named(name.to_owned())
-        })
 }
 
 /// The cached Git answers for the checkouts one refresher has visited. It owns
@@ -188,30 +210,22 @@ struct RepoContext {
     config: Option<ConfigCtx>,
 }
 
-fn repo_context(cwd: &Path, read_errors: &mut Vec<GitReadError>) -> Option<RepoContext> {
-    let info = git_worktree_info_with_errors(cwd, read_errors)?;
-    repo_context_for_info(info, read_errors)
-}
-
-fn repo_context_for_discovery(
-    discovery: GitStatusDiscovery,
+fn repo_context(
+    discovery: Discovery,
     read_errors: &mut Vec<GitReadError>,
-) -> Option<RepoContext> {
-    read_errors.extend(discovery.read_errors);
-    repo_context_for_info(discovery.info?, read_errors)
-}
-
-fn repo_context_for_info(
-    info: GitWorktreeInfo,
-    read_errors: &mut Vec<GitReadError>,
-) -> Option<RepoContext> {
-    let (backend, format_dependencies) = match git_ref_storage_is_reftable(&info) {
-        Ok(result) => result,
-        Err(error) => {
+) -> Result<RepoContext, MissCause> {
+    let info = match discovery {
+        Discovery::Checkout(info) => info,
+        Discovery::Outside => return Err(MissCause::OutsideRepository),
+        Discovery::Unreadable(error) => {
             read_errors.push(error);
-            return None;
+            return Err(MissCause::ReadFailed);
         }
     };
+    let (backend, format_dependencies) = git_ref_storage_is_reftable(&info).map_err(|error| {
+        read_errors.push(error);
+        MissCause::ReadFailed
+    })?;
     let mut paths = vec![info.repo_root.join(".git"), info.git_dir.join("commondir")];
     paths.push(info.git_dir.join("HEAD"));
     paths.push(info.git_common_dir.join("config"));
@@ -219,7 +233,7 @@ fn repo_context_for_info(
     let mut dependencies =
         Dependencies::tracked(paths.into_iter().map(|path| stamp(path, None)).collect());
     dependencies.extend(format_dependencies);
-    Some(RepoContext {
+    Ok(RepoContext {
         info,
         backend,
         dependencies,
@@ -227,42 +241,19 @@ fn repo_context_for_info(
     })
 }
 
-/// Repository discovery captured with the cache key, so a refresh can group
-/// targets by checkout and pass the same discovery result into status
-/// computation instead of walking the checkout again.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct GitStatusDiscovery {
-    cwd: PathBuf,
-    cache_key: GitStatusKey,
-    info: Option<GitWorktreeInfo>,
-    read_errors: Vec<GitReadError>,
-}
-
-impl GitStatusDiscovery {
-    pub(crate) fn cache_key(&self) -> &GitStatusKey {
-        &self.cache_key
-    }
-}
-
-pub(crate) fn git_status_discovery(cwd: &Path) -> GitStatusDiscovery {
-    let mut read_errors = Vec::new();
-    let mut info = git_worktree_info_with_errors(cwd, &mut read_errors);
-    let cache_key = info.as_ref().map_or_else(
-        || GitStatusKey::Outside(cwd.to_path_buf()),
-        |info| GitStatusKey::Checkout(canonicalize_best_effort_path(&info.repo_root)),
-    );
-    if let Some(info) = &mut info {
-        // git_worktree_info_with_errors best-effort canonicalizes git_dir and
-        // git_common_dir; only repo_root keeps the walk spelling. The .git
-        // dependency is built from this key, so rebuilds from it use the same paths.
-        info.repo_root = cache_key.as_path().to_path_buf();
-    }
-    GitStatusDiscovery {
-        cwd: cwd.to_path_buf(),
-        cache_key,
-        info,
-        read_errors,
-    }
+/// Group by canonical checkout when possible. Keep the discovery verdict
+/// alongside the key so status needs neither another walk nor a guess from
+/// the path. Build .git dependencies from the same spelling as later probes.
+pub(crate) fn git_status_discovery(cwd: &Path) -> (GitStatusKey, Discovery) {
+    let mut discovery = discover(cwd);
+    let key = match &mut discovery {
+        Discovery::Checkout(info) => {
+            info.repo_root = canonicalize_best_effort_path(&info.repo_root);
+            GitStatusKey::Checkout(info.repo_root.clone())
+        }
+        Discovery::Outside | Discovery::Unreadable(_) => GitStatusKey::Cwd(cwd.to_path_buf()),
+    };
+    (key, discovery)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -285,132 +276,64 @@ pub(crate) struct GitUpstreamIdentity {
     pub(crate) oid: Option<Oid>,
 }
 
-pub(crate) fn git_status_snapshot_for_cwd(
+/// A new discovery supersedes any cached identity. Otherwise retry from
+/// the grouping path, even when the previous walk found no checkout.
+pub(crate) fn git_status_entry(
     cwd: &Path,
     cached: Option<&GitStatusCacheEntry>,
-) -> (GitStatusSnapshot, Option<GitStatusCacheEntry>) {
-    git_status_snapshot(cwd, cached, None)
-}
-
-pub(crate) fn git_status_snapshot_for_discovery(
-    discovery: GitStatusDiscovery,
-) -> (GitStatusSnapshot, Option<GitStatusCacheEntry>) {
-    let cwd = discovery.cwd.clone();
-    git_status_snapshot(&cwd, None, Some(discovery))
-}
-
-fn git_status_snapshot(
-    cwd: &Path,
-    cached: Option<&GitStatusCacheEntry>,
-    discovery: Option<GitStatusDiscovery>,
-) -> (GitStatusSnapshot, Option<GitStatusCacheEntry>) {
-    // One sample anchors both retry comparisons and deadlines recorded below;
-    // a subprocess must not move the cache decision partway through a snapshot.
+    discovery: Option<Discovery>,
+) -> GitStatusCacheEntry {
     let now = Instant::now();
+    let cached = cached.filter(|_| discovery.is_none());
+    if let Some(entry) = cached.filter(|entry| entry.retry_is_pending(now)) {
+        return entry.clone();
+    }
+
     let mut read_errors = Vec::new();
-    if let Some(cached) = cached.filter(|entry| entry.retry_is_pending(now)) {
-        return (cached.snapshot(), Some(cached.clone()));
-    }
-
-    let cached_context = cached
-        .and_then(GitStatusCacheEntry::fingerprint)
-        .map(|fingerprint| fingerprint.repository_context.clone())
-        .filter(|context| deps_current(&context.dependencies));
-    let repository_context = match discovery {
-        Some(discovery) => repo_context_for_discovery(discovery, &mut read_errors),
-        None => cached_context.or_else(|| repo_context(cwd, &mut read_errors)),
-    };
-    let Some(repository_context) = repository_context else {
-        let snapshot = GitStatusSnapshot {
-            branch: if read_errors.is_empty() {
-                GitBranch::OutsideRepository
-            } else {
-                GitBranch::ReadFailed
-            },
-            ahead_behind: None,
-        };
-        return (
-            snapshot.clone(),
-            Some(GitStatusCacheEntry::Miss {
+    let previous = cached.and_then(GitStatusCacheEntry::fingerprint);
+    let context = previous
+        .map(|fingerprint| &fingerprint.repository_context)
+        .filter(|context| deps_current(&context.dependencies))
+        .cloned()
+        .map_or_else(
+            || repo_context(discovery.unwrap_or_else(|| discover(cwd)), &mut read_errors),
+            Ok,
+        );
+    let result = context.and_then(|repo| {
+        fingerprint(repo, previous, &mut read_errors).ok_or(MissCause::ReadFailed)
+    });
+    let fingerprint = match result {
+        Ok(fingerprint) => fingerprint,
+        Err(cause) => {
+            return GitStatusCacheEntry::Miss {
                 retry_after: now + GIT_STATUS_RETRY_DELAY,
-                repo_root: None,
+                cause,
                 read_errors,
-            }),
-        );
-    };
-    let repo_root = repository_context.info.repo_root.clone();
-    let Some(fingerprint) = fingerprint(
-        repository_context,
-        cached.and_then(GitStatusCacheEntry::fingerprint),
-        &mut read_errors,
-    ) else {
-        let snapshot = GitStatusSnapshot {
-            branch: GitBranch::ReadFailed,
-            ahead_behind: None,
-        };
-        return (
-            snapshot.clone(),
-            Some(GitStatusCacheEntry::Miss {
-                retry_after: now + GIT_STATUS_RETRY_DELAY,
-                repo_root: Some(repo_root),
-                read_errors,
-            }),
-        );
-    };
-    let branch = head_branch(&fingerprint);
-
-    if let Some(GitStatusCacheEntry::Hit {
-        fingerprint: cached_fingerprint,
-        ahead_behind,
-        read_errors: cached_read_errors,
-        ..
-    }) = cached.filter(|entry| entry.can_reuse_fingerprint(&fingerprint, now))
-    {
-        let snapshot = GitStatusSnapshot {
-            branch: branch.clone(),
-            ahead_behind: match ahead_behind {
-                AheadBehindState::Known(ahead_behind) => Some(*ahead_behind),
-                AheadBehindState::NotComputed | AheadBehindState::Failed { .. } => None,
-            },
-        };
-        return (
-            snapshot.clone(),
-            Some(GitStatusCacheEntry::Hit {
-                fingerprint: cached_fingerprint.clone(),
-                ahead_behind: *ahead_behind,
-                read_errors: cached_read_errors.clone(),
-            }),
-        );
-    }
-
-    let revision_pair = fingerprint.head_oid().zip(fingerprint.upstream_oid());
-    let ahead_behind = match revision_pair {
-        Some((head_oid, upstream_oid)) => {
-            let repo_root = &fingerprint.repository_context.info.repo_root;
-            match git_ahead_behind_between(repo_root, head_oid, upstream_oid, &mut read_errors) {
-                Some(ahead_behind) => AheadBehindState::Known(ahead_behind),
-                None => AheadBehindState::Failed {
-                    retry_after: now + GIT_STATUS_RETRY_DELAY,
-                },
-            }
+            };
         }
-        None => AheadBehindState::NotComputed,
     };
-    let snapshot = GitStatusSnapshot {
-        branch: branch.clone(),
-        ahead_behind: match ahead_behind {
-            AheadBehindState::Known(ahead_behind) => Some(ahead_behind),
-            AheadBehindState::NotComputed | AheadBehindState::Failed { .. } => None,
-        },
+
+    let reusable =
+        cached.and_then(|entry| entry.reusable_counts(&fingerprint, now, &mut read_errors));
+    let revisions = fingerprint.head_oid().zip(fingerprint.upstream_oid());
+    let ahead_behind = if let Some(counts) = reusable {
+        counts
+    } else if let Some((head_oid, upstream_oid)) = revisions {
+        let root = &fingerprint.repository_context.info.repo_root;
+        match git_ahead_behind_between(root, head_oid, upstream_oid, &mut read_errors) {
+            Some(counts) => AheadBehindState::Known(counts),
+            None => AheadBehindState::Failed {
+                retry_after: now + GIT_STATUS_RETRY_DELAY,
+            },
+        }
+    } else {
+        AheadBehindState::NotComputed
     };
-    (
-        snapshot.clone(),
-        Some(GitStatusCacheEntry::Hit {
-            fingerprint: Box::new(fingerprint),
-            ahead_behind,
-            read_errors,
-        }),
-    )
+    GitStatusCacheEntry::Hit {
+        fingerprint: Box::new(fingerprint),
+        ahead_behind,
+        read_errors,
+    }
 }
 
 fn fingerprint(
@@ -470,13 +393,6 @@ fn fingerprint(
 }
 
 impl GitStatusFingerprint {
-    fn branch_name(&self) -> Option<&str> {
-        match &self.head {
-            GitHeadIdentity::Branch { short_name, .. } => Some(short_name.as_str()),
-            GitHeadIdentity::Detached { .. } => None,
-        }
-    }
-
     fn head_oid(&self) -> Option<&Oid> {
         match &self.head {
             GitHeadIdentity::Branch { oid, .. } => oid.as_ref(),
@@ -622,7 +538,7 @@ fn parse_git_ahead_behind_output(stdout: &str) -> Option<AheadBehind> {
     let mut parts = stdout.split_whitespace();
     let ahead = parts.next()?.parse().ok()?;
     let behind = parts.next()?.parse().ok()?;
-    Some(AheadBehind { ahead, behind })
+    parts.next().is_none().then_some(AheadBehind { ahead, behind })
 }
 
 #[cfg(test)]
@@ -635,13 +551,8 @@ impl GitStatusCache {
 #[cfg(test)]
 pub(super) fn git_status_fingerprint(cwd: &Path) -> Option<GitStatusFingerprint> {
     let mut read_errors = Vec::new();
-    fingerprint(repo_context(cwd, &mut read_errors)?, None, &mut read_errors)
-}
-
-#[cfg(test)]
-fn git_status_cache_key(cwd: &Path) -> Option<GitStatusKey> {
-    super::discovery::git_worktree_info(cwd)
-        .map(|info| GitStatusKey::Checkout(canonicalize_best_effort_path(&info.repo_root)))
+    let repo = repo_context(discover(cwd), &mut read_errors).ok()?;
+    fingerprint(repo, None, &mut read_errors)
 }
 
 #[cfg(test)]
@@ -698,42 +609,64 @@ mod tests {
     }
 
     #[test]
-    fn checkout_and_outside_keys_do_not_alias() {
+    fn checkout_and_cwd_keys_do_not_alias() {
         let path = PathBuf::from("/repo");
         let entry = GitStatusCacheEntry::Miss {
             retry_after: Instant::now(),
-            repo_root: None,
+            cause: MissCause::OutsideRepository,
             read_errors: Vec::new(),
         };
         let mut cache = GitStatusCache::default();
-        cache.apply_refresh(vec![(GitStatusKey::Outside(path.clone()), entry)]);
-        assert!(cache.get(&GitStatusKey::Outside(path.clone())).is_some());
+        cache.apply_refresh(vec![(GitStatusKey::Cwd(path.clone()), entry)]);
+        assert!(cache.get(&GitStatusKey::Cwd(path.clone())).is_some());
         assert!(cache.get(&GitStatusKey::Checkout(path)).is_none());
     }
 
     #[test]
     fn read_failures_are_reported_once_per_distinct_cause() {
+        use crate::GitCommandError;
+        use std::io::{Error, ErrorKind};
+
         let now = Instant::now();
         let path = PathBuf::from("/repo");
-        let error = GitReadError::Spawn {
-            cwd: path.clone(),
-            reason: crate::GitIoError::from(&std::io::Error::from(std::io::ErrorKind::NotFound)),
-        };
+        let errors = [
+            GitCommandError::Capacity,
+            GitCommandError::Spawn(Error::from(ErrorKind::WouldBlock)),
+            GitCommandError::OutputLimit,
+            GitCommandError::Process(Error::from(ErrorKind::InvalidData)),
+        ]
+        .map(|error| crate::discovery::command_error(&path, &["config"], error));
+        assert!(matches!(errors[0], GitReadError::Capacity { .. }));
+        assert!(matches!(errors[1], GitReadError::Spawn { .. }));
+        assert!(matches!(errors[2], GitReadError::OutputLimit { .. }));
         let cache_entry = || GitStatusCacheEntry::Miss {
             retry_after: now + Duration::from_secs(30),
-            repo_root: None,
-            read_errors: vec![error.clone()],
+            cause: MissCause::ReadFailed,
+            read_errors: errors.to_vec(),
         };
         let mut cache = GitStatusCache::default();
+        let key = GitStatusKey::Cwd(path);
+        assert_eq!(cache.apply_refresh(vec![(key.clone(), cache_entry())]), errors);
+        assert!(cache.apply_refresh(vec![(key, cache_entry())]).is_empty());
+    }
+
+    #[test]
+    fn named_branch_requires_a_valid_heads_ref() {
         assert_eq!(
-            cache.apply_refresh(vec![(GitStatusKey::Outside(path.clone()), cache_entry())]),
-            vec![error.clone()]
+            GitBranch::named("topic/sub").as_ref().and_then(GitBranch::as_deref),
+            Some("topic/sub")
         );
-        assert!(
-            cache
-                .apply_refresh(vec![(GitStatusKey::Outside(path), cache_entry())])
-                .is_empty()
+        assert_eq!(GitBranch::named("topic/../bad"), None);
+    }
+
+    #[test]
+    fn ahead_behind_requires_exactly_two_counts() {
+        assert_eq!(
+            parse_git_ahead_behind_output("2\t1\n"),
+            Some(AheadBehind { ahead: 2, behind: 1 })
         );
+        assert_eq!(parse_git_ahead_behind_output("2 1 0"), None);
+        assert_eq!(parse_git_ahead_behind_output("2"), None);
     }
 
     #[test]
@@ -742,15 +675,12 @@ mod tests {
         let miss_dir = temp_test_dir("mark-due-miss");
         let repo = temp_test_dir("mark-due-hit");
         write_fake_tracked_repo(&repo);
-        let (_, miss) = git_status_snapshot_for_cwd(&miss_dir, None);
-        let (_, hit) = git_status_snapshot_for_cwd(&repo, None);
-        let miss_key = GitStatusKey::Outside(miss_dir);
+        let miss = git_status_entry(&miss_dir, None, None);
+        let hit = git_status_entry(&repo, None, None);
+        let miss_key = GitStatusKey::Cwd(miss_dir);
         let hit_key = GitStatusKey::Checkout(repo);
         let mut cache = GitStatusCache::default();
-        cache.apply_refresh(vec![
-            (miss_key.clone(), miss.expect("non-Git cache entry")),
-            (hit_key.clone(), hit.expect("repository cache entry")),
-        ]);
+        cache.apply_refresh(vec![(miss_key.clone(), miss), (hit_key.clone(), hit)]);
 
         cache.mark_due();
 
@@ -765,17 +695,17 @@ mod tests {
         let retry_after = Instant::now();
         let outside = GitStatusCacheEntry::Miss {
             retry_after,
-            repo_root: None,
+            cause: MissCause::OutsideRepository,
             read_errors: Vec::new(),
         };
         let failed_head = GitStatusCacheEntry::Miss {
             retry_after,
-            repo_root: Some(PathBuf::from("/checkout")),
+            cause: MissCause::ReadFailed,
             read_errors: Vec::new(),
         };
         let failed_discovery = GitStatusCacheEntry::Miss {
             retry_after,
-            repo_root: None,
+            cause: MissCause::ReadFailed,
             read_errors: vec![GitReadError::FileRead {
                 path: PathBuf::from("/checkout/.git"),
                 reason: FileReadReason::from(&std::io::Error::from(
@@ -801,10 +731,8 @@ mod tests {
         write_fake_tracked_repo(&root);
 
         assert_eq!(
-            git_status_cache_key(&root),
-            Some(GitStatusKey::Checkout(
-                std::fs::canonicalize(&root).expect("test precondition")
-            ))
+            git_status_discovery(&root).0,
+            GitStatusKey::Checkout(std::fs::canonicalize(&root).expect("test precondition"))
         );
     }
 
@@ -819,7 +747,7 @@ mod tests {
         std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n")
             .expect("test precondition");
 
-        let (snapshot, _) = git_status_snapshot_for_cwd(&root, None);
+        let snapshot = git_status_entry(&root, None, None).snapshot();
 
         assert_eq!(snapshot.branch.as_deref(), Some("main"));
     }
@@ -840,7 +768,7 @@ mod tests {
             std::fs::write(&loose, &oid).expect("loose");
             std::fs::write(&head, format!("ref:\t{name}\n")).expect("head");
             let check = || {
-                let info = git_worktree_info_with_errors(&root, &mut Vec::new()).expect("repo");
+                let info = crate::discovery::git_worktree_info(&root).expect("repo");
                 let Some(GitHeadIdentity::Branch {
                     short_name,
                     oid: Some(actual),
@@ -880,18 +808,13 @@ mod tests {
         )
         .expect("test precondition");
 
-        let (snapshot, entry) = git_status_snapshot_for_cwd(&root, None);
+        let entry = git_status_entry(&root, None, None);
+        let snapshot = entry.snapshot();
 
         assert_eq!(snapshot.branch.as_deref(), Some("main"));
-        assert!(entry.is_some_and(|entry| {
-            let read_errors = match &entry {
-                GitStatusCacheEntry::Miss { read_errors, .. }
-                | GitStatusCacheEntry::Hit { read_errors, .. } => read_errors,
-            };
-            read_errors.iter().any(
-                |error| matches!(error, GitReadError::FileRead { path, .. } if path == &ref_path),
-            )
-        }));
+        assert!(entry.read_errors().iter().any(
+            |error| matches!(error, GitReadError::FileRead { path, .. } if path == &ref_path),
+        ));
     }
 
     #[test]
@@ -910,7 +833,7 @@ mod tests {
             .set_len(60 * 1024 * 1024)
             .expect("test precondition");
 
-        let (snapshot, _) = git_status_snapshot_for_cwd(&root, None);
+        let snapshot = git_status_entry(&root, None, None).snapshot();
 
         let branch_len = snapshot.branch.as_deref().map(str::len);
         assert!(
@@ -931,7 +854,7 @@ mod tests {
         std::fs::write(worktree_git_dir.join("HEAD"), "ref: refs/heads/feature\n")
             .expect("test precondition");
 
-        let (snapshot, _) = git_status_snapshot_for_cwd(&root, None);
+        let snapshot = git_status_entry(&root, None, None).snapshot();
 
         assert_eq!(snapshot.branch.as_deref(), Some("feature"));
     }
@@ -948,16 +871,14 @@ mod tests {
         )
         .expect("test precondition");
 
-        let (snapshot, update) = git_status_snapshot_for_cwd(&root, None);
+        let update = git_status_entry(&root, None, None);
+        let snapshot = update.snapshot();
 
         assert_eq!(snapshot.branch, GitBranch::Detached);
         // A detached HEAD is still a repo: the read is a hit on its HEAD.
         assert!(
             update
-                .and_then(|entry| match entry {
-                    GitStatusCacheEntry::Miss { .. } => None,
-                    GitStatusCacheEntry::Hit { fingerprint, .. } => Some(fingerprint),
-                })
+                .fingerprint()
                 .is_some_and(|fingerprint| fingerprint.head
                     == GitHeadIdentity::Detached {
                         oid: Oid::parse("3e1b9a8d3e1b9a8d3e1b9a8d3e1b9a8d3e1b9a8d")
@@ -983,7 +904,7 @@ mod tests {
             "this test needs a host Git with reftable support (2.45 or later): {output:?}"
         );
 
-        let (snapshot, _) = git_status_snapshot_for_cwd(&root, None);
+        let snapshot = git_status_entry(&root, None, None).snapshot();
 
         assert_eq!(snapshot.branch.as_deref(), Some("main"));
     }
@@ -996,7 +917,7 @@ mod tests {
         std::fs::create_dir_all(base.join(".git")).expect("test precondition");
         std::fs::create_dir_all(&cwd).expect("test precondition");
 
-        assert_eq!(git_status_cache_key(&cwd), None);
+        assert_eq!(git_status_discovery(&cwd).0, GitStatusKey::Cwd(cwd));
     }
 
     #[test]
@@ -1006,32 +927,33 @@ mod tests {
         let cwd = root.join("deep/nested");
         std::fs::create_dir_all(&cwd).expect("test precondition");
 
-        let (initial, cache_entry) = git_status_snapshot_for_cwd(&cwd, None);
-        let cache_entry = cache_entry.expect("non-Git result should be cached");
+        let cache_entry = git_status_entry(&cwd, None, None);
+        let initial = cache_entry.snapshot();
         std::fs::remove_dir_all(&root).expect("test precondition");
 
-        let (cached, update) = git_status_snapshot_for_cwd(&cwd, Some(&cache_entry));
+        let update = git_status_entry(&cwd, Some(&cache_entry), None);
+        let cached = update.snapshot();
 
         assert_eq!(cached, initial);
-        assert_eq!(update, Some(cache_entry));
+        assert_eq!(update, cache_entry);
     }
 
     #[test]
     fn expired_non_git_cache_detects_repository_created_in_place() {
         let _env = shepr_test_support::IsolatedEnv::new();
         let root = temp_test_dir("expired-miss");
-        let (_, cache_entry) = git_status_snapshot_for_cwd(&root, None);
-        let mut cache_entry = cache_entry.expect("non-Git result should be cached");
+        let mut cache_entry = git_status_entry(&root, None, None);
         let GitStatusCacheEntry::Miss { retry_after, .. } = &mut cache_entry else {
             panic!("non-Git result should be a miss");
         };
         *retry_after = Instant::now() - Duration::from_secs(1);
         write_fake_tracked_repo(&root);
 
-        let (snapshot, update) = git_status_snapshot_for_cwd(&root, Some(&cache_entry));
+        let update = git_status_entry(&root, Some(&cache_entry), None);
+        let snapshot = update.snapshot();
 
         assert_eq!(snapshot.branch.as_deref(), Some("main"));
-        assert!(update.is_some_and(|entry| !entry.is_miss()));
+        assert!(!update.is_miss());
     }
 
     #[test]
@@ -1039,20 +961,15 @@ mod tests {
         let _env = shepr_test_support::IsolatedEnv::new();
         let root = temp_test_dir("missing-head");
         write_fake_tracked_repo(&root);
-        let (_, cached) = git_status_snapshot_for_cwd(&root, None);
+        let cached = git_status_entry(&root, None, None);
         std::fs::remove_file(root.join(".git/HEAD")).expect("test precondition");
 
-        let (snapshot, update) = git_status_snapshot_for_cwd(&root, cached.as_ref());
+        let update = git_status_entry(&root, Some(&cached), None);
+        let snapshot = update.snapshot();
 
         assert!(snapshot.branch.as_deref().is_none(), "{snapshot:?}");
         assert!(
-            matches!(
-                update,
-                Some(GitStatusCacheEntry::Miss {
-                    repo_root: None,
-                    ..
-                })
-            ),
+            update.is_miss(),
             "the cached repository identity is dropped: {update:?}"
         );
     }
@@ -1065,19 +982,50 @@ mod tests {
         let root = temp_test_dir("full-status");
         write_fake_tracked_repo(&root);
 
-        let (snapshot, update) = git_status_snapshot_for_cwd(&root, None);
+        let update = git_status_entry(&root, None, None);
+        let snapshot = update.snapshot();
 
         assert_eq!(snapshot.branch.as_deref(), Some("main"));
         assert_eq!(snapshot.ahead_behind, None);
-        assert!(update.is_some_and(|entry| {
-            matches!(
-                entry,
-                GitStatusCacheEntry::Hit {
-                    ahead_behind: AheadBehindState::Failed { retry_after },
-                    ..
-                } if retry_after > Instant::now()
-            )
+        assert!(matches!(
+            update,
+            GitStatusCacheEntry::Hit {
+                ahead_behind: AheadBehindState::Failed { retry_after },
+                ..
+            } if retry_after > Instant::now()
+        ));
+    }
+
+    #[test]
+    fn equal_fingerprint_keeps_a_retried_config_error_and_its_new_deadline() {
+        let _env = shepr_test_support::IsolatedEnv::new();
+        let root = temp_test_dir("config-retry-error");
+        write_fake_tracked_repo(&root);
+        std::fs::write(root.join(".git/config"), "[include]\npath = broken.cfg\n")
+            .expect("local config");
+        std::fs::write(root.join(".git/broken.cfg"), "[broken\n").expect("invalid include");
+        let mut cached = git_status_entry(&root, None, None);
+        let GitStatusCacheEntry::Hit {
+            fingerprint,
+            read_errors,
+            ..
+        } = &mut cached else {
+            panic!("the include only affects upstream discovery");
+        };
+        let config = fingerprint.repository_context.config.as_mut().expect("config");
+        config.read_at -= GIT_STATUS_RETRY_DELAY;
+        assert!(!config.current());
+        *read_errors = vec![GitReadError::Capacity { cwd: root.clone() }];
+
+        let updated = git_status_entry(&root, Some(&cached), None);
+        assert_eq!(updated.fingerprint(), cached.fingerprint());
+        assert!(updated.fingerprint().is_some_and(|fp| {
+            fp.repository_context.config.as_ref().is_some_and(ConfigCtx::current)
         }));
+        assert!(matches!(
+            updated.read_errors(),
+            [GitReadError::CommandFailed { .. }]
+        ));
     }
 
     #[test]
@@ -1095,7 +1043,8 @@ mod tests {
             read_errors: Vec::new(),
         };
 
-        let (snapshot, update) = git_status_snapshot_for_cwd(&root, Some(&cached));
+        let update = git_status_entry(&root, Some(&cached), None);
+        let snapshot = update.snapshot();
 
         assert_eq!(snapshot.branch.as_deref(), Some("main"));
         assert_eq!(
@@ -1105,13 +1054,7 @@ mod tests {
                 behind: 1
             })
         );
-        assert_eq!(
-            update.expect("test precondition").snapshot().ahead_behind,
-            Some(AheadBehind {
-                ahead: 2,
-                behind: 1
-            })
-        );
+        assert_eq!(update, cached);
     }
 
     #[test]
@@ -1141,7 +1084,7 @@ mod tests {
         )
         .expect("test precondition");
 
-        let (snapshot, _) = git_status_snapshot_for_cwd(&root, Some(&cached));
+        let snapshot = git_status_entry(&root, Some(&cached), None).snapshot();
 
         assert_eq!(snapshot.branch.as_deref(), Some("feature"));
         assert_eq!(snapshot.ahead_behind, None);
@@ -1163,7 +1106,7 @@ mod tests {
         };
         std::fs::write(root.join(".git/config"), "").expect("test precondition");
 
-        let (snapshot, _) = git_status_snapshot_for_cwd(&root, Some(&cached));
+        let snapshot = git_status_entry(&root, Some(&cached), None).snapshot();
 
         assert_eq!(snapshot.branch.as_deref(), Some("main"));
         assert_eq!(snapshot.ahead_behind, None);
@@ -1179,16 +1122,16 @@ mod tests {
             "[remote \"origin\"]\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[remote \"fork\"]\n\tfetch = +refs/heads/*:refs/remotes/fork/*\n[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n[include]\n\tpath = branch.cfg\n",
         )
         .expect("test precondition");
-        let (_, cached) = git_status_snapshot_for_cwd(&root, None);
+        let cached = git_status_entry(&root, None, None);
         std::fs::write(
             root.join(".git/branch.cfg"),
             "[branch \"main\"]\n\tremote = fork\n\tmerge = refs/heads/main\n",
         )
         .expect("test precondition");
 
-        let (_, updated) = git_status_snapshot_for_cwd(&root, cached.as_ref());
+        let updated = git_status_entry(&root, Some(&cached), None);
 
-        let upstream = match updated.expect("test precondition") {
+        let upstream = match updated {
             GitStatusCacheEntry::Miss { .. } => panic!("repository result should be a hit"),
             GitStatusCacheEntry::Hit { fingerprint, .. } => fingerprint.upstream,
         }
@@ -1252,10 +1195,12 @@ mod tests {
         std::fs::write(git_dir_two.join("HEAD"), "ref: refs/heads/two\n")
             .expect("test precondition");
 
-        assert_ne!(
-            git_status_cache_key(&worktree_one),
-            git_status_cache_key(&worktree_two)
-        );
+        for checkout in [worktree_one, worktree_two] {
+            assert_eq!(
+                git_status_discovery(&checkout).0,
+                GitStatusKey::Checkout(std::fs::canonicalize(checkout).expect("checkout path"))
+            );
+        }
     }
 
     /// As the reftable branch test: Git writes the store production reads
@@ -1313,7 +1258,8 @@ mod tests {
         git_written_fixture(&repo, &["remote", "add", "origin", &remote_arg]);
         git_written_fixture(&repo, &["push", "-u", "origin", "main"]);
 
-        let (initial, cache_entry) = git_status_snapshot_for_cwd(&repo, None);
+        let cache_entry = git_status_entry(&repo, None, None);
+        let initial = cache_entry.snapshot();
         assert_eq!(
             initial.ahead_behind,
             Some(AheadBehind {
@@ -1323,7 +1269,7 @@ mod tests {
         );
         git_written_fixture(&repo, &["commit", "--allow-empty", "-m", "ahead"]);
 
-        let (updated, _) = git_status_snapshot_for_cwd(&repo, cache_entry.as_ref());
+        let updated = git_status_entry(&repo, Some(&cache_entry), None).snapshot();
 
         assert_eq!(updated.branch.as_deref(), Some("main"));
         assert_eq!(

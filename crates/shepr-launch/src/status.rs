@@ -48,38 +48,6 @@ pub enum RuntimeLifecycle {
     Stopping,
 }
 
-// The presence probe passes its remaining phase budget here; keep each API
-// request deadline explicit rather than adding a process-wide timeout override.
-pub(crate) fn read_runtime_status_at(
-    socket_path: &Path,
-    timeout: Duration,
-) -> io::Result<Option<RuntimeStatus>> {
-    // Absence is "no status"; a stat that fails otherwise (EACCES, ELOOP) is
-    // an error, not a missing server.
-    let present = socket_path.try_exists().map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!(
-                "could not check server socket {}: {error}",
-                socket_path.display()
-            ),
-        )
-    })?;
-    if !present {
-        return Ok(None);
-    }
-
-    // clock-io-ok: one deadline bounds the real connect, write and status read.
-    let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "status timeout is too large")
-    })?;
-    match read_runtime_status_until(socket_path, deadline) {
-        Ok(status) => Ok(Some(status)),
-        Err(error) if status_probe_has_no_answer(&error) => Ok(None),
-        Err(error) => Err(status_probe_io_error(error)),
-    }
-}
-
 fn status_probe_io_error(error: ApiClientDeadlineError) -> io::Error {
     match error {
         ApiClientDeadlineError::Connect(error)
@@ -91,48 +59,54 @@ fn status_probe_io_error(error: ApiClientDeadlineError) -> io::Error {
     }
 }
 
-/// Launch and conditional stop read the same identity and classify a lost
-/// status answer identically. A missing status answer does not prove absence;
-/// callers must still check whether the socket is live before launching.
-pub(crate) fn read_runtime_status_until(
-    socket_path: &Path,
-    deadline: Instant,
-) -> Result<RuntimeStatus, ApiClientDeadlineError> {
-    ApiClient::for_socket(socket_path)
-        .ping_until(deadline)
-        .map(RuntimeStatus::from)
+/// Only a failed connect can establish that nobody listens. Once connected,
+/// even a peer that drops every request may still own the listening socket.
+#[derive(Debug)]
+pub(crate) enum ProbeFailure {
+    NoListener,
+    PeerClosed,
+    TimedOut,
+    Busy,
+    Invalid(ApiClientDeadlineError),
 }
 
-/// A closed stream, missing listener, timed-out operation or busy refusal
-/// means the socket gave no status answer. Other decoded API failures are not
-/// evidence that a server went away.
-pub(crate) fn status_probe_has_no_answer(error: &ApiClientDeadlineError) -> bool {
-    match error {
-        ApiClientDeadlineError::Connect(error)
-        | ApiClientDeadlineError::Request(ApiClientError::Io(error)) => {
-            matches!(
-                shepr_platform::ipc::classify_stream_error(error.kind()),
-                shepr_platform::ipc::StreamFailure::PeerGone
-                    | shepr_platform::ipc::StreamFailure::NoListener
-                    | shepr_platform::ipc::StreamFailure::TimedOut
-            )
+impl From<ApiClientDeadlineError> for ProbeFailure {
+    fn from(error: ApiClientDeadlineError) -> Self {
+        use shepr_platform::ipc::{StreamFailure, classify_stream_error};
+
+        match &error {
+            ApiClientDeadlineError::Connect(source)
+            | ApiClientDeadlineError::Request(ApiClientError::Io(source)) => {
+                match classify_stream_error(source.kind()) {
+                    StreamFailure::NoListener
+                        if matches!(&error, ApiClientDeadlineError::Connect(_)) =>
+                    {
+                        Self::NoListener
+                    }
+                    StreamFailure::PeerGone | StreamFailure::NoListener => Self::PeerClosed,
+                    StreamFailure::TimedOut => Self::TimedOut,
+                    StreamFailure::Other => Self::Invalid(error),
+                }
+            }
+            ApiClientDeadlineError::Request(ApiClientError::EmptyResponse) => Self::PeerClosed,
+            ApiClientDeadlineError::Request(ApiClientError::ErrorResponse(response))
+                if response.error.code == ApiErrorCode::EndpointBusy =>
+            {
+                Self::Busy
+            }
+            ApiClientDeadlineError::Request(_) => Self::Invalid(error),
         }
-        ApiClientDeadlineError::Request(ApiClientError::EmptyResponse) => true,
-        ApiClientDeadlineError::Request(ApiClientError::ErrorResponse(response)) => {
-            response.error.code == ApiErrorCode::EndpointBusy
-        }
-        ApiClientDeadlineError::Request(
-            ApiClientError::Json(_) | ApiClientError::UnexpectedResult(_),
-        ) => false,
     }
 }
 
-pub(crate) fn status_probe_is_busy(error: &ApiClientDeadlineError) -> bool {
-    matches!(
-        error,
-        ApiClientDeadlineError::Request(ApiClientError::ErrorResponse(response))
-            if response.error.code == ApiErrorCode::EndpointBusy
-    )
+pub(crate) fn read_runtime_status_until(
+    socket_path: &Path,
+    deadline: Instant,
+) -> Result<RuntimeStatus, ProbeFailure> {
+    ApiClient::for_socket(socket_path)
+        .ping_until(deadline)
+        .map(RuntimeStatus::from)
+        .map_err(ProbeFailure::from)
 }
 
 /// Presence of the server socket and its readiness for TUI connections.
@@ -148,7 +122,7 @@ pub enum ServerPresence {
     Running(RuntimeStatus),
     /// Live, answering `stopping` (which wins over `starting`).
     Stopping(RuntimeStatus),
-    /// Live before and after a status request that got no answer.
+    /// Observed live, with no timely status or subsequent proof of absence.
     Unresponsive,
 }
 
@@ -157,12 +131,30 @@ pub enum ServerPresence {
 /// between the two reads as gone rather than unresponsive. A liveness probe
 /// that cannot decide is the error.
 pub fn read_server_presence_at(socket: &Path, timeout: Duration) -> io::Result<ServerPresence> {
-    // One deadline covers both liveness connects and the ping, so this
-    // presence probe stays within the phase budget its caller allocated.
+    // One deadline covers both liveness connects and the ping. Platform
+    // liveness takes a duration and can spend time inspecting the path
+    // before its connect starts, so check the result against our deadline.
     // clock-io-ok: the deadline bounds real socket connects and a request.
     let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "presence timeout is too large")
     })?;
+    let presence = read_server_presence_until(socket, deadline)?;
+    // clock-io-ok: a late ping cannot establish readiness for this request.
+    if Instant::now() >= deadline {
+        return match presence {
+            ServerPresence::Gone => Err(io::ErrorKind::TimedOut.into()),
+            _ => Ok(ServerPresence::Unresponsive),
+        };
+    }
+    Ok(presence)
+}
+
+/// Launch checks expiry after recording which daemon answered. A late
+/// identity still protects a published daemon from cancellation.
+pub(crate) fn read_server_presence_until(
+    socket: &Path,
+    deadline: Instant,
+) -> io::Result<ServerPresence> {
     let live = || {
         // clock-io-ok: each liveness connect gets what is left of the real budget.
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -179,17 +171,27 @@ pub fn read_server_presence_at(socket: &Path, timeout: Duration) -> io::Result<S
     if !live()? {
         return Ok(ServerPresence::Gone);
     }
-    // clock-io-ok: the status request gets what is left of the real budget.
-    let status = read_runtime_status_at(socket, deadline.saturating_duration_since(Instant::now()))
-        .map_err(|error| {
-            io::Error::new(
+    // The first liveness check already inspected the path. Keep the same
+    // deadline through the ping even when filesystem operations were slow.
+    let status = match read_runtime_status_until(socket, deadline) {
+        Ok(status) => Some(status),
+        Err(ProbeFailure::Invalid(error)) => {
+            let error = status_probe_io_error(error);
+            return Err(io::Error::new(
                 error.kind(),
                 format!(
                     "the shepr server at {} did not give a usable status answer: {error}",
                     socket.display()
                 ),
-            )
-        })?;
+            ));
+        }
+        Err(
+            ProbeFailure::NoListener
+            | ProbeFailure::PeerClosed
+            | ProbeFailure::Busy
+            | ProbeFailure::TimedOut,
+        ) => None,
+    };
     match status {
         Some(status) if status.lifecycle == RuntimeLifecycle::Stopping => {
             Ok(ServerPresence::Stopping(status))
@@ -198,10 +200,10 @@ pub fn read_server_presence_at(socket: &Path, timeout: Duration) -> io::Result<S
             Ok(ServerPresence::Starting(status))
         }
         Some(status) => Ok(ServerPresence::Running(status)),
-        // A ping that timed out has spent the budget, so this second connect
-        // may have none left. An absent socket still reads as gone without
-        // connecting; one whose connect cannot be made in time is taken for
-        // the live, silent server it was a moment ago.
+        // A ping timeout can consume the whole budget. Once it has, use
+        // the earlier evidence of a live, silent listener.
+        // clock-io-ok: do not start another liveness check after expiry.
+        None if Instant::now() >= deadline => Ok(ServerPresence::Unresponsive),
         None => match live() {
             Ok(false) => Ok(ServerPresence::Gone),
             Ok(true) => Ok(ServerPresence::Unresponsive),
@@ -332,31 +334,32 @@ mod tests {
 
     #[test]
     fn launch_and_stop_share_status_transport_failure_classification() {
+        use ProbeFailure::*;
+        for kind in [io::ErrorKind::ConnectionRefused, io::ErrorKind::NotFound] {
+            let connect = ApiClientDeadlineError::Connect(io::Error::from(kind));
+            let request = ApiClientDeadlineError::Request(ApiClientError::Io(kind.into()));
+            assert!(matches!(ProbeFailure::from(connect), NoListener));
+            assert!(matches!(ProbeFailure::from(request), PeerClosed));
+        }
         for kind in [
-            io::ErrorKind::ConnectionRefused,
-            io::ErrorKind::NotFound,
             io::ErrorKind::BrokenPipe,
             io::ErrorKind::ConnectionReset,
             io::ErrorKind::UnexpectedEof,
             io::ErrorKind::NotConnected,
-            io::ErrorKind::TimedOut,
-            io::ErrorKind::WouldBlock,
         ] {
-            assert!(status_probe_has_no_answer(
-                &ApiClientDeadlineError::Connect(io::Error::from(kind),)
-            ));
-            assert!(status_probe_has_no_answer(
-                &ApiClientDeadlineError::Request(ApiClientError::Io(io::Error::from(kind)),)
-            ));
+            let request = ApiClientDeadlineError::Request(ApiClientError::Io(kind.into()));
+            assert!(matches!(ProbeFailure::from(request), PeerClosed));
         }
-        assert!(!status_probe_has_no_answer(
-            &ApiClientDeadlineError::Connect(io::Error::from(io::ErrorKind::PermissionDenied),)
+        for kind in [io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock] {
+            let connect = ApiClientDeadlineError::Connect(kind.into());
+            assert!(matches!(ProbeFailure::from(connect), TimedOut));
+        }
+        let denied = ApiClientDeadlineError::Connect(io::ErrorKind::PermissionDenied.into());
+        assert!(matches!(ProbeFailure::from(denied), Invalid(_)));
+        let invalid = ApiClientDeadlineError::Request(ApiClientError::UnexpectedResult(
+            "invalid status result".into(),
         ));
-        assert!(!status_probe_has_no_answer(
-            &ApiClientDeadlineError::Request(ApiClientError::UnexpectedResult(
-                "invalid status result".into()
-            ),)
-        ));
+        assert!(matches!(ProbeFailure::from(invalid), Invalid(_)));
         let busy = ApiClientDeadlineError::Request(ApiClientError::ErrorResponse(
             shepr_api::schema::ErrorResponse {
                 id: None,
@@ -366,8 +369,7 @@ mod tests {
                 ),
             },
         ));
-        assert!(status_probe_has_no_answer(&busy));
-        assert!(status_probe_is_busy(&busy));
+        assert!(matches!(ProbeFailure::from(busy), Busy));
         let unavailable = ApiClientDeadlineError::Request(ApiClientError::ErrorResponse(
             shepr_api::schema::ErrorResponse {
                 id: None,
@@ -377,11 +379,11 @@ mod tests {
                 ),
             },
         ));
-        assert!(!status_probe_has_no_answer(&unavailable));
+        assert!(matches!(ProbeFailure::from(unavailable), Invalid(_)));
     }
 
     #[test]
-    fn stalled_server_reports_no_status_instead_of_an_error() {
+    fn a_stalled_status_request_reports_timeout() {
         let scratch = shepr_test_support::ScratchDir::new("status");
         let path = scratch.socket_root().join("stalled.sock");
         let listener =
@@ -398,19 +400,19 @@ mod tests {
                 .expect("the test releases the stalled connection");
         });
 
-        let status = read_runtime_status_at(&path, Duration::from_millis(100));
+        let status = read_runtime_status_until(&path, Instant::now() + Duration::from_millis(100));
         release_tx
             .send(())
             .expect("the stalled server is still holding the connection");
         server.join().expect("test precondition");
         assert!(
-            matches!(status, Ok(None)),
-            "a stalled server must read as no status: {status:?}"
+            matches!(status, Err(ProbeFailure::TimedOut)),
+            "a stalled server must time out: {status:?}"
         );
     }
 
     #[test]
-    fn server_that_closes_without_a_status_line_reports_no_status() {
+    fn an_empty_status_reply_reports_peer_closure() {
         let scratch = shepr_test_support::ScratchDir::new("status-empty-response");
         let path = scratch.socket_root().join("empty.sock");
         let listener =
@@ -425,11 +427,11 @@ mod tests {
             assert!(!line.is_empty(), "the client sent a status request");
         });
 
-        let status = read_runtime_status_at(&path, Duration::from_millis(100));
+        let status = read_runtime_status_until(&path, Instant::now() + Duration::from_millis(100));
         server.join().expect("test precondition");
         assert!(
-            matches!(status, Ok(None)),
-            "a close without a response must read as no status: {status:?}"
+            matches!(status, Err(ProbeFailure::PeerClosed)),
+            "an empty response must identify a closed peer: {status:?}"
         );
     }
 }

@@ -1,6 +1,6 @@
 //! When Git status refreshes run, and what they are asked about. The
 //! `shepr-git` worker owns the refresh and its cache; this side picks each
-//! workspace's resolved cwd and known checkout key, and the completion event
+//! workspace's resolved cwd and known grouping key, and the completion event
 //! is matched back to workspaces in `events.rs`.
 
 use std::time::Instant;
@@ -222,7 +222,7 @@ impl App {
     }
 
     /// One target per workspace: its resolved cwd and, unless repositories
-    /// are being rediscovered, the checkout key its admitted identity holds
+    /// are being rediscovered, the grouping key its admitted identity holds
     /// for that cwd.
     fn workspace_git_refresh_targets(
         &self,
@@ -682,9 +682,10 @@ mod tests {
                         .map(|target| shepr_git::RefreshedStatus {
                             owner: target.owner,
                             status: GitStatus {
-                                key: GitStatusKey::Outside(target.cwd.clone()),
+                                key: GitStatusKey::Cwd(target.cwd.clone()),
                                 cwd: target.cwd,
-                                branch: GitBranch::Named(format!("call-{call}")),
+                                branch: GitBranch::named(&format!("call-{call}"))
+                                    .expect("valid branch"),
                                 ahead_behind: None,
                             },
                         })
@@ -728,7 +729,7 @@ mod tests {
         assert_eq!(owners(&outcome), [live_id]);
         assert_eq!(
             outcome.statuses[0].status.branch,
-            GitBranch::Named("call-1".into())
+            GitBranch::named("call-1").expect("valid branch")
         );
         app.handle_internal_event(AppEvent::GitStatusRefreshed { outcome });
         assert!(!app.git_refresh.is_in_flight());
@@ -747,7 +748,7 @@ mod tests {
                 outcome
                     .statuses
                     .iter()
-                    .all(|status| status.status.branch != GitBranch::Named("call-0".into())),
+                    .all(|status| status.status.branch.as_deref() != Some("call-0")),
                 "an abandoned refresh was published"
             );
             let refreshed_owners = owners(&outcome);
@@ -844,7 +845,8 @@ mod tests {
                             status: shepr_git::GitStatus {
                                 cwd: resolved_identity_cwd.clone(),
                                 key: shepr_git::GitStatusKey::Checkout(resolved_identity_cwd),
-                                branch: shepr_git::GitBranch::Named("render-dirty-test".into()),
+                                branch: shepr_git::GitBranch::named("render-dirty-test")
+                                    .expect("valid branch"),
                                 ahead_behind: Some(shepr_git::AheadBehind {
                                     ahead: 1,
                                     behind: 0,

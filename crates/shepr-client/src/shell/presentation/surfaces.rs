@@ -221,9 +221,8 @@ impl PaneSurfaces {
             _ => Self::Empty,
         };
     }
-    /// The one validation per patch from connection `generation`, against
-    /// `baseline()`. Changes nothing. A patch from another connection than the
-    /// baseline's has no baseline to follow.
+    /// Check the connection generation and the shell's own baseline before
+    /// presentation acts on the listed panes. The decoder checked its own copy.
     pub(super) fn validate(
         &self,
         patch: &PaneSurfacePatch,
@@ -238,9 +237,9 @@ impl PaneSurfaces {
             .admits(patch)
             .map_err(patch_rejection)
     }
-    /// Applies a patch `validate` accepted against this unchanged baseline, without
-    /// repeating the row and pane checks. `Passed` makes the one grid copy here: the
-    /// patched copy becomes the baseline and the passed pair stays held.
+    /// The shared apply function rechecks the patch against the grid it writes.
+    /// In `Passed`, the patched copy becomes the baseline and the original
+    /// stays with the held pair.
     pub(super) fn apply_validated(
         &mut self,
         patch: &PaneSurfacePatch,

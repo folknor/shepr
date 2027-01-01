@@ -1,4 +1,4 @@
-//! Validated Git names, constructed and read only inside this crate.
+//! Validated Git names, with private representations.
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Oid(String);
@@ -48,10 +48,10 @@ impl FullRefName {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct BranchName(String);
+pub struct BranchName(String);
 
 impl BranchName {
-    pub(crate) fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> &str {
         &self.0
     }
 

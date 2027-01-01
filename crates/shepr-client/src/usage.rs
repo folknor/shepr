@@ -3,7 +3,9 @@
 mod master;
 mod summary;
 pub use master::{Limit, limit, master_accounts};
-use shepr_protocol::usage::{CodexReset, Health, Provider, Reading, Scope, Window};
+use shepr_protocol::usage::{
+    Announcement, CodexReset, Health, Provider, Reading, ResetCheck, ResetTime, Scope, Window,
+};
 pub use summary::{Figure, Report, Standing, explanation, login_problem, report};
 
 pub const CODEX_RESETS_URL: &str = "https://codex-resets.com";
@@ -17,6 +19,22 @@ pub(crate) fn countdown(minutes: u64) -> String {
     }
 }
 
+/// Prefer the first announcement across connected hosts. Otherwise a
+/// successful empty check settles the question, then a failure takes
+/// precedence over a host still waiting for its first result.
+pub(crate) fn fleet_reset(reports: impl Iterator<Item = CodexReset>) -> Option<CodexReset> {
+    reports.min_by_key(|report| match (report.announcement, report.check) {
+        (Some(_), _) => 0,
+        (None, ResetCheck::Checked) => 1,
+        (None, ResetCheck::Failed) => 2,
+        (None, ResetCheck::Pending) => 3,
+    })
+}
+
+pub fn reset_visible(report: CodexReset) -> bool {
+    report.announcement.is_some() || report.check != ResetCheck::Checked
+}
+
 /// The provider's rolling limits and this public announcement have
 /// independent clocks. A banked reset grants a credit.
 pub fn reset_notice(reset: CodexReset) -> (&'static str, String) {
@@ -25,20 +43,36 @@ pub fn reset_notice(reset: CodexReset) -> (&'static str, String) {
 
 /// A terminal has one row for both parts and already identifies Codex by the link.
 pub(crate) fn reset_text(reset: CodexReset, width: Option<u16>) -> (&'static str, String) {
-    let title = if reset.banked {
+    let (banked, time) = match reset.announcement {
+        Some(Announcement::Banked(time)) => (true, time),
+        Some(Announcement::Regular(time)) => (false, time),
+        None => {
+            let (status, terminal) = match reset.check {
+                ResetCheck::Failed => ("Check failed", "Reset check failed"),
+                ResetCheck::Pending => ("Checking", "Checking resets"),
+                ResetCheck::Checked => ("None announced", "No reset announced"),
+            };
+            return if width.is_some() {
+                ("", terminal.into())
+            } else {
+                ("Codex reset", status.into())
+            };
+        }
+    };
+    let title = if banked {
         "Codex banked reset"
     } else {
         "Codex reset"
     };
-    let when: String = match reset.minutes {
-        None => "Time pending".into(),
-        Some(0) => "Still pending".into(),
-        Some(m) => format!("in {}", countdown(m)),
+    let when: String = match time {
+        ResetTime::Unspecified => "Time pending".into(),
+        ResetTime::Elapsed => "Still pending".into(),
+        ResetTime::In(m) => format!("in {}", countdown(m.get())),
     };
     let Some(width) = width else {
         return (title, when);
     };
-    let kind = if reset.banked {
+    let kind = if banked {
         "Banked reset"
     } else {
         "Reset"
@@ -47,7 +81,7 @@ pub(crate) fn reset_text(reset: CodexReset, width: Option<u16>) -> (&'static str
     if full.len() <= usize::from(width) {
         return ("", full);
     }
-    let short = if reset.banked { "Banked" } else { "Reset" };
+    let short = if banked { "Banked" } else { "Reset" };
     let compact = when.trim_start_matches("Still ").to_ascii_lowercase();
     ("", format!("{short} {compact}"))
 }
@@ -67,10 +101,10 @@ pub struct Account {
 
 impl crate::WindowSession {
     pub fn codex_reset(&self) -> Option<CodexReset> {
-        self.endpoints().find_map(|e| {
+        fleet_reset(self.endpoints().filter_map(|e| {
             e.target?;
             e.snapshot?.codex_reset
-        })
+        }))
     }
 
     /// Current subscription limits across all connected machines.
@@ -249,6 +283,33 @@ mod tests {
     }
 
     #[test]
+    fn announcements_win_in_either_host_order() {
+        let empty = |check| CodexReset { check, announcement: None };
+        let failed = empty(ResetCheck::Failed);
+        let pending = empty(ResetCheck::Pending);
+        let clear = empty(ResetCheck::Checked);
+        let announced = CodexReset {
+            announcement: Some(Announcement::Regular(ResetTime::Unspecified)),
+            ..clear
+        };
+        for other in [pending, failed, clear] {
+            for reports in [[other, announced], [announced, other]] {
+                assert_eq!(fleet_reset(reports.into_iter()), Some(announced));
+            }
+        }
+        let banked = CodexReset {
+            announcement: Some(Announcement::Banked(ResetTime::Elapsed)),
+            ..clear
+        };
+        assert_eq!(fleet_reset([banked, announced].into_iter()), Some(banked));
+        assert_eq!(fleet_reset([pending, failed].into_iter()), Some(failed));
+        assert_eq!(fleet_reset([clear, failed].into_iter()), Some(clear));
+        assert!(!reset_visible(clear));
+        assert_eq!(reset_notice(pending).1, "Checking");
+        assert_eq!(reset_notice(failed).1, "Check failed");
+    }
+
+    #[test]
     fn codex_reset_never_claims_a_refill_when_the_countdown_ends() {
         for (minutes, expected) in [
             (Some(1620), "in 1d 3h"),
@@ -258,8 +319,11 @@ mod tests {
             (None, "Time pending"),
         ] {
             let (title, when) = reset_notice(CodexReset {
-                banked: false,
-                minutes,
+                check: ResetCheck::Checked,
+                announcement: Some(Announcement::Regular(match minutes {
+                    None => ResetTime::Unspecified,
+                    Some(m) => std::num::NonZeroU64::new(m).map_or(ResetTime::Elapsed, ResetTime::In),
+                })),
             });
             assert_eq!(title, "Codex reset");
             assert_eq!(when, expected);

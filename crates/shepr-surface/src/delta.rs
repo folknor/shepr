@@ -7,8 +7,8 @@ use shepr_protocol::{
     PaneSurfacePatchRow, ServerMessage,
 };
 
-use crate::decode::Baseline;
 use crate::patch::PatchSpanCollector;
+use crate::transition::Baseline;
 
 #[derive(Debug)]
 pub enum SurfaceDeltaError {

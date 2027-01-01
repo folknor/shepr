@@ -564,7 +564,7 @@ impl Desktop {
                     v.names.words = words;
                     p.go(Page::Names);
                 }
-                v.listener.saved("names.json", v.names.save());
+                v.names.save(&self.settings.writer);
                 return;
             }
             Item::Listen => {
@@ -573,7 +573,7 @@ impl Desktop {
                     return;
                 }
                 self.configure(c, true, cx);
-                self.voice.listener.remember(true);
+                self.voice.listener.remember(true, &self.settings.writer);
                 return;
             }
             Item::Try => {
@@ -656,7 +656,7 @@ impl Desktop {
             self.configure(c, true, cx);
         } else {
             let previous = std::mem::replace(&mut self.voice.choices, c);
-            self.voice.save_choices(&previous);
+            self.voice.save_choices(previous, &self.settings.writer);
         }
     }
 
@@ -1226,7 +1226,8 @@ mod tests {
 
     #[test]
     fn unavailable_listener_needs_a_detail_line_only_while_enabled() {
-        let mut voice = Dictation::new(&mut Vec::new());
+        let _env = shepr_test_support::IsolatedEnv::new();
+        let mut voice = Dictation::test_new();
         voice.listener.error = "No microphone".into();
         voice.listener.enabled = true;
         assert_eq!(voice.listen_error(), Some("No microphone"));

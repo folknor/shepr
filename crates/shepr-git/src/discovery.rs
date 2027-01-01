@@ -26,22 +26,6 @@ struct LocatedGitDir {
     from_gitfile: bool,
 }
 
-/// Status callers keep their `Option` plus accumulated-error boundary;
-/// this adapter delegates repository classification to the shared discovery.
-pub(super) fn git_worktree_info_with_errors(
-    cwd: &Path,
-    errors: &mut Vec<GitReadError>,
-) -> Option<GitWorktreeInfo> {
-    match discover(cwd) {
-        Discovery::Checkout(info) => Some(info),
-        Discovery::Outside => None,
-        Discovery::Unreadable(error) => {
-            errors.push(error);
-            None
-        }
-    }
-}
-
 pub(super) fn discover(cwd: &Path) -> Discovery {
     discover_below(cwd, &GitCeilings::from_env())
 }
@@ -560,21 +544,35 @@ pub(super) fn git_trimmed_stdout(
 /// Runs one Git probe through the runner, typing its failure for the
 /// status refresh.
 pub(super) fn run_git_output(cwd: &Path, args: &[&str]) -> Result<Output, GitReadError> {
+    super::run_git(cwd, args).map_err(|error| command_error(cwd, args, error))
+}
+
+pub(super) fn command_error(
+    cwd: &Path,
+    args: &[&str],
+    error: super::GitCommandError,
+) -> GitReadError {
     use super::GitCommandError;
-    super::run_git(cwd, args).map_err(|error| match error {
+    let cwd = cwd.to_path_buf();
+    match error {
+        GitCommandError::Capacity => GitReadError::Capacity { cwd },
+        GitCommandError::OutputLimit => GitReadError::OutputLimit {
+            cwd,
+            arguments: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        },
         GitCommandError::Spawn(error) => GitReadError::Spawn {
-            cwd: cwd.to_path_buf(),
+            cwd,
             reason: super::GitIoError::from(&error),
         },
         GitCommandError::TimedOut => GitReadError::TimedOut {
-            cwd: cwd.to_path_buf(),
+            cwd,
             arguments: args.iter().map(|arg| (*arg).to_owned()).collect(),
         },
         GitCommandError::Process(error) => GitReadError::Process {
-            cwd: cwd.to_path_buf(),
+            cwd,
             reason: super::GitIoError::from(&error),
         },
-    })
+    }
 }
 
 pub(super) fn command_failed(cwd: &Path, args: &[&str], output: &Output) -> GitReadError {
@@ -820,7 +818,10 @@ pub(super) fn read_ref_oid_for_full_ref(
 
 #[cfg(test)]
 pub(crate) fn git_worktree_info(cwd: &Path) -> Option<GitWorktreeInfo> {
-    git_worktree_info_with_errors(cwd, &mut Vec::new())
+    match discover(cwd) {
+        Discovery::Checkout(info) => Some(info),
+        Discovery::Outside | Discovery::Unreadable(_) => None,
+    }
 }
 
 #[cfg(test)]

@@ -30,8 +30,11 @@ static GIT_CHILDREN: ChildBudget = ChildBudget::new("git", GIT_CHILD_BUDGET);
 /// Why a Git probe produced no output to interpret.
 #[derive(Debug)]
 pub enum GitCommandError {
-    /// The Git executable could not be started, or Git's child budget is
-    /// spent on probes that are still stuck.
+    /// All Git child slots are occupied.
+    Capacity,
+    /// A stream exceeded its capture budget.
+    OutputLimit,
+    /// The Git executable could not be started.
     Spawn(io::Error),
     /// The Git probe did not finish before the deadline.
     TimedOut,
@@ -42,6 +45,8 @@ pub enum GitCommandError {
 impl std::fmt::Display for GitCommandError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Capacity => formatter.write_str("git probe budget exhausted"),
+            Self::OutputLimit => formatter.write_str("git output exceeds the per-stream byte limit"),
             Self::Spawn(error) => write!(formatter, "could not start git: {error}"),
             Self::TimedOut => write!(formatter, "git timed out"),
             Self::Process(error) => write!(formatter, "git process failed: {error}"),
@@ -136,18 +141,8 @@ fn run_git_with_program_and_clock(
     let status = match report.end {
         ChildEnd::Exited(status) => status,
         ChildEnd::TimedOut => return Err(GitCommandError::TimedOut),
-        ChildEnd::Overflowed => {
-            return Err(GitCommandError::Process(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "git output exceeds the per-stream byte limit",
-            )));
-        }
-        ChildEnd::Exhausted => {
-            return Err(GitCommandError::Spawn(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "every git probe slot is held by a probe that is still stuck",
-            )));
-        }
+        ChildEnd::Overflowed => return Err(GitCommandError::OutputLimit),
+        ChildEnd::Exhausted => return Err(GitCommandError::Capacity),
         ChildEnd::Spawn(error) => return Err(GitCommandError::Spawn(error)),
         ChildEnd::Supervision(error) => return Err(GitCommandError::Process(error)),
     };
@@ -170,7 +165,10 @@ fn complete_stream(
     if let Some(kind) = report.error {
         return Err(GitCommandError::Process(io::Error::from(kind)));
     }
-    if report.overflowed || !report.eof {
+    if report.overflowed {
+        return Err(GitCommandError::OutputLimit);
+    }
+    if !report.eof {
         return Err(GitCommandError::Process(io::Error::new(
             io::ErrorKind::InvalidData,
             "git output was not read to its end",
@@ -248,10 +246,7 @@ mod tests {
             &[],
             Duration::from_secs(30),
         );
-        assert!(matches!(
-            result,
-            Err(GitCommandError::Process(error)) if error.kind() == io::ErrorKind::InvalidData
-        ));
+        assert!(matches!(result, Err(GitCommandError::OutputLimit)));
     }
 
     #[test]

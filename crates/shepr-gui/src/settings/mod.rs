@@ -5,18 +5,12 @@ mod panel;
 use crate::{
     Desktop,
     limits::{SCALE, SCALE_DEFAULT, SCALE_STEP},
+    preferences::{Key, Problems, Role, Store, Writer},
     terminal::FAMILY,
-    voice::preferences,
 };
 use gpui::{App, Context, Pixels, SharedString, TextSystem, font, px};
 use shepr_layout::Style;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Role {
-    Title,
-    Body,
-    Terminal,
-}
 use Role::{Body, Terminal, Title};
 
 impl Role {
@@ -27,7 +21,7 @@ impl Role {
             Terminal => "Terminal",
         }
     }
-    /// What the page calls it. [`Self::name`] also names its files.
+    /// What the page calls it.
     fn label(self) -> &'static str {
         match self {
             Title => "Titles",
@@ -49,13 +43,6 @@ impl Role {
             Terminal => 9..=36,
         }
     }
-    fn file(self, size: bool) -> String {
-        format!(
-            "{}-{}",
-            self.name().to_lowercase(),
-            if size { "size" } else { "font" }
-        )
-    }
 }
 
 fn parse_scale(bytes: &[u8]) -> Option<u16> {
@@ -66,14 +53,46 @@ fn parse_scale(bytes: &[u8]) -> Option<u16> {
         .filter(|n| SCALE.contains(n))
 }
 
-fn load_scale(problems: &mut Vec<String>) -> u16 {
-    preferences::read("scale", parse_scale, problems).unwrap_or(SCALE_DEFAULT)
+pub(crate) struct Initial {
+    faces: [(Role, Option<String>, u16); 3],
+    scale: u16,
+    vector: bool,
+    pub meters: bool,
+    pub builds: bool,
 }
 
-/// The remembered scale as a window zoom, for opening the window. The settings read it
-/// again and report a damaged file.
-pub(crate) fn opening_zoom() -> f32 {
-    f32::from(load_scale(&mut Vec::new())) / 100.
+impl Initial {
+    pub fn read(store: &mut Store) -> Self {
+        let faces = [Title, Body, Terminal].map(|role| {
+            let requested = store.read(Key::Font(role), |bytes| {
+                let name = std::str::from_utf8(bytes).ok()?;
+                (!name.trim().is_empty() && !name.contains(char::is_control))
+                    .then(|| name.to_owned())
+            });
+            let size = store.read(Key::Size(role), |b| parse_size(role, b))
+                .unwrap_or_else(|| role.default_size());
+            (role, requested, size)
+        });
+        let scale = store.read(Key::Scale, parse_scale).unwrap_or(SCALE_DEFAULT);
+        let mut flag = |key| {
+            store.read(key, |b| match b {
+                b"true" => Some(true),
+                b"false" => Some(false),
+                _ => None,
+            }).unwrap_or_default()
+        };
+        Self {
+            faces,
+            scale,
+            vector: flag(Key::Vector),
+            meters: flag(Key::Meters),
+            builds: flag(Key::Builds),
+        }
+    }
+
+    pub fn zoom(&self) -> f32 {
+        f32::from(self.scale) / 100.
+    }
 }
 
 pub(crate) struct Face {
@@ -115,25 +134,20 @@ fn interface(names: &[String]) -> String {
 }
 
 impl Face {
-    fn load(role: Role, names: &[String], cx: &App, problems: &mut Vec<String>) -> Self {
-        let requested = preferences::read(
-            &role.file(false),
-            |b| {
-                let name = std::str::from_utf8(b).ok()?;
-                (!name.trim().is_empty() && !name.contains(char::is_control))
-                    .then(|| name.to_owned())
-            },
-            problems,
-        )
-        .unwrap_or_else(|| {
+    fn resolve(
+        role: Role,
+        names: &[String],
+        cx: &App,
+        requested: Option<String>,
+        size: u16,
+    ) -> Self {
+        let requested = requested.unwrap_or_else(|| {
             if role == Terminal {
                 FAMILY.into()
             } else {
                 interface(names)
             }
         });
-        let size = preferences::read(&role.file(true), |b| parse_size(role, b), problems)
-            .unwrap_or_else(|| role.default_size());
         let family = if names.contains(&requested)
             && (role != Terminal || fixed(cx.text_system(), &requested))
         {
@@ -152,7 +166,8 @@ impl Face {
 pub(crate) struct Settings {
     pub open: bool,
     vector: bool,
-    pub problems: Vec<String>,
+    problems: Problems,
+    pub writer: Writer,
     scale: u16,
     faces: [Face; 3],
     /// The default of everything but the terminal.
@@ -171,22 +186,24 @@ pub(crate) struct Settings {
 }
 
 impl Settings {
-    pub(crate) fn load(cx: &App) -> Self {
+    pub(crate) fn load(cx: &App, initial: Initial, writer: Writer, problems: Problems) -> Self {
         let mut names = cx.text_system().all_font_names();
         names.retain(|n| n != "shepr Emoji Set" && n != FAMILY);
         names.insert(0, FAMILY.into());
-        let mut problems = Vec::new();
-        let faces = [Title, Body, Terminal].map(|r| Face::load(r, &names, cx, &mut problems));
-        let mut settings = Self::new(names, faces, problems);
-        settings.vector = settings.flag("vector-text");
-        settings.scale = load_scale(&mut settings.problems);
+        let faces = initial.faces.map(|(role, requested, size)| {
+            Face::resolve(role, &names, cx, requested, size)
+        });
+        let mut settings = Self::new(names, faces, writer, problems);
+        settings.vector = initial.vector;
+        settings.scale = initial.scale;
         settings
     }
-    fn new(names: Vec<String>, faces: [Face; 3], problems: Vec<String>) -> Self {
+    fn new(names: Vec<String>, faces: [Face; 3], writer: Writer, problems: Problems) -> Self {
         Self {
             open: false,
             vector: false,
             problems,
+            writer,
             scale: SCALE_DEFAULT,
             faces,
             interface: interface(&names),
@@ -202,24 +219,22 @@ impl Settings {
             page_scroll: Default::default(),
         }
     }
-    pub(super) fn flag(&mut self, key: &str) -> bool {
-        preferences::read(
-            key,
-            |b| match b {
-                b"true" => Some(true),
-                b"false" => Some(false),
-                _ => None,
-            },
-            &mut self.problems,
-        )
-        .unwrap_or_default()
+    // The meters and build panels still pass their command names. Only
+    // these two names can reach the store through this entry point.
+    pub(super) fn save_flag(&self, name: &str, value: bool) {
+        let key = [Key::Meters, Key::Builds].into_iter()
+            .find(|key| key.name() == name)
+            .expect("known window flag");
+        self.writer.save(key, value.to_string());
     }
-    pub(super) fn save_flag(&mut self, key: &str, value: bool) {
-        self.problems.retain(|e| !e.contains(key));
-        if let Err(e) = preferences::write(key, value.to_string().as_bytes()) {
-            self.problems.push(format!("Cannot save {key}: {e}"));
+
+    pub(super) fn saved(&mut self, key: Key, result: std::io::Result<()>) {
+        self.problems.retain(|(k, _)| *k != key);
+        if let Err(error) = result {
+            self.problems.push((key, format!("Cannot save {}: {error}", key.name())));
         }
     }
+
     pub(super) fn apply_text(&self, cx: &mut App) {
         cx.set_glyph_rendering(if self.vector {
             gpui::GlyphRendering::Vector
@@ -299,17 +314,14 @@ impl Desktop {
         let s = &mut self.settings;
         s.vector = !s.vector;
         s.apply_text(cx);
-        s.save_flag("vector-text", s.vector);
+        s.writer.save(Key::Vector, s.vector.to_string());
         cx.notify();
     }
     fn set_scale(&mut self, value: u16, window: &mut gpui::Window, cx: &mut Context<'_, Self>) {
         let s = &mut self.settings;
         s.scale = value.clamp(*SCALE.start(), *SCALE.end());
         s.active = None;
-        s.problems.retain(|e| !e.contains("scale"));
-        if let Err(e) = preferences::write("scale", s.scale.to_string().as_bytes()) {
-            s.problems.push(format!("Cannot save scale: {e}"));
-        }
+        s.writer.save(Key::Scale, s.scale.to_string());
         window.set_zoom(f32::from(s.scale) / 100., cx);
         // As after a resize, the active tab can be scrolled out of view.
         self.strip = Default::default();
@@ -322,21 +334,14 @@ impl Desktop {
             Change::Family(name) => {
                 face.family = name.clone().into();
                 face.requested = name.clone();
-                (role.file(false), name)
+                (Key::Font(role), name)
             }
             Change::Size(value) => {
                 face.size = value.clamp(*role.range().start(), *role.range().end());
-                (role.file(true), face.size.to_string())
+                (Key::Size(role), face.size.to_string())
             }
         };
-        self.settings
-            .problems
-            .retain(|error| !error.contains(&file));
-        if let Err(e) = preferences::write(&file, data.as_bytes()) {
-            self.settings
-                .problems
-                .push(format!("Cannot save {file}: {e}"));
-        }
+        self.settings.writer.save(file, data);
         self.settings.active = Some(role);
         self.settings.picker = None;
         self.settings.apply(&mut self.layout.style);
@@ -382,6 +387,7 @@ impl Settings {
                 family: FAMILY.into(),
                 size: r.default_size(),
             }),
+            Writer::disconnected(),
             vec![],
         )
     }
@@ -390,6 +396,31 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_values_and_reports_stay_with_their_keys() -> std::io::Result<()> {
+        let scratch = shepr_test_support::ScratchDir::new("settings");
+        let mut store = Store::new(scratch.path().to_owned());
+        store.write(Key::Scale, b"101")?;
+        store.write(Key::Size(Body), b"0")?;
+        store.write(Key::Size(Title), b"20")?;
+        store.write(Key::Meters, b"yes")?;
+        let initial = Initial::read(&mut store);
+        assert_eq!(initial.scale, 101);
+        assert_eq!(initial.faces[Body as usize].2, Body.default_size());
+        assert_eq!(initial.faces[Title as usize].2, 20);
+        assert!(!initial.meters);
+        let mut s = Settings::test_new();
+        s.problems = store.problems;
+        assert_eq!(s.problems.len(), 2);
+        s.problems.push((Key::Names, "Ignored the saved trigger scale".into()));
+        s.saved(Key::Scale, Ok(()));
+        s.saved(Key::Meters, Ok(()));
+        assert_eq!(s.problems.len(), 2);
+        assert_eq!(s.problems[0].0, Key::Size(Body));
+        assert_eq!(s.problems[1].0, Key::Names);
+        Ok(())
+    }
+
     #[test]
     fn chrome_respects_each_override_independently() {
         let mut s = Settings::test_new();

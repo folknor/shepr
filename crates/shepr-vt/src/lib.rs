@@ -11,8 +11,7 @@
 //! * a `Handler` wrapper the parser drives in place of `Term` (`handler.rs`):
 //!   it caps the kitty keyboard-mode stack before alacritty's broken overflow
 //!   branch can panic, models modes 9/1016/2031/2048 and modifyOtherKeys,
-//!   and gives the halfwidth voiced marks U+FF9E/U+FF9F (zero-width to
-//!   unicode-width, and so to alacritty) a column of their own;
+//!   and bounds the number of zero-width marks stored per cell;
 //! * a byte scanner for sequences vte never hands to a `Handler` at all
 //!   (OSC 7 / 9;9 / 1337 CurrentDir, OSC 9;4 progress, CSI ? 996 n, CSI 16 t,
 //!   XTGETTCAP, CSI ? 3 J, and the modifyOtherKeys spellings vte drops;
@@ -54,10 +53,7 @@ use cell::{cell_text, cell_wide};
 // client can share it without linking the emulator; it is re-exported here so
 // emulator users name one crate.
 pub use shepr_term::mouse::PanePixelMouse;
-pub use shepr_term::width::{
-    is_halfwidth_katakana_voiced_grapheme, is_halfwidth_katakana_voiced_mark,
-    unicode_codepoint_width, unicode_display_units, unicode_text_width,
-};
+pub use shepr_term::width::{unicode_codepoint_width, unicode_display_units, unicode_text_width};
 pub use shepr_term::{
     AbsRow, ColorQueryTarget, ColorScheme, DecMode, DefaultColor, FocusEvent, KittyKeyboardFlags,
     ModifyOtherKeysLevel, MouseEncoding, MouseProtocol, MouseProtocolMode, Point, RgbColor,
@@ -315,7 +311,7 @@ impl Terminal {
     /// and collected with [`Terminal::take_effects`].
     ///
     /// Everything vte dispatches to a `Handler` (including the adapter's own
-    /// modes, RIS, DECRQM and the voiced-mark printing in `handler.rs`) is
+    /// modes, RIS and DECRQM in `handler.rs`) is
     /// applied in byte order, and inside a synchronized update (mode 2026) only
     /// when vte replays the buffered frame. Scanner events with a spelling vte
     /// dispatches are fed back through the parser at their byte offset too.

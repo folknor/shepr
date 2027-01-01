@@ -8,6 +8,19 @@ use std::fs;
 use std::thread;
 
 #[test]
+fn drive_wait_must_fit_both_the_duration_and_the_clock() {
+    let start = Instant::now();
+    for wait in [Duration::MAX, Duration::from_secs(u64::MAX / 2)] {
+        let error = drive_deadline(start, wait).expect_err("unrepresentable deadline");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+    assert_eq!(
+        drive_deadline(start, Duration::ZERO).expect("round trip"),
+        start + SSH_COMMAND_TIMEOUT
+    );
+}
+
+#[test]
 fn ssh_check_command_quotes_remote_target() {
     let target = SshTarget::parse("host name").expect("test precondition");
     assert_eq!(ssh_check_command(&target), "ssh 'host name'");

@@ -15,6 +15,10 @@ Tap a result to inspect the report. A launch attempt or queue entry
 alone does not confirm delivery. Check the receipt for the submission.
 See `shepr man drive` for the meaning of the results.
 
+Ask Master to open an agent pane to switch to Fleet after the live
+agent check. Only the page that sent the order can follow it. Reloading
+or leaving chat cancels the switch.
+
 Review the destination and task before tapping Approve or Deny. Scroll
 to the end of a long proposal. Interrupt applies to the displayed turn.
 Decisions and session choices made in another window can make yours
@@ -83,8 +87,9 @@ for a Claude reply. Each reply figure ages and expires independently.
 
 An upcoming reset announced on [Codex Resets](https://codex-resets.com)
 appears above the accounts with a countdown when a time is available.
-Speilegg checks the feed for all clients. The notice disappears when
-the feed clears the announcement, a check fails or speilegg disconnects.
+Speilegg checks the feed for all clients. The row says "Checking" until the
+first result and "Check failed" after a failure. It disappears when
+the feed clears the announcement or speilegg disconnects.
 Forecasts and completed resets stay hidden. The notice never changes
 an account's reported limits.
 

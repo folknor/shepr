@@ -367,30 +367,13 @@ impl ClientShellState {
         &mut self,
         target: LocationTarget,
     ) -> Vec<ClientShellAction> {
-        let workspace_id = match &target {
-            LocationTarget::Workspace(workspace_id) => Some(*workspace_id),
-            LocationTarget::Pane(_) | LocationTarget::Machine => None,
-        };
-        let command = match target {
-            // Picking a workspace by location (a sidebar row, a navigator
-            // row) shows its whole layout, unzoomed.
-            LocationTarget::Workspace(workspace_id) => {
-                EndpointCommand::WorkspaceShow(shepr_protocol::command::WorkspaceTarget {
-                    workspace_id,
-                })
-            }
-            // Picking a pane by location (an agent, a navigator row) shows
-            // it filling its workspace.
-            LocationTarget::Pane(pane_id) => {
-                EndpointCommand::PaneShow(shepr_protocol::command::PaneTarget { pane_id })
-            }
-            // The endpoint itself has no navigation to carry out.
-            LocationTarget::Machine => return Vec::new(),
+        let Some(command) = target.show_command() else {
+            return Vec::new();
         };
         let mut outcome = ClientShellInput::default();
         let highlight = self.ledger.ticket();
         let submitted = self.submit(command, Work::Focus { highlight }, &mut outcome);
-        if let (Some(workspace_id), Submitted::Opened) = (workspace_id, submitted)
+        if let (LocationTarget::Workspace(workspace_id), Submitted::Opened) = (target, submitted)
             && let Some(target) = self.navigation_target(self.endpoints.presented(), &workspace_id)
         {
             self.keep_workspace_highlight_until_snapshot(target, highlight, self.now);

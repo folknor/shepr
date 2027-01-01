@@ -513,7 +513,7 @@ mod tests {
         let (tx, _rx) = watch::channel(Display::default());
         let mut answer = ask(&tx, "SSH", String::new(), Kind::Secret);
         let prompt = tx.borrow().dialog.clone().expect("prompt");
-        let mut voice = crate::voice::Dictation::new(&mut Vec::new());
+        let mut voice = crate::voice::Dictation::test_new();
         let live = [voice.test_wake(), voice.test_wake()];
         assert_eq!(prompt.key_with("a", false, &mut voice), None);
         // The repeat of an Escape pressed before the prompt appeared.

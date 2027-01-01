@@ -5,12 +5,20 @@ use std::path::Path;
 
 /// Whether `access(2)` permits the current process to execute `path`.
 pub fn has_execute_access(path: &Path) -> bool {
-    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
+    check_execute_access(path).is_ok()
+}
+
+/// Preserve the OS error for installation diagnostics. Search callers that
+/// only need a yes or no use `has_execute_access`.
+pub fn check_execute_access(path: &Path) -> io::Result<()> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
     // SAFETY: `path` is a live NUL-terminated CString for the duration of
     // access(2), which reads but does not retain its pointer.
-    unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
+    if unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// How one candidate path for a program looks to this process.

@@ -23,12 +23,12 @@ pub(super) struct Pending {
     answer: Option<ResultData>,
 }
 impl Names {
-    pub(super) fn load(problems: &mut Vec<String>) -> Self {
+    pub(super) fn load(store: &mut Store) -> Self {
         // One bad row must not cost the owner the rest of the list. Name it,
         // since the next save writes the list without it.
         let mut ignored = Vec::new();
-        let (enabled, words) = preferences::read(
-            "names.json",
+        let (enabled, words) = store.read(
+            Key::Names,
             |b| {
                 let (enabled, rows): (bool, Vec<serde_json::Value>) =
                     serde_json::from_slice(b).ok()?;
@@ -50,10 +50,9 @@ impl Names {
                 }
                 Some((enabled, words))
             },
-            problems,
         )
         .unwrap_or_else(|| (true, names::triggers()));
-        problems.extend(ignored);
+        store.problems.extend(ignored.into_iter().map(|e| (Key::Names, e)));
         Self {
             enabled,
             words,
@@ -63,14 +62,14 @@ impl Names {
             pending: Default::default(),
         }
     }
-    pub(super) fn save(&mut self) -> std::io::Result<()> {
+    pub(super) fn save(&mut self, writer: &Writer) {
         if !self.enabled {
             self.cache.clear();
         }
-        preferences::write(
-            "names.json",
-            &serde_json::to_vec(&(self.enabled, &self.words))?,
-        )
+        let value = (self.enabled, self.words.clone());
+        writer.submit(Key::Names, None, move |store| {
+            store.write(Key::Names, &serde_json::to_vec(&value)?)
+        });
     }
     pub(super) fn triggers(&self, k: Kind) -> String {
         self.words
@@ -308,7 +307,7 @@ mod tests {
     #[test]
     fn escape_stops_overlapping_dictations_newest_first() {
         let _env = shepr_test_support::IsolatedEnv::new();
-        let mut voice = Dictation::new(&mut Vec::new());
+        let mut voice = Dictation::test_new();
         let wait = |voice: &mut Dictation, id, text: &str| {
             let recording = voice.recording.take().expect("recording");
             voice.names.pending.push_back(Pending {
@@ -355,9 +354,10 @@ mod tests {
                 ["mappa", Kind::Folder],
             ]
         ]);
-        preferences::write("names.json", rows.to_string().as_bytes())?;
-        let mut problems = Vec::new();
-        let names = Names::load(&mut problems);
+        let mut store = Store::new(env.path().join("gui"));
+        store.write(Key::Names, rows.to_string().as_bytes())?;
+        let names = Names::load(&mut store);
+        let problems = store.problems;
         assert!(!names.enabled);
         assert_eq!(
             names.words,
@@ -367,7 +367,7 @@ mod tests {
             ]
         );
         assert_eq!(problems.len(), 3, "{problems:?}");
-        assert!(problems[0].contains("Fi-la"), "{problems:?}");
+        assert!(problems[0].1.contains("Fi-la"), "{problems:?}");
         Ok(())
     }
 

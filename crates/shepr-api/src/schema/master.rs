@@ -157,7 +157,16 @@ pub enum Event {
     Owner {
         text: String,
     },
+    /// Model prose. Older ledgers also used this for server messages.
     Answer {
+        text: String,
+    },
+    /// Terminal server message. Display as plain text, like Advisory.
+    Notice {
+        text: String,
+    },
+    /// Plain summary from the deploy adapter. Private output stays local.
+    DeployResult {
         text: String,
     },
     Approval {
@@ -201,6 +210,8 @@ impl Event {
             | Self::Continued
             | Self::NewSession
             | Self::Answer { .. }
+            | Self::Notice { .. }
+            | Self::DeployResult { .. }
             | Self::Denied
             | Self::Fault { .. } => State::Idle,
         }
@@ -503,6 +514,23 @@ impl Conversation {
 }
 
 impl Action {
+    /// An explicit drive destination. Deploy has its own inventory.
+    pub fn machine(&self) -> Option<&str> {
+        match self {
+            Self::List { machine, .. } => machine.as_deref(),
+            Self::Show { machine, .. }
+            | Self::Read { machine, .. }
+            | Self::Wait { machine, .. }
+            | Self::Project { machine, .. }
+            | Self::Start { machine, .. }
+            | Self::Prompt { machine, .. } => Some(machine),
+            Self::Bz { .. }
+            | Self::Deployment { .. }
+            | Self::Publish { .. }
+            | Self::Layout { .. } => None,
+        }
+    }
+
     /// Target and literal task to display for either an attempt or approval.
     pub fn description(&self) -> (String, Option<&str>) {
         match self {

@@ -661,6 +661,90 @@ mod tests {
     }
 
     #[test]
+    fn retained_and_full_render_patches_agree_across_a_border() {
+        let mut first = test_surface("initial");
+        first.frame = FrameData::blank(80, 10).expect("test grid");
+        let mut identities = Vec::new();
+        for number in 1..=4u16 {
+            let rect = shepr_protocol::SurfaceRect {
+                x: (number - 1) * 20,
+                y: 0,
+                width: 20,
+                height: 10,
+            };
+            first.panes.push(shepr_protocol::PaneSurfacePane {
+                pane_id: format!("w1:p{number}").parse().expect("pane id"),
+                content_revision: shepr_protocol::ContentRevision::default(),
+                rect,
+                content_rect: shepr_protocol::SurfaceRect {
+                    x: rect.x + 1,
+                    width: 18,
+                    ..rect
+                },
+                scrollbar_rect: None,
+                scroll: None,
+                focused: number == 1,
+                restore_buttons: None,
+                mouse_reporting: false,
+                pixel_mouse: shepr_term::mouse::PanePixelMouse::OFF,
+                alternate_screen_active: false,
+            });
+            identities.push(ClientPaneIdentity {
+                workspace_id: shepr_protocol::WorkspaceId::from_number(1).expect("workspace"),
+                pane_id: shepr_test_fixtures::fixed_pane_id(u32::from(number)),
+            });
+        }
+
+        // Only the outer rects of panes one and two intersect the span.
+        // Pane three changes metadata alone and pane four stays untouched.
+        let mut next = first.clone();
+        next.surface_revision = first.surface_revision.checked_next().expect("next revision");
+        next.frame.cells_mut()[19].symbol = "x".into();
+        next.frame.cells_mut()[20].symbol = "y".into();
+        next.panes[2].mouse_reporting = true;
+        let expected = PaneSurfacePatch {
+            boot_id: first.boot_id.clone(),
+            projection_revision: first.projection_revision,
+            base_surface_revision: first.surface_revision,
+            surface_revision: next.surface_revision,
+            rows: vec![shepr_protocol::PaneSurfacePatchRow {
+                x: 19,
+                y: 0,
+                cells: next.frame.cells()[19..21].to_vec(),
+            }],
+            panes: next.panes[..3].to_vec(),
+            cursor: next.frame.cursor().cloned(),
+        };
+        for retained in [true, false] {
+            let mut state = ClientRenderState::new();
+            let mut decoder = shepr_surface::decode::Decoder::default();
+            let initial = state
+                .prepare_surface(first.clone(), identities.clone())
+                .expect("initial surface");
+            decoder.decode(initial.message().clone()).expect("baseline");
+            state.commit_sent_frame(initial);
+            let prepared = if retained {
+                state
+                    .prepare_pane_surface_patch(expected.clone())
+                    .expect("retained patch")
+            } else {
+                state
+                    .prepare_surface(next.clone(), identities.clone())
+                    .expect("full-render delta")
+            };
+            let DecodedServerMessage::PaneSurfacePatch(patch) =
+                decoder.decode(prepared.message().clone()).expect("update")
+            else {
+                panic!("expected a patch");
+            };
+            assert_eq!(patch, expected);
+            state.commit_sent_frame(prepared);
+            assert_eq!(state.last_pane_surface(), Some(&next));
+            assert_eq!(decoder.current_surface().as_ref(), Some(&next));
+        }
+    }
+
+    #[test]
     fn surface_update_with_large_metadata_crosses_in_parts() {
         let mut state = ClientRenderState::new();
         let mut surface = test_surface("popup");

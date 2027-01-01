@@ -243,8 +243,10 @@ pub struct PaneInfo {
 pub struct EndpointCommandTraits {
     /// The dotted name logs and client notices use.
     pub name: &'static str,
-    /// The command can move the selected workspace or pane.
-    pub changes_focus: bool,
+    /// Submitting this command supersedes an optimistic workspace highlight.
+    /// Zoom can focus a different pane, even though a lone pane makes it a no-op.
+    /// The handler reports actual navigation separately.
+    pub clears_workspace_highlight: bool,
     /// The command creates or removes a workspace or pane, or reorders
     /// workspaces (which client locations track by index), so every shell
     /// client's location is reconciled after it.
@@ -259,7 +261,7 @@ macro_rules! define_endpoint_commands {
         loop_commands {
             $(
                 $loop_variant:ident($loop_params:ty) => $loop_name:literal {
-                    changes_focus: $loop_focus:literal,
+                    clears_workspace_highlight: $loop_focus:literal,
                     changes_topology: $loop_topology:literal,
                     claims_shell_geometry: $loop_geometry:literal,
                 };
@@ -268,7 +270,7 @@ macro_rules! define_endpoint_commands {
         app_commands {
             $(
                 $app_variant:ident($app_params:ty) => $app_name:literal {
-                    changes_focus: $app_focus:literal,
+                    clears_workspace_highlight: $app_focus:literal,
                     changes_topology: $app_topology:literal,
                     claims_shell_geometry: $app_geometry:literal,
                 };
@@ -323,7 +325,7 @@ macro_rules! define_endpoint_commands {
                     $(
                         Self::$loop_variant(_) => EndpointCommandTraits {
                             name: $loop_name,
-                            changes_focus: $loop_focus,
+                            clears_workspace_highlight: $loop_focus,
                             changes_topology: $loop_topology,
                             claims_shell_geometry: $loop_geometry,
                         },
@@ -331,7 +333,7 @@ macro_rules! define_endpoint_commands {
                     $(
                         Self::$app_variant(_) => EndpointCommandTraits {
                             name: $app_name,
-                            changes_focus: $app_focus,
+                            clears_workspace_highlight: $app_focus,
                             changes_topology: $app_topology,
                             claims_shell_geometry: $app_geometry,
                         },
@@ -376,7 +378,7 @@ macro_rules! define_endpoint_commands {
                     $(
                         Self::$app_variant(_) => EndpointCommandTraits {
                             name: $app_name,
-                            changes_focus: $app_focus,
+                            clears_workspace_highlight: $app_focus,
                             changes_topology: $app_topology,
                             claims_shell_geometry: $app_geometry,
                         },
@@ -615,159 +617,159 @@ impl std::fmt::Debug for MasterMessage {
 define_endpoint_commands! {
     loop_commands {
         Interrupt(InterruptParams) => "pane.interrupt" {
-            changes_focus: false,
+            clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: false,
         };
         Observe(ObserverRequest) => "pane.observe" {
-            changes_focus: false,
+            clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: false,
         };
         Master(MasterMessage) => "master" {
-            changes_focus: false,
+            clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: false,
         };
         Names(crate::names::Query) => "names" {
-            changes_focus: false,
+            clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: false,
         };
         ClientShellSurfaceSet(ClientShellSurfaceSetParams) => "client_shell.surface.set" {
-            changes_focus: false,
+            clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: false,
         };
     }
     app_commands {
         WorkspaceCreate(WorkspaceCreateParams) => "workspace.create" {
-            changes_focus: true,
+            clears_workspace_highlight: true,
             changes_topology: true,
             claims_shell_geometry: true,
         };
         WorkspaceFocus(WorkspaceTarget) => "workspace.focus" {
-            changes_focus: true,
+            clears_workspace_highlight: true,
             changes_topology: false,
             claims_shell_geometry: true,
         };
         // Focuses the workspace and unzooms it, so it shows its whole layout.
         WorkspaceShow(WorkspaceTarget) => "workspace.show" {
-            changes_focus: true,
+            clears_workspace_highlight: true,
             changes_topology: false,
             claims_shell_geometry: true,
         };
         WorkspaceRename(WorkspaceRenameParams) => "workspace.rename" {
-            changes_focus: false,
+            clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: true,
         };
         WorkspaceMove(WorkspaceMoveParams) => "workspace.move" {
-            changes_focus: false,
+            clears_workspace_highlight: false,
             changes_topology: true,
             claims_shell_geometry: true,
         };
         WorkspaceClose(WorkspaceCloseParams) => "workspace.close" {
-            changes_focus: true,
+            clears_workspace_highlight: true,
             changes_topology: true,
             claims_shell_geometry: true,
         };
         PaneSplit(PaneSplitParams) => "pane.split" {
-            changes_focus: true,
+            clears_workspace_highlight: true,
             changes_topology: true,
             claims_shell_geometry: true,
         };
         // The swap focuses its source pane and navigates to its workspace.
         PaneSwap(PaneSwapParams) => "pane.swap" {
-            changes_focus: true,
+            clears_workspace_highlight: true,
             changes_topology: false,
             claims_shell_geometry: true,
         };
         PaneZoom(PaneZoomParams) => "pane.zoom" {
-            changes_focus: false,
+            clears_workspace_highlight: true,
             changes_topology: false,
             claims_shell_geometry: true,
         };
         LayoutSetSplitRatio(LayoutSetSplitRatioParams) => "layout.set_split_ratio" {
-            changes_focus: false,
+            clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: true,
         };
         // Evens out every split of the workspace's tiled layout in one edit.
         LayoutEqualize(WorkspaceTarget) => "layout.equalize" {
-            changes_focus: false,
+            clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: true,
         };
         PaneFocusDirection(PaneFocusDirectionParams) => "pane.focus_direction" {
-            changes_focus: true,
+            clears_workspace_highlight: true,
             changes_topology: false,
             claims_shell_geometry: true,
         };
         PaneResize(PaneResizeParams) => "pane.resize" {
-            changes_focus: false,
+            clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: true,
         };
         PaneScroll(PaneScrollParams) => "pane.scroll" {
-            changes_focus: false,
+            clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: true,
         };
         PaneClear(PaneTarget) => "pane.clear" {
-            changes_focus: false,
+            clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: true,
         };
         PaneSelectionRead(PaneSelectionReadParams) => "pane.selection.read" {
-            changes_focus: false,
+            clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: false,
         };
         PaneCopyMotion(PaneCopyMotionParams) => "pane.copy_motion" {
-            changes_focus: false,
+            clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: false,
         };
         PaneCopySearch(PaneCopySearchParams) => "pane.copy_search" {
-            changes_focus: false,
+            clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: false,
         };
         PaneFocus(PaneTarget) => "pane.focus" {
-            changes_focus: true,
+            clears_workspace_highlight: true,
             changes_topology: false,
             claims_shell_geometry: true,
         };
         // Focuses the pane and zooms its workspace on it, never toggling an
         // existing zoom off.
         PaneShow(PaneTarget) => "pane.show" {
-            changes_focus: true,
+            clears_workspace_highlight: true,
             changes_topology: false,
             claims_shell_geometry: true,
         };
         PaneInputSet(PaneInputSetParams) => "pane.input.set" {
-            changes_focus: false,
+            clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: true,
         };
         PaneRename(PaneRenameParams) => "pane.rename" {
-            changes_focus: false,
+            clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: true,
         };
         PaneRestore(PaneTarget) => "pane.restore" {
-            changes_focus: false,
+            clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: true,
         };
         PaneDiscard(PaneTarget) => "pane.discard" {
-            changes_focus: true,
+            clears_workspace_highlight: true,
             changes_topology: true,
             claims_shell_geometry: true,
         };
         PaneClose(PaneTarget) => "pane.close" {
-            changes_focus: true,
+            clears_workspace_highlight: true,
             changes_topology: true,
             claims_shell_geometry: true,
         };

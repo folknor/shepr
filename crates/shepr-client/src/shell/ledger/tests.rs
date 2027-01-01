@@ -25,9 +25,10 @@ fn ids_are_unique_and_never_reused() {
         CommandKind::WorkspaceRename,
         None,
         Work::Plain,
+        1,
     );
     l.take(&a);
-    let b = l.open(boot, CommandKind::WorkspaceRename, None, Work::Plain);
+    let b = l.open(boot, CommandKind::WorkspaceRename, None, Work::Plain, 1);
     assert_ne!(a, b);
 }
 #[test]
@@ -44,6 +45,7 @@ fn an_entry_is_taken_once() {
         CommandKind::WorkspaceRename,
         None,
         Work::Plain,
+        1,
     );
     assert!(l.take(&id).is_some());
     assert!(l.take(&id).is_none());
@@ -551,6 +553,56 @@ fn a_reset_drops_requests_before_resetting_features() {
     assert!(s.overlay.is_none());
     assert!(s.pending_workspace_highlight.is_none());
     assert!(s.notices.visible().is_none());
+}
+
+#[test]
+fn zoom_supersedes_an_older_workspace_highlight_on_submission() {
+    let mut s = ready_shell();
+    let mut snap = snapshot();
+    let mut other = snap.workspaces[0].clone();
+    other.workspace_id = test_workspace_id("w2");
+    snap.workspaces.push(other);
+    s.set_snapshot(Box::new(snap));
+    s.focus_endpoint_target(LocationTarget::Workspace(test_workspace_id("w2")));
+    assert!(s.pending_workspace_highlight.is_some());
+
+    let mut out = ClientShellInput::default();
+    let zoom = EndpointCommand::PaneZoom(shepr_protocol::command::PaneZoomParams {
+        pane_id: test_pane_id("w1:p1"),
+    });
+    assert_eq!(s.submit(zoom, Work::Plain, &mut out), Submitted::Opened);
+    assert!(out.repaint);
+    assert!(s.pending_workspace_highlight.is_none());
+}
+
+#[test]
+fn pending_byte_credit_returns_on_answer_and_unsent_drop() {
+    let mut s = ready_shell();
+    let rename = || {
+        EndpointCommand::WorkspaceRename(shepr_protocol::command::WorkspaceRenameParams {
+            workspace_id: test_workspace_id("w1"),
+            label: Some("x".repeat(crate::limits::MAX_PENDING_COMMAND_BYTES / 3)),
+        })
+    };
+    let mut first = ClientShellInput::default();
+    let mut second = ClientShellInput::default();
+    s.push_endpoint_command(rename(), &mut first);
+    s.push_endpoint_command(rename(), &mut second);
+    let mut refused = ClientShellInput::default();
+    assert_eq!(
+        s.submit(rename(), Work::Plain, &mut refused),
+        Submitted::Refused
+    );
+    assert!(refused.actions.is_empty());
+    assert_eq!(s.ledger.len(), 2);
+    assert_eq!(s.visible_notice_title(), Some("Action not sent"));
+    answer(
+        &mut s,
+        request_id(&first.actions),
+        Err(ClientShellEndpointError::Timeout),
+    );
+    s.drop_request(request_id(&second.actions), DropReason::Unsent);
+    assert_eq!(s.ledger.pending_bytes, 0);
 }
 
 #[test]

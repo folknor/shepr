@@ -6,7 +6,7 @@
 use std::time::{Duration, SystemTime};
 
 use crate::credentials::Generation;
-use crate::source::{Provider, SourceLocator, SourceOrigin};
+use crate::source::Provider;
 
 /// One published state of the worker. `incarnation` changes when a worker is
 /// replaced, `revision` with every change within one.
@@ -68,8 +68,6 @@ impl AccountKey {
 #[derive(Clone, PartialEq)]
 pub struct AccountView {
     pub key: AccountKey,
-    /// Plan facts as the provider reports them.
-    pub plan: Plan,
     pub measurement: Option<Measurement>,
     /// Whether any source supplies a credential that may serve a request now.
     /// Independent of `usage`: an account can have a usable credential and be
@@ -78,106 +76,37 @@ pub struct AccountView {
     /// How polling usage went. Credential-specific refusals (401, 403) show
     /// on the source, never here.
     pub usage: EndpointHealth,
-    /// Claude only: the profile endpoint's health.
-    pub profile: Option<EndpointHealth>,
-    /// The sources currently supplying this account's credentials.
-    pub sources: Vec<SourceLocator>,
     /// Why the account could not be established, for an
     /// [`AccountKey::Unresolved`] account.
     pub identity_problem: Option<IdentityProblem>,
 }
 
-/// Plan facts, verbatim.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Plan {
-    /// Claude `organization_type`, or the Codex `plan_type`.
-    pub kind: Option<String>,
-    /// Claude `rate_limit_tier`.
-    pub tier: Option<String>,
-    /// Claude `subscription_status`.
-    pub status: Option<String>,
-}
-
-/// One whole usage response. A newer one replaces it entirely: a window the
-/// newer response lacks is withdrawn, never carried over.
+/// A response replaces all earlier limits, including on withdrawal.
+/// Resolve provider labels and relative deadlines once in the adapters.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Measurement {
-    Claude(ClaudeMeasurement),
-    Codex(CodexMeasurement),
-}
-
-impl Measurement {
-    /// When the response was received.
-    pub fn observed_at(&self) -> SystemTime {
-        match self {
-            Self::Claude(measurement) => measurement.observed_at,
-            Self::Codex(measurement) => measurement.observed_at,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ClaudeMeasurement {
+pub struct Measurement {
     pub observed_at: SystemTime,
-    pub limits: Vec<ClaudeLimit>,
+    pub limits: Vec<Limit>,
 }
 
-/// One limit of a Claude usage response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitScope {
+    Main,
+    Opus,
+    Sonnet,
+    Fable,
+    Other,
+}
+
 #[derive(Debug, Clone, PartialEq)]
-pub struct ClaudeLimit {
-    /// `limits[].kind` verbatim, or the top-level key for a legacy block.
-    pub kind: String,
-    pub model: Option<String>,
-    pub surface: Option<String>,
-    /// Derived only for the recognized kinds (the session and weekly ones).
+pub struct Limit {
+    pub scope: LimitScope,
     pub duration: Option<Duration>,
-    /// Percent used; `None` when missing or invalid, never zero by default.
     pub used_percent: Option<f64>,
     pub resets_at: Option<SystemTime>,
-    /// Provider semantics are unverified. By owner choice, false means details only.
-    pub is_active: Option<bool>,
-    /// Filled from a legacy top-level block because `limits[]` lacked it.
-    pub legacy: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct CodexMeasurement {
-    pub observed_at: SystemTime,
-    pub plan_type: Option<String>,
-    pub groups: Vec<CodexGroup>,
-    /// `rate_limit_reached_type.type` verbatim, unknown values included.
-    pub reached_type: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CodexGroupId {
-    /// The top-level `rate_limit`.
-    Main,
-    /// One of `additional_rate_limits`.
-    Additional {
-        limit_name: String,
-        metered_feature: String,
-    },
-}
-
-/// A rate-limit group: its own verdict and up to two windows.
-#[derive(Debug, Clone, PartialEq)]
-pub struct CodexGroup {
-    pub id: CodexGroupId,
-    /// `None` when missing; never read as false.
-    pub allowed: Option<bool>,
-    pub limit_reached: Option<bool>,
-    pub primary: Option<CodexWindow>,
-    pub secondary: Option<CodexWindow>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct CodexWindow {
-    pub used_percent: Option<f64>,
-    pub limit_window: Option<Duration>,
-    pub reset_at: Option<SystemTime>,
-    /// As received; relative to `observed_at` of the measurement.
-    pub reset_after: Option<Duration>,
+    /// Claude's explicit is_active=false keeps this window in details
+    /// while excluding it from the sidebar and Master decisions.
+    pub inactive: bool,
 }
 
 /// How polling one endpoint of an account is going.
@@ -186,21 +115,14 @@ pub enum EndpointHealth {
     /// Not polled yet.
     Pending,
     /// The last poll succeeded.
-    Ok { at: SystemTime },
-    /// Throttled (429); the next poll is not before `retry_at`.
-    Throttled { retry_at: SystemTime, streak: u32 },
-    /// Network, transport, server or response failure; retried with backoff.
-    Failing {
-        failure: FailureClass,
-        retry_at: SystemTime,
-        streak: u32,
-    },
+    Ok,
+    Throttled,
+    Failing { failure: FailureClass },
 }
 
 /// Why a poll failed, without any response or error text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureClass {
-    Dns,
     Connect,
     Tls,
     Timeout,
@@ -216,8 +138,7 @@ pub enum FailureClass {
 /// Every discovered source and what its credentials say.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SourceView {
-    pub locator: SourceLocator,
-    pub origin: SourceOrigin,
+    pub provider: Provider,
     pub availability: Availability,
     /// Health of the initial profile lookup while account identity is pending.
     pub identity_health: Option<EndpointHealth>,
@@ -228,10 +149,7 @@ pub struct SourceView {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Availability {
     NotYetRead,
-    /// Supplies a credential, valid until `expires_at` when known.
-    Usable {
-        expires_at: Option<SystemTime>,
-    },
+    Usable,
     /// The access token's expiry has passed; the agent renews it when it runs.
     Expired,
     /// The provider rejected this credential (401); waiting for it to change.
@@ -306,13 +224,6 @@ impl AccountKey {
             hash.update(field.as_bytes());
         }
         Some(hash.finalize().into())
-    }
-}
-
-impl CodexWindow {
-    pub fn resets_at(&self, observed_at: SystemTime) -> Option<SystemTime> {
-        self.reset_at
-            .or_else(|| observed_at.checked_add(self.reset_after?))
     }
 }
 

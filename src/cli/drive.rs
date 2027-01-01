@@ -688,10 +688,7 @@ fn poll(
         ResponseResult::DriveList { workspaces } => Report::List(
             workspaces,
             paths.home_dir().map_or_else(
-                || Catalog {
-                    unknown: vec!["home".into()],
-                    ..Catalog::default()
-                },
+                Catalog::missing_home,
                 |home| Catalog::inventory(home.as_path()),
             ),
         ),
@@ -906,6 +903,51 @@ mod tests {
         let (row, _) =
             Report::remote_error(&other, FailureStage::Refused).render(&action, "desk", false);
         assert!(row.get("login_refused").is_none());
+    }
+
+    #[test]
+    fn private_machine_names_stay_out_of_the_whole_catalog() {
+        let env = shepr_test_support::IsolatedEnv::new();
+        let home = env.home();
+        let config = env.path().join("config");
+        env.set(shepr_core::env::EnvVar::XdgConfigHome, &config);
+        for dir in [
+            home.join("Programs/deploy"),
+            home.join("Programs/cowbell"),
+            config.join("hrafnar"),
+        ] {
+            std::fs::create_dir_all(dir).expect("directory");
+        }
+        std::fs::write(
+            config.join("hrafnar/config.toml"),
+            "[_hosts.'Green.Example']",
+        )
+        .expect("registry");
+        std::fs::write(
+            home.join("Programs/cowbell/cowbell.toml"),
+            "root='/garden'
+user='x'
+hosts=['green.example']
+repos=['fern']
+[build]
+install=['fern']",
+        )
+        .expect("cowbell");
+        std::fs::write(
+            home.join("Programs/deploy/deploy.toml"),
+            "[defaults]
+host='Green.Example'
+[projects.fern]
+type='rust'",
+        )
+        .expect("deploy");
+        let catalog = json!(Catalog::inventory(&home));
+        assert!(!catalog.to_string().to_ascii_lowercase().contains("green.example"));
+        let label = "private-v1-5caa27947a6160d8";
+        assert_eq!(catalog["machines"], json!([label]));
+        assert_eq!(catalog["fleet"]["fern"]["checkouts"], json!([label]));
+        assert_eq!(catalog["fleet"]["fern"]["builds"], json!([label]));
+        assert_eq!(catalog["entries"]["fern"]["deploy"]["destination"], label);
     }
 
     #[test]

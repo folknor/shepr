@@ -1,7 +1,7 @@
 pub(crate) const DEFAULT_MASTER_SESSION_TTL_MINUTES: u32 = 55;
 
 /// Bound TOML parsing and the copies used to collect unknown keys.
-pub(crate) const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+pub const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
 /// Bound the project registries of other programs, hrafnar's among them.
 pub(crate) const MAX_REGISTRY_BYTES: u64 = 4 * 1024 * 1024;

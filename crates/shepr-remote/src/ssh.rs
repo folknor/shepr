@@ -374,16 +374,16 @@ impl RemoteSsh {
         self.sh_output_until(script, timeout.deadline, timeout.authentication_candidate)
     }
 
-    /// Runs `script` under `/bin/sh` on the remote host, giving the
-    /// connection `timeout` instead of the round-trip budget. For a command that
-    /// legitimately runs longer than one round trip, such as drive receipt waiting.
-    pub(crate) fn sh_output_within(
+    /// Receipt waiting adds to the SSH round trip. Reject overflow before
+    /// starting a command whose delivery could then be uncertain.
+    pub(crate) fn drive_output(
         &self,
         script: &PosixScript,
-        timeout: Duration,
+        wait: Duration,
     ) -> io::Result<Output> {
         // clock-io-ok: drive supplies its own receipt lifetime.
-        self.sh_output_until(script, Instant::now() + timeout, false)
+        let deadline = drive_deadline(Instant::now(), wait)?;
+        self.sh_output_until(script, deadline, false)
     }
 
     pub(crate) fn stop_output(
@@ -435,6 +435,12 @@ impl RemoteSsh {
         })?;
         finish_ssh_command(write_result, output)
     }
+}
+
+fn drive_deadline(start: Instant, wait: Duration) -> io::Result<Instant> {
+    wait.checked_add(SSH_COMMAND_TIMEOUT)
+        .and_then(|budget| start.checked_add(budget))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "drive wait is too large"))
 }
 
 #[derive(Debug)]

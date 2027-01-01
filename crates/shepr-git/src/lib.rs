@@ -3,7 +3,7 @@
 //! status computation, the refresh algorithm and the cache it reads and
 //! commits to, and the long-lived worker thread that owns that cache.
 //!
-//! Callers hand the worker targets (a cwd, the checkout key they last
+//! Callers hand the worker targets (a cwd, the grouping key they last
 //! admitted for it, and an owner value of their own) and get back one status
 //! per target with the read errors the refresh saw first. Nothing here knows
 //! what an owner is or how often a refresh is due: associating results with
@@ -32,24 +32,25 @@ pub(crate) enum RefBackend {
 }
 
 pub use self::{
+    identity::BranchName,
     refresh::{RefreshOutcome, RefreshTarget, RefreshedStatus},
     worker::{GitStatusWorker, RefreshProgress},
 };
 pub use runner::{GitCommandError, probe_environment, run_git};
 
-/// Discovery distinguishes a checkout from a cwd for which no repository was found.
-/// A caller that has admitted no status for a cwd has no key for it, and the
-/// refresh discovers one.
+/// Grouping hint from the last discovery. A cwd groups on its own if
+/// discovery found no checkout or could not read it. Either key can outlive
+/// a repository change until rediscovery. Use GitBranch for the current answer.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum GitStatusKey {
     Checkout(PathBuf),
-    Outside(PathBuf),
+    Cwd(PathBuf),
 }
 
 impl GitStatusKey {
     pub fn as_path(&self) -> &std::path::Path {
         match self {
-            Self::Checkout(path) | Self::Outside(path) => path,
+            Self::Checkout(path) | Self::Cwd(path) => path,
         }
     }
 }
@@ -140,6 +141,13 @@ impl std::hash::Hash for GitConfigEnvironmentError {
 pub enum GitReadError {
     /// The Git executable could not be started.
     Spawn { cwd: PathBuf, reason: GitIoError },
+    /// All Git child slots were occupied before launch.
+    Capacity { cwd: PathBuf },
+    /// A Git output stream exceeded the capture limit.
+    OutputLimit {
+        cwd: PathBuf,
+        arguments: Vec<String>,
+    },
     /// Git did not finish before the probe deadline.
     TimedOut {
         cwd: PathBuf,
@@ -183,6 +191,14 @@ impl std::fmt::Display for GitReadError {
                     cwd.display()
                 )
             }
+            Self::Capacity { cwd } => {
+                write!(formatter, "git probe budget exhausted in {}", cwd.display())
+            }
+            Self::OutputLimit { cwd, arguments } => write!(
+                formatter,
+                "git {arguments:?} exceeded the per-stream output limit in {}",
+                cwd.display()
+            ),
             Self::TimedOut { cwd, arguments } => {
                 write!(
                     formatter,
@@ -246,21 +262,28 @@ pub struct AheadBehind {
 pub enum GitBranch {
     OutsideRepository,
     Detached,
-    Named(String),
+    Named(BranchName),
     ReadFailed,
 }
 
 impl GitBranch {
+    /// Apply the same ref validation as a symbolic HEAD.
+    pub fn named(name: &str) -> Option<Self> {
+        identity::FullRefName::parse(&format!("refs/heads/{name}"))?
+            .branch_name()
+            .map(Self::Named)
+    }
+
     /// The branch text drawn by consumers that do not display read failures.
     pub fn as_deref(&self) -> Option<&str> {
         match self {
-            Self::Named(name) => Some(name),
+            Self::Named(name) => Some(name.as_str()),
             Self::OutsideRepository | Self::Detached | Self::ReadFailed => None,
         }
     }
 }
 
-/// One cwd's Git answer: the key of the checkout it was read under, the HEAD
+/// One cwd's Git answer: the grouping key it was read under, the HEAD
 /// outcome and the ahead/behind counts against the upstream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitStatus {

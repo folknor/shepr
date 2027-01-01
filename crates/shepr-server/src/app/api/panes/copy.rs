@@ -1,5 +1,5 @@
 use super::*;
-use crate::limits::{MAX_QUERY_BYTES, MAX_RETURNED_MATCHES};
+use crate::limits::{MAX_ENDPOINT_RESPONSE_ENCODED_BYTES, MAX_QUERY_BYTES, MAX_RETURNED_MATCHES};
 use shepr_protocol::command::EndpointError;
 
 impl App {
@@ -55,10 +55,13 @@ impl App {
         };
         let selection =
             shepr_vt::selection::Selection::range(pane_id, params.anchor, params.cursor);
-        runtime
-            .read()
-            .extract_selection(params.screen_generation, &selection)
-            .map_err(EndpointError::CopyRead)
+        // Raw text alone can rule out a reply. The encoder still checks
+        // the complete response including its envelope.
+        runtime.read().extract_selection(
+            params.screen_generation,
+            &selection,
+            MAX_ENDPOINT_RESPONSE_ENCODED_BYTES,
+        )
     }
 
     pub(crate) fn handle_pane_selection_read(

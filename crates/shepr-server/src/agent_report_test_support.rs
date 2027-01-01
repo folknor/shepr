@@ -57,7 +57,7 @@ impl AgentReportHarness {
         let lease = shepr_mux::persist::DataDirLease::acquire(paths.data_dir())
             .map_err(|error| error.to_string())?;
         // Requests are applied directly with `apply_request`.
-        let (mut app, outputs) = App::open(&config, &paths, lease, app_clock(at));
+        let (mut app, outputs) = App::open(&config, lease, app_clock(at));
 
         let pane = shepr_core::layout::PaneId::alloc();
         let root_path = shepr_core::absolute_path::AbsolutePath::new(root)

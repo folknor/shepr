@@ -261,6 +261,22 @@ impl WindowSession {
         self.0.hub.observe(target, request)
     }
 
+    /// A surface may check a Master report on a connected machine, even
+    /// while parked. Keep general observer requests behind observer mode.
+    pub fn verify_follow(
+        &mut self,
+        target: &crate::WindowTarget,
+        link: &crate::MasterPane,
+        id: u64,
+    ) -> bool {
+        let Some(request) = link.probe(target.boot_id(), id) else {
+            return false;
+        };
+        self.endpoints().any(|e| {
+            e.target.as_ref() == Some(target) && e.label.eq_ignore_ascii_case(&link.machine)
+        }) && self.0.hub.observe(target, request)
+    }
+
     /// Request a text snapshot or deliver one input to the inspected pane.
     pub fn observe(
         &mut self,

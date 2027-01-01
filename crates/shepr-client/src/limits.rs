@@ -196,6 +196,14 @@ pub(crate) const REMOTE_HANDSHAKE_READ_TIMEOUT: Duration = shepr_remote::SSH_STA
 /// work for that machine while full.
 pub(crate) const MAX_WINDOW_REQUESTS: usize = 32;
 
+/// Ordinary actions share a shell ledger, including the one awaiting a reply.
+/// Allow a burst of small actions or two frames of command and continuation data.
+pub(crate) const MAX_PENDING_COMMANDS: usize = 64;
+pub(crate) const MAX_PENDING_COMMAND_BYTES: usize = 2 * shepr_protocol::MAX_FRAME_SIZE;
+/// A stalled reply must not cause old interactive actions to run much later.
+/// Once written, the separate reply timeout applies.
+pub(crate) const COMMAND_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Timeout for a client request sent to an endpoint.
 ///
 /// The deadline allows slow remote reads while preventing a request from waiting forever.

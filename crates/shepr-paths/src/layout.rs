@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 pub const DATA_DIR_LEASE_FILE_NAME: &str = "session.lock";
 pub const SERVER_LOG_FILE_NAME: &str = "shepr-server.log";
+pub(crate) const GUI_LOG_FILE_NAME: &str = "shepr-gui.log";
 pub const CLIENT_LOG_FILE_NAME: &str = "shepr-client.log";
 pub const SESSION_FILE_NAME: &str = "session.json";
 pub const SNAPSHOT_DIRECTORY_NAME: &str = "session-snapshots";

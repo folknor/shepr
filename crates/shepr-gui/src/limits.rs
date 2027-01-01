@@ -24,6 +24,8 @@ pub(crate) const MASTER_IDLE: Duration = Duration::from_secs(2);
 pub(crate) const TYPING_PAUSE: Duration = Duration::from_secs(1);
 pub(crate) const DRAFT_HISTORY_STEPS: usize = 100;
 pub(crate) const DRAFT_HISTORY_BYTES: usize = 4 * 1024 * 1024;
+/// Includes the lists of phrases and name triggers.
+pub(crate) const PREFERENCE_BYTES: usize = 1024 * 1024;
 pub(crate) const FONT_QUERY: usize = 128;
 pub(crate) const FONT_PROBES: usize = 7;
 pub(crate) const COMMAND_QUERY: usize = 48;

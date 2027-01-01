@@ -43,7 +43,18 @@ pub(super) enum SpeechReply {
     Queued,
 }
 
+pub(super) enum Verification {
+    Live,
+    Changed,
+    NoFrame,
+}
+
 pub(super) enum Action {
+    Verify(
+        WindowTarget,
+        shepr_client::MasterPane,
+        oneshot::Sender<Verification>,
+    ),
     Speech(
         WindowDestination,
         String,
@@ -485,7 +496,10 @@ async fn drive(
     config: &shepr_config::ValidatedClientConfig,
     mut panes: Panes,
 ) -> Result<Option<(HostGeometry, Panes)>, shepr_client::LoopExit> {
-    let mut speech_id = 0_u64;
+    // Speech and pane checks share the Observe reply namespace. Only
+    // the most recent visit can still move this window.
+    let mut visit: Option<(u64, oneshot::Sender<Verification>)> = None;
+    let mut observe_id = 0_u64;
     let mut speech = std::collections::HashMap::<u64, oneshot::Sender<SpeechReply>>::new();
     let mut master_id = 0_u64;
     let mut master =
@@ -497,6 +511,16 @@ async fn drive(
     let mut deferred = false;
     loop {
         tokio::select! {
+            () = async {
+                match &mut visit {
+                    Some((_, tx)) => tx.closed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some((id, _)) = visit.take() {
+                    session.forget_reply(CommandKind::Observe, id);
+                }
+            }
             result = async { match &mut pending {
                 Some(task) => task.await,
                 None => std::future::pending().await,
@@ -505,6 +529,15 @@ async fn drive(
                 if let Some(action) = result {session.dispatch(action, Instant::now())?;}
             }
             action = actions.recv() => match action {
+                Some(Action::Verify(target, link, tx)) => {
+                    if let Some((id, _)) = visit.take() {
+                        session.forget_reply(CommandKind::Observe, id);
+                    }
+                    observe_id += 1;
+                    if !tx.is_closed() && session.verify_follow(&target, &link, observe_id) {
+                        visit = Some((observe_id, tx));
+                    }
+                }
                 Some(Action::Speech(destination, text, can_submit, tx)) => {
                     use shepr_protocol::ClientPaneInputEvent;
                     speech.retain(|id, tx| keep_waiter(session, CommandKind::Observe, *id, tx));
@@ -515,9 +548,9 @@ async fn drive(
                     } else {
                         ClientPaneInputEvent::Paste(text)
                     };
-                    speech_id += 1;
-                    if session.speech(&destination, speech_id, event) {
-                        speech.insert(speech_id, tx);
+                    observe_id += 1;
+                    if session.speech(&destination, observe_id, event) {
+                        speech.insert(observe_id, tx);
                     } else {
                         drop(tx.send(SpeechReply::Refused));
                     }
@@ -601,6 +634,7 @@ async fn drive(
                 // Closing a waiter leaves delivery unknown, including for mutations.
                 for (kind, id) in update.lost_replies {
                     match kind {
+                        CommandKind::Observe if visit.as_ref().is_some_and(|v| v.0 == id) => visit = None,
                         CommandKind::Observe => drop(speech.remove(&id)),
                         CommandKind::Master => drop(master.remove(&id)),
                         CommandKind::Names => drop(queries.remove(&id)),
@@ -609,6 +643,19 @@ async fn drive(
                     }
                 }
                 for answer in update.observed {
+                    if visit.as_ref().is_some_and(|v| v.0 == answer.id)
+                        && let Some((_, tx)) = visit.take()
+                    {
+                        // Follow currently proves identity with its first text
+                        // frame. Only the verdict crosses to the window.
+                        let result = match answer.result {
+                            Ok(Observation::Text { .. }) => Verification::Live,
+                            Ok(_) => Verification::NoFrame,
+                            Err(_) => Verification::Changed,
+                        };
+                        drop(tx.send(result));
+                        continue;
+                    }
                     let Some(tx) = speech.remove(&answer.id) else { continue };
                     match answer.result {
                         Ok(Observation::Queued) => drop(tx.send(SpeechReply::Queued)),
@@ -741,8 +788,10 @@ mod recovery_tests {
     fn failure_clears_reset_and_split_feedback() {
         let mut display = Display {
             codex_reset: Some(shepr_protocol::usage::CodexReset {
-                banked: true,
-                minutes: Some(10),
+                check: shepr_protocol::usage::ResetCheck::Checked,
+                announcement: Some(shepr_protocol::usage::Announcement::Banked(
+                    shepr_protocol::usage::ResetTime::Unspecified,
+                )),
             }),
             split_cursor: Some(shepr_protocol::PaneSurfaceSplitDirection::Horizontal),
             startup: "notice".into(),

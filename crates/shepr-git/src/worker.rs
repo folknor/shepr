@@ -801,7 +801,7 @@ mod tests {
         RefreshTarget {
             owner,
             cwd: cwd.to_path_buf(),
-            known_key: Some(GitStatusKey::Outside(cwd.to_path_buf())),
+            known_key: Some(GitStatusKey::Cwd(cwd.to_path_buf())),
         }
     }
 
@@ -1074,7 +1074,7 @@ mod tests {
                 .map(|target| RefreshedStatus {
                     owner: target.owner,
                     status: GitStatus {
-                        key: GitStatusKey::Outside(target.cwd.clone()),
+                        key: GitStatusKey::Cwd(target.cwd.clone()),
                         cwd: target.cwd,
                         branch: GitBranch::OutsideRepository,
                         ahead_behind: None,
@@ -1264,7 +1264,7 @@ mod tests {
                 .refresh(vec![RefreshTarget {
                     owner,
                     cwd: cwd.clone(),
-                    known_key: (owner == 1).then(|| GitStatusKey::Outside(cwd.clone())),
+                    known_key: (owner == 1).then(|| GitStatusKey::Cwd(cwd.clone())),
                 }])
                 .expect("worker starts");
             worker.invalidate();

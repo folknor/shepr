@@ -265,15 +265,11 @@ mod tests {
         .expect("valid test socket path");
         let entrypoint = shepr_launch::guidance::operator_entrypoint();
         let detached = shepr_client::ClientExit::user_detach();
-        assert_eq!(
-            detach_notice(&detached, &address, false).as_deref(),
-            Some(
-                format!(
-                    "Detached. Run `{entrypoint}` to re-attach, or `{entrypoint} stop` to stop the local server and everything running in it."
-                )
-                .as_str()
-            )
-        );
+        let notice = detach_notice(&detached, &address, false).expect("detach notice");
+        // A test binary may have no installed sibling, adding an install diagnostic.
+        assert!(notice.ends_with(&format!(
+            "Detached. Run `{entrypoint}` to re-attach, or `{entrypoint} stop` to stop the local server and everything running in it."
+        )));
         let with_machines =
             detach_notice(&detached, &address, true).expect("a detach prints guidance");
         assert!(

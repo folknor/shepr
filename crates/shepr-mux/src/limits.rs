@@ -94,7 +94,10 @@ pub(crate) const SYNCHRONIZED_OUTPUT_FLUSH_LIMIT: usize = 8;
 /// for the server's other blocking work. A lower cap trades that isolation
 /// for fewer threads; it is not a throughput setting.
 pub(crate) const DETECTOR_TICK_CONCURRENCY: usize = 64;
-/// Rows a chunked scrollback scan (copy-mode search) reads per hold of the
+/// Bound selection work even on very wide grids. Each cell may also carry
+/// a full run of combining marks.
+pub(crate) const SELECTION_CHUNK_CELLS: usize = 16 * 1024;
+/// Rows a chunked scrollback scan (search or selection) reads per hold of the
 /// terminal lock. Between chunks the lock is released so the PTY reader,
 /// rendering and detection are never stalled behind a scan of the whole
 /// scrollback.

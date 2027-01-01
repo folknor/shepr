@@ -1,65 +1,56 @@
 //! A live Say in this window owns one opportunity to follow a result.
 //! Never arm from transcript text, a session choice, or an approval.
-use super::{Chat, Desktop, Event, Master, State};
+use super::{Chat, Desktop, Master, State};
 use gpui::Context;
-use shepr_api::schema::master::Action;
 pub(super) use shepr_client::MasterPane as Link;
 
 #[derive(Clone, Copy)]
 pub(super) enum Follow {
     Sending,
     Order(usize),
-    Opening,
+    Opening(usize, usize),
 }
 
 impl Chat {
     pub(super) fn interrupt_jump(&mut self) {
         if self.follow.take().is_some() {
+            self.probe = None;
             self.navigation += 1;
         }
     }
 
-    fn requested(&mut self) -> Option<Link> {
-        let Some(Follow::Order(index)) = self.follow else {
+    fn candidate(&self, order: usize) -> Result<Option<(usize, Link)>, &'static str> {
+        if !self.latest() || self.nav.turns.last() != Some(&order) {
+            return Err("The order is no longer current.");
+        }
+        Link::candidate(order, self.end - self.events.len(), &self.events)
+    }
+
+    pub(super) fn recheck_jump(&mut self) {
+        if let Some(Follow::Opening(order, report)) = self.follow
+            && !matches!(self.candidate(order), Ok(Some((index, _))) if index == report)
+        {
+            self.interrupt_jump();
+        }
+    }
+
+    fn requested(&mut self) -> Option<(usize, usize, Link)> {
+        let Some(Follow::Order(order)) = self.follow else {
             return None;
         };
-        if !self.latest() {
-            self.follow = None;
+        if self.latest() && self.end <= order {
             return None;
         }
-        if self.end <= index {
-            return None;
-        }
-        // The turn index covers even an order pushed out of the recent
-        // page by a large listing. Never follow an earlier turn on the page.
-        if self.nav.turns.last() != Some(&index) {
-            self.follow = None;
-            return None;
-        }
-        let start = self.end - self.events.len();
-        let rest = &self.events[(index + 1).saturating_sub(start)..];
-        for pair in rest.windows(2) {
-            if let [
-                Event::Running {
-                    action: action @ (Action::Show { .. } | Action::Start { show: true, .. }),
-                },
-                report @ Event::Report { .. },
-            ] = pair
-            {
+        match self.candidate(order) {
+            Ok(None) if self.state() != State::Idle => return None,
+            Ok(Some((report, link))) if self.nav.following() => {
                 self.follow = None;
-                if !self.nav.following() {
-                    return None;
-                }
-                let link = Link::report(action, report);
-                if link.is_none() {
-                    self.warning = "I couldn't find that agent's pane. It may have closed or the machine may be offline.".into();
-                }
-                return link;
+                return Some((order, report, link));
             }
+            Err(reason) => self.warning = reason.into(),
+            _ => {}
         }
-        if self.state() == State::Idle {
-            self.follow = None;
-        }
+        self.follow = None;
         None
     }
 }
@@ -129,15 +120,20 @@ impl Desktop {
             self.master.interrupt_jump();
             return;
         }
-        if let Some(link) = self.master.chat.requested() {
+        if let Some((order, report, link)) = self.master.chat.requested() {
             if self.jump_obstructed() {
                 return;
             }
-            self.visit(link, true, cx);
+            self.visit(link, Some((order, report)), cx);
         }
     }
 
-    pub(super) fn visit(&mut self, link: Link, automatic: bool, cx: &mut Context<'_, Self>) {
+    pub(super) fn visit(
+        &mut self,
+        link: Link,
+        automatic: Option<(usize, usize)>,
+        cx: &mut Context<'_, Self>,
+    ) {
         let navigation = self.master.navigate();
         cx.notify();
         let Some(target) = self
@@ -145,40 +141,51 @@ impl Desktop {
             .nav
             .machines
             .iter()
-            .find(|m| m.label == link.machine)
+            .find(|m| m.label.eq_ignore_ascii_case(&link.machine))
             .and_then(|m| m.target.clone())
         else {
             self.master.chat.warning = format!("I can't reach {}.", link.machine);
             return;
         };
-        if automatic {
-            self.master.chat.follow = Some(Follow::Opening);
-        }
-        let boot = target.boot_id().to_owned();
+        let Some(proof) = link.probe(target.boot_id(), 0) else {
+            self.master.chat.warning = "The original agent is no longer available.".into();
+            return;
+        };
+        self.master.chat.follow = automatic.map(|(order, report)| Follow::Opening(order, report));
+        let deadline = std::time::Instant::now() + crate::limits::OPEN_PANE_TIMEOUT;
+        let (tx, rx) = tokio::sync::oneshot::channel();
         let machine = link.machine.clone();
         let pane = link.pane_id;
-        cx.spawn(async move |this, cx| {
-            let valid = cx.background_executor()
-                .spawn(async move { live_link(&link, &boot) }).await;
+        let _sent = self.actions.send(crate::Action::Verify(target.clone(), link, tx));
+        self.master.chat.probe = Some(cx.spawn(async move |this, cx| {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let valid = tokio::select! {
+                answer = rx => matches!(answer, Ok(crate::session::Verification::Live)),
+                () = cx.background_executor().timer(remaining) => false,
+            };
             let _result = this.update(cx, |this, cx| {
                 if this.master.chat.navigation != navigation {
                     return;
                 }
-                if automatic && this.jump_obstructed() {
+                if let Some((order, report)) = automatic
+                    && (this.jump_obstructed()
+                        || !matches!(this.master.chat.candidate(order), Ok(Some((index, current)))
+                            if index == report && current.confirms(&machine, target.boot_id(), &proof)))
+                {
                     this.master.interrupt_jump();
                     return;
                 }
                 let current = this.display.nav.machines.iter()
-                    .find(|m| m.label == machine)
+                    .find(|m| m.label.eq_ignore_ascii_case(&machine))
                     .and_then(|m| m.target.as_ref());
-                if valid && current == Some(&target) {
-                    // While drive read runs, a spoken order leaves the
-                    // original pane painted and accepting input.
+                if valid && current == Some(&target) && std::time::Instant::now() < deadline {
+                    // A spoken order leaves the original pane accepting input
+                    // until its probe succeeds.
                     if !this.master.open {
                         this.show_master(true, cx);
-                        this.master.chat.follow = Some(Follow::Opening);
+                        this.master.chat.follow = automatic.map(|(o, r)| Follow::Opening(o, r));
                     }
-                    this.open_chat_pane(this.master.chat.navigation, target, pane, cx);
+                    this.open_chat_pane(this.master.chat.navigation, target, pane, deadline, cx);
                     return;
                 }
                 this.master.interrupt_jump();
@@ -187,31 +194,8 @@ impl Desktop {
                 );
                 cx.notify();
             });
-        }).detach();
+        }));
     }
-}
-
-fn live_link(link: &Link, boot: &str) -> bool {
-    let Ok(executable) = shepr_platform::launch_executable() else {
-        return false;
-    };
-    let Some(parent) = executable.parent() else {
-        return false;
-    };
-    let Ok(output) = shepr_platform::child_command(parent.join("shepr"), parent)
-        .args([
-            "drive",
-            "read",
-            "--",
-            &link.machine,
-            &link.pane_id.to_string(),
-        ])
-        .output()
-    else {
-        return false;
-    };
-    output.status.success()
-        && serde_json::from_slice(&output.stdout).is_ok_and(|row| link.matches(boot, &row))
 }
 
 #[cfg(test)]
@@ -220,6 +204,7 @@ mod tests {
 
     use super::super::{Conversation, Page, Poll, tests::master};
     use serde_json::json;
+    use shepr_api::schema::master::{Action, Event};
 
     fn page(events: Vec<Event>) -> Poll {
         let end = events.len();
@@ -289,15 +274,9 @@ mod tests {
         for mut window in [other, observer] {
             assert!(window.chat.requested().is_none());
         }
-        let link = sender.chat.requested().expect("live link");
-        let row = json!({"machine":"bygg","boot_id":"remote","pane_id":"w3:p1","agent":"claude"});
-        assert!(link.matches("remote", &row));
-        assert!(!link.matches("local", &row));
-        for field in ["agent", "machine", "pane_id", "origin", "boot_id"] {
-            let mut stale = row.clone();
-            stale[field] = json!("different");
-            assert!(!link.matches("remote", &stale));
-        }
+        let (_, _, link) = sender.chat.requested().expect("live link");
+        assert!(link.probe("remote", 1).is_some());
+        assert!(link.probe("local", 1).is_none());
         assert!(sender.chat.requested().is_none());
     }
 
@@ -361,7 +340,7 @@ mod tests {
         }
         let mut m = master();
         let navigation = m.navigate();
-        m.chat.follow = Some(Follow::Opening);
+        m.chat.follow = Some(Follow::Opening(0, 2));
         m.paste("new draft");
         assert!(!m.current_navigation(navigation));
     }
@@ -420,6 +399,25 @@ mod tests {
     }
 
     #[test]
+    fn a_session_boundary_retires_an_opening_even_without_a_new_owner() {
+        for boundary in [Event::NewSession, Event::Held { text: "later".into() }] {
+            let mut m = issued();
+            let mut read = page(existing());
+            read.sent = true;
+            read.order = Some(0);
+            m.update(Some("chat"), read);
+            let (order, report, _) = m.chat.requested().expect("candidate");
+            let navigation = m.navigate();
+            m.chat.follow = Some(Follow::Opening(order, report));
+            let mut events = existing();
+            events.push(boundary);
+            m.update(None, page(events));
+            assert!(m.chat.follow.is_none());
+            assert_ne!(m.chat.navigation, navigation);
+        }
+    }
+
+    #[test]
     fn pane_input_cancels_even_during_verification_and_frame_wait() {
         for open in [false, true] {
             let mut m = issued();
@@ -427,7 +425,7 @@ mod tests {
             m.owner_input();
             assert!(m.chat.follow.is_none());
             let nav = m.navigate();
-            m.chat.follow = Some(Follow::Opening);
+            m.chat.follow = Some(Follow::Opening(0, 2));
             m.owner_input();
             assert_ne!(m.chat.navigation, nav);
         }

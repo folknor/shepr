@@ -86,42 +86,23 @@ impl ApiReport {
     }
 }
 
-/// A runtime payload that passed admission, bound to the pane and the runtime
-/// generation that produced it. Admission is the only way to make one.
-#[derive(Debug)]
-pub(crate) struct AdmittedPane {
-    pub(crate) pane_id: PaneId,
-    generation: RuntimeGeneration,
-    pub(crate) event: RuntimeEvent,
-}
-
-impl AdmittedPane {
-    /// The pane's death, or the payload back when it is anything else.
-    pub(crate) fn into_death(self) -> Result<PaneDeath, Self> {
-        match self.event {
-            RuntimeEvent::PaneDied { ending, ended_at } => Ok(PaneDeath {
-                pane_id: self.pane_id,
-                generation: self.generation,
-                ending,
-                ended_at,
-            }),
-            event => Err(Self {
-                pane_id: self.pane_id,
-                generation: self.generation,
-                event,
-            }),
-        }
-    }
-}
-
-/// What the App's reducer takes from the server socket's transport: an event
-/// that passed admission, one value per admission path.
+/// Admission separates client delivery and exit preparation from updates
+/// the app can apply immediately. Only the latter reach the app reducer.
 #[derive(Debug)]
 pub(crate) enum Admitted {
-    /// A pane runtime's payload from its current generation.
-    Pane(AdmittedPane),
-    /// The Git worker's answer, which has no pane runtime to check.
+    Clipboard { pane_id: PaneId, content: Vec<u8> },
+    Death(PaneDeath),
+    Update(AdmittedUpdate),
+}
+
+#[derive(Debug)]
+pub(crate) enum AdmittedUpdate {
     GitRefreshed(shepr_git::RefreshOutcome<shepr_protocol::WorkspaceId>),
+    LaunchSettled {
+        pane_id: PaneId,
+        settlement: shepr_mux::pane::LaunchSettlement,
+    },
+    State(StateEvent),
 }
 
 /// A pane's child process exit, as its admitted runtime reported it.
@@ -133,14 +114,10 @@ pub(crate) struct PaneDeath {
     ended_at: Instant,
 }
 
+#[cfg(test)]
 impl PaneDeath {
-    /// The death back in the envelope it arrived in.
-    pub(crate) fn into_envelope(self) -> AppEvent {
-        RuntimeEvent::PaneDied {
-            ending: self.ending,
-            ended_at: self.ended_at,
-        }
-        .enveloped(self.pane_id, self.generation)
+    pub(crate) fn producer(&self) -> (PaneId, RuntimeGeneration) {
+        (self.pane_id, self.generation)
     }
 }
 
@@ -171,13 +148,40 @@ pub(crate) struct PreparedPaneExit {
     decision: CheckpointDecision,
 }
 
+/// Only a prepared hold can enter the replay queue. Keep the producer
+/// and checkpoint together until removal, without rebuilding an event envelope.
+#[derive(Debug)]
+pub(crate) struct HeldPaneExit {
+    death: PaneDeath,
+    checkpoint_generation: CheckpointGeneration,
+}
+
+impl HeldPaneExit {
+    pub(crate) fn generation(&self) -> CheckpointGeneration {
+        self.checkpoint_generation
+    }
+
+    pub(crate) fn into_prepared(self) -> PreparedPaneExit {
+        PreparedPaneExit {
+            death: self.death,
+            decision: CheckpointDecision::Held(self.checkpoint_generation),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn producer(&self) -> (PaneId, RuntimeGeneration) {
+        self.death.producer()
+    }
+}
+
 impl PreparedPaneExit {
-    /// A death that was held for the checkpoint of `generation` and is
-    /// replayed now: it was decided as checkpointed.
-    pub(crate) fn replayed(death: PaneDeath, generation: CheckpointGeneration) -> Self {
-        Self {
-            death,
-            decision: CheckpointDecision::Held(generation),
+    pub(crate) fn into_ready(self) -> Result<Self, HeldPaneExit> {
+        match self.held_generation() {
+            Some(checkpoint_generation) => Err(HeldPaneExit {
+                death: self.death,
+                checkpoint_generation,
+            }),
+            None => Ok(self),
         }
     }
 
@@ -189,11 +193,6 @@ impl PreparedPaneExit {
             | CheckpointDecision::Settled
             | CheckpointDecision::Released => None,
         }
-    }
-
-    /// The death back in the envelope it arrived in, to hold it.
-    pub(crate) fn into_envelope(self) -> AppEvent {
-        self.death.into_envelope()
     }
 
     fn checkpointed(&self) -> bool {
@@ -259,20 +258,81 @@ impl App {
     /// envelope, and the transport type has no bare form of one. API reports
     /// enter through `handle_api_report`.
     pub(crate) fn admit_event(&self, ev: AppEvent) -> Option<Admitted> {
-        match ev {
+        let (pane_id, generation, event) = match ev {
             AppEvent::Runtime {
                 pane_id,
                 generation,
                 event,
-            } => self
-                .runtime_generation_is_current(pane_id, generation)
-                .then_some(Admitted::Pane(AdmittedPane {
+            } => (pane_id, generation, *event),
+            AppEvent::GitStatusRefreshed { outcome } => {
+                return Some(Admitted::Update(AdmittedUpdate::GitRefreshed(outcome)));
+            }
+        };
+        let runtime = self.terminal_runtimes.get(&pane_id)?;
+        if runtime.generation() != generation {
+            return None;
+        }
+
+        // A detector tick can race the exit watcher. Only the exit reason
+        // can release a resume identity once the child has exited or an
+        // ending was decided. Final cwd, clipboard and launch reports still
+        // belong to this runtime.
+        let update = match event {
+            RuntimeEvent::ClipboardWrite { content } => {
+                return Some(Admitted::Clipboard { pane_id, content });
+            }
+            RuntimeEvent::PaneDied { ending, ended_at } => {
+                return Some(Admitted::Death(PaneDeath {
                     pane_id,
                     generation,
-                    event: *event,
-                })),
-            AppEvent::GitStatusRefreshed { outcome } => Some(Admitted::GitRefreshed(outcome)),
-        }
+                    ending,
+                    ended_at,
+                }));
+            }
+            RuntimeEvent::PaneLaunchSettled { settlement } => {
+                AdmittedUpdate::LaunchSettled { pane_id, settlement }
+            }
+            RuntimeEvent::OwnerObserved(observation) => {
+                if observation.runtime != generation || runtime.detector_observations_ended() {
+                    return None;
+                }
+                AdmittedUpdate::State(StateEvent::OwnerObserved {
+                    pane_id,
+                    observation,
+                })
+            }
+            RuntimeEvent::StateChanged {
+                tenure,
+                agent,
+                detection,
+                observed_at,
+            } => {
+                if runtime.detector_observations_ended() {
+                    return None;
+                }
+                let applied = self
+                    .state
+                    .terminal(pane_id)
+                    .and_then(shepr_mux::terminal::TerminalState::owner_observation);
+                let published = runtime.owner_watch().current();
+                if applied.map_or(0, |o| o.tenure) != tenure
+                    || published.is_some_and(|o| o.tenure != tenure)
+                {
+                    return None;
+                }
+                AdmittedUpdate::State(StateEvent::StateChanged {
+                    pane_id,
+                    agent,
+                    detection,
+                    process_exited: false,
+                    observed_at,
+                })
+            }
+            RuntimeEvent::TerminalCwdReported { cwd } => {
+                AdmittedUpdate::State(StateEvent::TerminalCwdReported { pane_id, cwd })
+            }
+        };
+        Some(Admitted::Update(update))
     }
 
     fn runtime_generation_is_current(
@@ -298,10 +358,14 @@ impl App {
         changed || projection_changed
     }
 
-    /// Applies an event that has already passed `admit_event`.
-    pub(crate) fn handle_admitted_event(&mut self, admitted: Admitted) -> bool {
-        let (changed, projection_changed) =
-            self.observe_projection_change(|app| app.apply_admitted(admitted));
+    pub(crate) fn handle_admitted_event(&mut self, update: AdmittedUpdate) -> bool {
+        let (changed, projection_changed) = self.observe_projection_change(|app| match update {
+            AdmittedUpdate::GitRefreshed(outcome) => app.handle_git_status_refreshed(outcome),
+            AdmittedUpdate::LaunchSettled { pane_id, settlement } => {
+                app.handle_pane_launch_settled(pane_id, settlement)
+            }
+            AdmittedUpdate::State(event) => app.apply_runtime_state_event(event),
+        });
         changed || projection_changed
     }
 
@@ -329,7 +393,10 @@ impl App {
             .get(&pane_id)
             .and_then(|r| r.owner_watch().latest_presence())
         {
-            self.apply_runtime_state_event(pane_id, RuntimeEvent::OwnerObserved(observation));
+            self.apply_runtime_state_event(StateEvent::OwnerObserved {
+                pane_id,
+                observation,
+            });
         }
         self.publish_pane_process_exit(pane_id, ending, death.ended_at);
         // This probe decides whether to checkpoint before removal is allowed.
@@ -351,12 +418,8 @@ impl App {
 
     /// Finishes a pane exit whose publication and checkpoint decision the App
     /// already made, as that decision says. The death's runtime generation is
-    /// checked again here, next to the removal it guards. On the server's
-    /// path this repeats the admission the same pass just made (a held exit
-    /// waits as an envelope and is admitted afresh when replayed), so in
-    /// production it never refuses; it stays because a `PreparedPaneExit` is
-    /// a value a caller could keep past its runtime, and admission is a pure
-    /// lookup with no effect to apply twice.
+    /// checked again here because a replacement can take the same pane id
+    /// while a checkpoint holds the original death.
     pub(crate) fn handle_prepared_pane_exit(&mut self, prepared: &PreparedPaneExit) -> bool {
         if prepared
             .held_generation()
@@ -374,15 +437,6 @@ impl App {
         changed || projection_changed
     }
 
-    fn apply_admitted(&mut self, admitted: Admitted) -> bool {
-        match admitted {
-            Admitted::GitRefreshed(outcome) => self.handle_git_status_refreshed(outcome),
-            Admitted::Pane(AdmittedPane { pane_id, event, .. }) => {
-                self.apply_pane_event(pane_id, event)
-            }
-        }
-    }
-
     // A successor can already be established while its event waits for
     // queue space. Only catch up to its presence. A later absence must
     // still be resolved against the actual time and reason of pane death.
@@ -398,73 +452,18 @@ impl App {
         self.label_arrived_agents();
     }
 
-    fn apply_pane_event(&mut self, pane_id: PaneId, event: RuntimeEvent) -> bool {
-        match event {
-            // The headless server forwards a clipboard write to the clients;
-            // there is no state to change. Pane removal requires the
-            // preparation path, including its durable hold:
-            // `handle_prepared_pane_exit`.
-            RuntimeEvent::ClipboardWrite { .. } | RuntimeEvent::PaneDied { .. } => false,
-            RuntimeEvent::PaneLaunchSettled { settlement } => {
-                self.handle_pane_launch_settled(pane_id, settlement)
-            }
-            event @ (RuntimeEvent::OwnerObserved(_) | RuntimeEvent::StateChanged { .. }) => {
-                // A detector tick can finish before the watcher publishes
-                // PaneDied. Once any observer decided the pane ended, or the
-                // child exited before its watcher records that decision, only
-                // the exit reason can decide whether to release the resume
-                // identity. Checkpoints independently catch up to successors.
-                if self
-                    .terminal_runtimes
-                    .get(&pane_id)
-                    .is_some_and(shepr_mux::pane::PaneRuntime::detector_observations_ended)
-                {
-                    return false;
-                }
-                match &event {
-                    RuntimeEvent::OwnerObserved(o)
-                        if !self.runtime_generation_is_current(pane_id, o.runtime) =>
-                    {
-                        return false;
-                    }
-                    RuntimeEvent::StateChanged { tenure, .. } => {
-                        let applied = self
-                            .state
-                            .terminal(pane_id)
-                            .and_then(shepr_mux::terminal::TerminalState::owner_observation);
-                        let published = self
-                            .terminal_runtimes
-                            .get(&pane_id)
-                            .and_then(|r| r.owner_watch().current());
-                        if applied.map_or(0, |o| o.tenure) != *tenure
-                            || published.is_some_and(|o| o.tenure != *tenure)
-                        {
-                            return false;
-                        }
-                    }
-                    _ => {}
-                }
-                self.apply_runtime_state_event(pane_id, event)
-            }
-            event @ RuntimeEvent::TerminalCwdReported { .. } => {
-                self.apply_runtime_state_event(pane_id, event)
-            }
-        }
-    }
-
-    /// Applies a runtime payload that is a state-level event.
-    fn apply_runtime_state_event(&mut self, pane_id: PaneId, event: RuntimeEvent) -> bool {
-        let Some(event) = StateEvent::from_runtime(pane_id, event) else {
-            return false;
+    fn apply_runtime_state_event(&mut self, event: StateEvent) -> bool {
+        let observed_owner = match &event {
+            StateEvent::OwnerObserved { pane_id, .. } => Some(*pane_id),
+            _ => None,
         };
-        let observed_owner = matches!(event, StateEvent::OwnerObserved { .. });
         let terminal_cwd_reported = matches!(event, StateEvent::TerminalCwdReported { .. });
         // A cwd report changes only the projection (the state update reports
         // Unchanged), so the projection revision is what says the cwd moved.
         let projection_before = self.state.shell_projection_revision();
         let state_changed =
             self.state.handle_state_event(event) != super::actions::StateUpdate::Unchanged;
-        if observed_owner {
+        if let Some(pane_id) = observed_owner {
             self.drive.reconcile(&self.state, pane_id);
         }
         self.apply_lifecycle_authority_changes();
@@ -620,8 +619,8 @@ impl App {
     /// applied this way: its removal needs `prepare_pane_exit`.
     pub(crate) fn handle_internal_event_with_view_change(&mut self, ev: AppEvent) -> bool {
         match self.admit_event(ev) {
-            Some(admitted) => self.handle_admitted_event(admitted),
-            None => false,
+            Some(Admitted::Update(update)) => self.handle_admitted_event(update),
+            Some(Admitted::Clipboard { .. } | Admitted::Death(_)) | None => false,
         }
     }
 
@@ -943,13 +942,20 @@ mod runtime_generation_tests {
         let discarded = shepr_mux::pane::PaneRuntime::test_with_screen_bytes(20, 5, b"");
         let generation = discarded.generation();
         drop(discarded);
-        let died = || PaneDeath {
+        let death = PaneDeath {
             pane_id,
             generation,
             ending: PaneEnding::new(PaneEndReason::Signalled),
             ended_at: std::time::Instant::now(),
         };
-        assert!(!app.handle_internal_event_with_view_change(died().into_envelope()));
+        let event = RuntimeEvent::PaneDied {
+            ending: death.ending,
+            ended_at: death.ended_at,
+        };
+        assert!(
+            app.admit_event(event.enveloped(pane_id, generation))
+                .is_none()
+        );
         assert!(app.state.ws(0).tree().contains(pane_id));
         assert_eq!(
             app.state
@@ -972,8 +978,8 @@ mod runtime_generation_tests {
         assert_ne!(generation, replacement_generation);
         app.insert_test_runtime(pane_id, replacement);
         // This also covers a checkpointed exit replayed after replacement:
-        // its original envelope is checked again before any removal.
-        assert!(!app.handle_prepared_pane_exit(&PreparedPaneExit::settled(died())));
+        // its original generation is checked again before any removal.
+        assert!(!app.handle_prepared_pane_exit(&PreparedPaneExit::settled(death)));
         assert!(app.state.ws(0).tree().contains(pane_id));
         assert!(
             app.admit_event(
@@ -988,7 +994,7 @@ mod runtime_generation_tests {
     }
 
     #[test]
-    fn admission_binds_a_runtime_payload_to_its_pane_and_passes_the_git_answer() {
+    fn admission_separates_clipboard_and_death_from_git_updates() {
         let mut app = App::new(&shepr_config::ServerConfig::default());
         let workspace = shepr_mux::workspace::Workspace::test_new("admission");
         let pane_id = workspace.tree().root();
@@ -996,63 +1002,35 @@ mod runtime_generation_tests {
         let runtime = shepr_mux::pane::PaneRuntime::test_with_screen_bytes(20, 5, b"");
         let generation = runtime.generation();
         app.insert_test_runtime(pane_id, runtime);
-        let Some(Admitted::Pane(admitted)) = app.admit_event(
+        let Some(Admitted::Clipboard {
+            pane_id: writer,
+            content,
+        }) = app.admit_event(
             RuntimeEvent::ClipboardWrite {
-                content: Vec::new(),
+                content: b"copy".to_vec(),
             }
             .enveloped(pane_id, generation),
         ) else {
-            panic!("a current runtime's payload is admitted as a pane event");
+            panic!("expected a clipboard write");
         };
-        assert_eq!(admitted.pane_id, pane_id);
-        assert!(matches!(
-            admitted.event,
-            RuntimeEvent::ClipboardWrite { .. }
-        ));
+        assert_eq!(writer, pane_id);
+        assert_eq!(content.as_slice(), b"copy");
         assert!(matches!(
             app.admit_event(AppEvent::GitStatusRefreshed {
                 outcome: shepr_git::RefreshOutcome::empty(),
             }),
-            Some(Admitted::GitRefreshed(_))
+            Some(Admitted::Update(AdmittedUpdate::GitRefreshed(_)))
         ));
-    }
-
-    #[test]
-    fn an_admitted_death_is_separated_from_other_payloads_and_keeps_its_envelope() {
-        let mut app = App::new(&shepr_config::ServerConfig::default());
-        let workspace = shepr_mux::workspace::Workspace::test_new("death");
-        let pane_id = workspace.tree().root();
-        app.state.test_set_workspaces(vec![workspace]);
-        let runtime = shepr_mux::pane::PaneRuntime::test_with_screen_bytes(20, 5, b"");
-        let generation = runtime.generation();
-        app.insert_test_runtime(pane_id, runtime);
-        let admit = |app: &App, event: RuntimeEvent| match app
-            .admit_event(event.enveloped(pane_id, generation))
-        {
-            Some(Admitted::Pane(admitted)) => admitted,
-            other => panic!("expected an admitted pane event, got {other:?}"),
-        };
-        let state_changed = admit(
-            &app,
-            RuntimeEvent::StateChanged {
-                tenure: 0,
-                agent: Some(Agent::Codex),
-                detection: shepr_detect::Detection::new(AgentState::Working, false),
-                observed_at: app.clock.now,
-            },
-        );
-        assert!(state_changed.into_death().is_err());
-        let death = admit(
-            &app,
+        let Some(Admitted::Death(death)) = app.admit_event(
             RuntimeEvent::PaneDied {
                 ending: PaneEnding::new(PaneEndReason::Exited),
                 ended_at: app.clock.now,
-            },
-        )
-        .into_death()
-        .expect("a death");
-        // Replayed unprepared, a death removes nothing.
-        assert!(!app.handle_internal_event_with_view_change(death.into_envelope()));
+            }
+            .enveloped(pane_id, generation),
+        ) else {
+            panic!("expected a death");
+        };
+        assert_eq!(death.producer(), (pane_id, generation));
         assert!(app.state.ws(0).tree().contains(pane_id));
     }
 
@@ -1100,6 +1078,12 @@ mod runtime_generation_tests {
             RuntimeEvent::ClipboardWrite {
                 content: b"stale".to_vec(),
             },
+            RuntimeEvent::PaneLaunchSettled {
+                settlement: shepr_mux::pane::LaunchSettlement {
+                    kind: shepr_mux::pane::LaunchKind::Fresh,
+                    outcome: shepr_mux::pane::LaunchOutcome::Unconfirmed,
+                },
+            },
             RuntimeEvent::OwnerObserved(shepr_mux::pane::OwnerObservation {
                 runtime: stale,
                 revision: 1,
@@ -1119,6 +1103,17 @@ mod runtime_generation_tests {
         ] {
             assert!(app.admit_event(event.enveloped(pane_id, stale)).is_none());
         }
+        let mismatched_owner = RuntimeEvent::OwnerObserved(shepr_mux::pane::OwnerObservation {
+            runtime: stale,
+            revision: 1,
+            tenure: 0,
+            owner: None,
+            observed_at: app.clock.now,
+        });
+        assert!(
+            app.admit_event(mismatched_owner.enveloped(pane_id, generation))
+                .is_none()
+        );
         assert!(
             app.admit_event(
                 RuntimeEvent::ClipboardWrite {

@@ -12,7 +12,7 @@ mod bar;
 mod devices;
 mod hold;
 mod meter;
-pub(crate) mod preferences;
+mod preferences;
 pub(crate) use meter::Root;
 mod listener;
 mod names;
@@ -21,6 +21,7 @@ mod worker;
 use devices::Device;
 
 use crate::limits::REVIEW_BYTES;
+use crate::preferences::{Key, Saved, Store, Writer};
 use crate::{Action, Desktop, session::SpeechReply};
 use gpui::{Context, Div, Keystroke, prelude::*};
 use shepr_client::WindowDestination;
@@ -156,17 +157,23 @@ pub(super) struct Dictation {
 }
 
 impl Dictation {
-    pub(super) fn new(problems: &mut Vec<String>) -> Self {
-        let choices = listener::Choices::load(problems);
+    #[cfg(test)]
+    pub(crate) fn test_new() -> Self {
+        let scratch = shepr_test_support::ScratchDir::new("voice");
+        Self::new(&mut Store::new(scratch.path().to_owned()))
+    }
+
+    pub(super) fn new(store: &mut Store) -> Self {
+        let choices = listener::Choices::load(store);
         let device = choices.device.clone();
         let english = choices.english;
         Self {
             serial: 0,
-            names: names::Names::load(problems),
+            names: names::Names::load(store),
             gesture: Default::default(),
             worker: Worker::new(choices.model.clone()),
             choices,
-            listener: listener::Listener::load(problems),
+            listener: listener::Listener::load(store),
             panel: Default::default(),
             device,
             picker: None,
@@ -437,32 +444,23 @@ impl Desktop {
 
     fn remember_voice(&mut self, mic: bool, cx: &mut Context<'_, Self>) {
         let v = &mut self.voice;
-        let file = if mic {
-            "microphone.json"
+        if mic {
+            let device = v.device.clone();
+            self.settings.writer.submit(Key::Microphone, None, move |store| {
+                preferences::save_device(store, &device)
+            });
         } else {
-            "dictation-language"
-        };
-        let result = preferences::save(mic.then_some(&v.device), v.language());
-        let failure = result.as_ref().err().map(ToString::to_string);
-        v.listener.saved(file, result);
-        if let Some(error) = failure {
-            worker::failure(&v.device.source, "save preferences", &error);
-            v.notify_briefly("Could not save dictation settings", cx);
-        } else {
-            // A good save replaces the file a problem at launch was about.
-            self.settings
-                .problems
-                .retain(|message| !message.contains(file));
-            if !mic {
-                v.notify_briefly(
-                    if v.english {
-                        "Dictation language: English"
-                    } else {
-                        "Dictation language: Norwegian"
-                    },
-                    cx,
-                );
-            }
+            self.settings.writer.save(Key::Language, v.language().into());
+            v.notify_briefly(format!("Dictation language: {}", v.language()), cx);
+        }
+    }
+
+    pub(super) fn voice_saved(&mut self, saved: Saved, cx: &mut Context<'_, Self>) {
+        let Saved { key, listening, result } = saved;
+        let v = &mut self.voice;
+        v.listener.saved(key, listening, result);
+        if let Some(error) = v.listener.save_errors.get(&key).cloned() {
+            v.notify_briefly(error, cx);
         }
     }
 
@@ -1083,7 +1081,7 @@ mod tests {
     #[test]
     fn errors_and_review_text_survive_picker_and_newer_results() {
         let _env = shepr_test_support::IsolatedEnv::new();
-        let mut voice = Dictation::new(&mut Vec::new());
+        let mut voice = Dictation::test_new();
         voice.retain_result(Some("missing device".into()));
         voice.retain_result(Some("missing device".into()));
         voice.text = "review".into();

@@ -1,9 +1,9 @@
 //! Only allowlisted dimensions leave the worker's host. In particular,
 //! provider labels, raw ids, generations and credential paths stay private.
 use crate::limits::USAGE_STALE_SECONDS;
-use shepr_protocol::usage::{CodexReset, Health, Provider, Reading, Scope, Window};
+use shepr_protocol::usage::{Announcement, Health, Provider, Reading, ResetTime, Scope, Window};
 use shepr_usage::{
-    AccountView, Availability, CodexGroupId, EndpointHealth, FailureClass, Measurement,
+    AccountView, Availability, EndpointHealth, FailureClass, Limit, LimitScope, Measurement,
     ReadFailure, SourceView, UsageSnapshot,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub(super) fn codex_reset(
     schedule: shepr_usage::codex_resets::Schedule,
     now: SystemTime,
-) -> (CodexReset, Option<Duration>) {
+) -> (Announcement, Option<Duration>) {
     let left = schedule
         .at
         .map(|at| at.duration_since(now).unwrap_or_default());
@@ -26,13 +26,16 @@ pub(super) fn codex_reset(
         let following = m.checked_sub(1)?;
         Some(d - Duration::from_secs(following * 60))
     });
-    (
-        CodexReset {
-            banked: schedule.banked,
-            minutes,
-        },
-        next,
-    )
+    let time = match minutes {
+        None => ResetTime::Unspecified,
+        Some(m) => std::num::NonZeroU64::new(m).map_or(ResetTime::Elapsed, ResetTime::In),
+    };
+    let announcement = if schedule.banked {
+        Announcement::Banked(time)
+    } else {
+        Announcement::Regular(time)
+    };
+    (announcement, next)
 }
 
 fn epoch(time: SystemTime) -> Option<u64> {
@@ -96,12 +99,14 @@ const REPLY_PERIODS: [(&str, u64); 2] = [("five_hour", 18000), ("seven_day", 604
 
 /// In-memory only. At most one window per period and launch generation, including
 /// replies that arrive before the credential reader or while detached.
+/// Default is a disabled sink for Master when tracking is absent. Only
+/// the tracking owner creates a live cache and supplies its wakeup.
 #[derive(Clone, Default)]
-pub(in crate::app) struct ReplyLimits(std::sync::Arc<ReplyCache>);
+pub(in crate::app) struct ReplyLimits(Option<std::sync::Arc<ReplyCache>>);
 
 #[derive(Default)]
 struct ReplyCache {
-    windows: std::sync::Mutex<Vec<ReplyWindow>>,
+    accounts: std::sync::Mutex<Vec<ReplyAccount>>,
     refresh: Refresh,
 }
 
@@ -111,18 +116,22 @@ enum Observation {
     StatusLine,
 }
 
-struct ReplyWindow {
+struct ReplyAccount {
     digest: [u8; 32],
+    periods: [Option<ReplyWindow>; REPLY_PERIODS.len()],
+}
+
+struct ReplyWindow {
     window: Window,
     used: f64,
 }
 
 impl ReplyLimits {
     pub(super) fn new(refresh: Refresh) -> Self {
-        Self(std::sync::Arc::new(ReplyCache {
+        Self(Some(std::sync::Arc::new(ReplyCache {
             refresh,
             ..ReplyCache::default()
-        }))
+        })))
     }
 
     pub(in crate::app) fn record(
@@ -131,10 +140,13 @@ impl ReplyLimits {
         info: &serde_json::Value,
         now: SystemTime,
     ) {
+        if self.0.is_none() {
+            return;
+        }
         let Some(at) = epoch(now) else { return };
         // As in t3code's claudeUsageLimits.ts (MIT), only stream events
         // use fractions. get_usage and direct responses use percentages.
-        for (kind, seconds) in REPLY_PERIODS {
+        let samples = REPLY_PERIODS.map(|(kind, seconds)| {
             let parse = |v: &serde_json::Value| {
                 let fraction = v["utilization"].as_f64()?;
                 let reset = v["resetsAt"].as_u64()?;
@@ -143,15 +155,13 @@ impl ReplyLimits {
                 }
                 Some((fraction * 100.0, reset))
             };
-            let Some((used, reset)) = parse(&info["unifiedWindows"][kind]).or_else(|| {
+            parse(&info["unifiedWindows"][kind]).or_else(|| {
                 (info["rateLimitType"] == kind)
                     .then(|| parse(info))
                     .flatten()
-            }) else {
-                continue;
-            };
-            self.observe(digest, at, seconds, used, reset, Observation::MasterReply);
-        }
+            })
+        });
+        self.observe(digest, at, samples, Observation::MasterReply);
     }
 
     pub(in crate::app) fn status(
@@ -161,157 +171,144 @@ impl ReplyLimits {
         now: SystemTime,
     ) {
         let Some(at) = epoch(now) else { return };
-        for ((_, seconds), sample) in REPLY_PERIODS
-            .into_iter()
-            .zip([params.five_hour, params.seven_day])
-        {
-            if let Some(sample) = sample {
-                self.observe(
-                    login.local_digest(),
-                    at,
-                    seconds,
-                    sample.used_percentage,
-                    sample.resets_at,
-                    Observation::StatusLine,
-                );
-            }
-        }
+        let samples = [params.five_hour, params.seven_day]
+            .map(|sample| sample.map(|w| (w.used_percentage, w.resets_at)));
+        self.observe(login.local_digest(), at, samples, Observation::StatusLine);
     }
 
+    /// Commit both periods under one lock. Missing or rejected samples leave
+    /// their period alone. Only a changed login moves to the back of the queue.
     fn observe(
         &self,
         digest: [u8; 32],
         at: u64,
-        seconds: u64,
-        used: f64,
-        reset: u64,
+        samples: [Option<(f64, u64)>; REPLY_PERIODS.len()],
         source: Observation,
     ) {
-        if reset <= at || reset - at > seconds {
-            return;
-        }
-        if !(0.0..=100.0).contains(&used) {
-            return;
-        }
-        // Converting stream fractions to percentages can put 0.29 just
-        // below the status line's 29. Compare at a millionth of a point.
-        let used = (used * 1e6).round() / 1e6;
-        let window = Window {
-            inactive: false,
-            reply_at: Some(at),
-            scope: Scope::Main,
-            seconds: Some(seconds),
-            remaining_percent: remaining(Some(used)),
-            reset_at: Some(reset),
-        };
-        let mut cache = self
-            .0
-            .windows
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Idle panes redraw old replies. No sequence is available across
-        // panes, so retain the highest observed use for a given reset.
-        if let Some(entry) = cache
-            .iter_mut()
-            .find(|entry| entry.digest == digest && entry.window.seconds == Some(seconds))
-        {
-            if entry.window.reset_at > Some(reset) || entry.window.reply_at > Some(at) {
-                return;
-            }
-            if entry.window.reset_at == Some(reset) && entry.used >= used {
-                // Only the stream can confirm an unchanged level with a fresh reply.
-                if matches!(source, Observation::MasterReply)
-                    && entry.used.total_cmp(&used).is_eq()
-                    && entry.window.reply_at < Some(at)
-                {
-                    entry.window.reply_at = Some(at);
-                    self.0.refresh.request();
-                }
-                return;
-            }
-        }
-        cache.retain(|entry| {
-            entry.window.reset_at > Some(at)
-                && !(entry.digest == digest && entry.window.seconds == Some(seconds))
-        });
-        cache.push(ReplyWindow {
+        let Some(cache) = &self.0 else { return };
+        let mut accounts = cache.live(at);
+        let index = accounts.iter().position(|a| a.digest == digest);
+        let mut fresh = ReplyAccount {
             digest,
-            window,
-            used,
-        });
-        if cache.len() > crate::limits::REPLY_LIMIT_ACCOUNTS * REPLY_PERIODS.len() {
-            cache.remove(0);
+            periods: [None, None],
+        };
+        let account = index.map_or(&mut fresh, |i| &mut accounts[i]);
+        let mut changed = false;
+        for ((slot, (_, seconds)), sample) in account.periods.iter_mut().zip(REPLY_PERIODS).zip(samples) {
+            let Some((used, reset)) = sample else { continue };
+            if reset <= at || reset - at > seconds || !(0.0..=100.0).contains(&used) {
+                continue;
+            }
+            // A stream fraction of 0.29 can fall just below the status
+            // line's 29. Compare at a millionth of a percentage point.
+            let used = (used * 1e6).round() / 1e6;
+            if let Some(entry) = slot {
+                if entry.window.reset_at > Some(reset) || entry.window.reply_at > Some(at) {
+                    continue;
+                }
+                // Idle panes redraw old replies. Only a new stream reply
+                // can confirm unchanged use at the same reset.
+                if entry.window.reset_at == Some(reset) && entry.used >= used {
+                    if matches!(source, Observation::MasterReply)
+                        && entry.used.total_cmp(&used).is_eq()
+                        && entry.window.reply_at < Some(at)
+                    {
+                        entry.window.reply_at = Some(at);
+                        changed = true;
+                    }
+                    continue;
+                }
+            }
+            *slot = Some(ReplyWindow {
+                used,
+                window: Window {
+                    inactive: false,
+                    reply_at: Some(at),
+                    scope: Scope::Main,
+                    seconds: Some(seconds),
+                    remaining_percent: remaining(Some(used)),
+                    reset_at: Some(reset),
+                },
+            });
+            changed = true;
         }
-        self.0.refresh.request();
+        if changed {
+            let updated = index.map_or(fresh, |i| accounts.remove(i));
+            accounts.push(updated);
+            if accounts.len() > crate::limits::REPLY_LIMIT_ACCOUNTS {
+                accounts.remove(0);
+            }
+        }
+        drop(accounts);
+        if changed {
+            cache.refresh.request();
+        }
     }
 
     fn windows(&self, digest: [u8; 32], now: u64) -> Vec<Window> {
-        let mut cache = self
-            .0
-            .windows
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.retain(|entry| entry.window.reset_at > Some(now));
-        let mut result: Vec<_> = cache
+        let Some(cache) = &self.0 else { return Vec::new() };
+        cache.live(now)
             .iter()
-            .filter(|entry| entry.digest == digest)
+            .find(|a| a.digest == digest)
+            .into_iter()
+            .flat_map(|a| a.periods.iter().flatten())
             .map(|entry| entry.window.clone())
-            .collect();
-        result.sort_by_key(|w| w.seconds);
-        result
+            .collect()
+    }
+}
+
+impl ReplyCache {
+    fn live(&self, now: u64) -> std::sync::MutexGuard<'_, Vec<ReplyAccount>> {
+        let mut accounts = self.accounts.lock().unwrap_or_else(|error| {
+            // A writer may have stopped between periods. Drop the batch
+            // and start empty before making the cache readable again.
+            let mut guard = error.into_inner();
+            guard.clear();
+            self.accounts.clear_poison();
+            guard
+        });
+        accounts.retain_mut(|account| {
+            for period in &mut account.periods {
+                if period.as_ref().is_some_and(|w| w.window.reset_at <= Some(now)) {
+                    *period = None;
+                }
+            }
+            account.periods.iter().any(Option::is_some)
+        });
+        accounts
     }
 }
 
 fn windows(measurement: &Measurement) -> Vec<Window> {
-    match measurement {
-        Measurement::Claude(m) => m
-            .limits
-            .iter()
-            .map(|limit| {
-                let scope = match limit.model.as_deref() {
-                    Some(name) if name.eq_ignore_ascii_case("fable") => Scope::Fable,
-                    Some(name) if name.eq_ignore_ascii_case("opus") => Scope::Opus,
-                    Some(name) if name.eq_ignore_ascii_case("sonnet") => Scope::Sonnet,
-                    None if limit.surface.is_none()
-                        && matches!(
-                            limit.kind.as_str(),
-                            "session" | "weekly_all" | "five_hour" | "seven_day"
-                        ) =>
-                    {
-                        Scope::Main
-                    }
-                    _ => Scope::Other,
-                };
-                Window {
-                    inactive: limit.is_active == Some(false),
-                    reply_at: None,
-                    scope,
-                    seconds: limit.duration.map(|d| d.as_secs()),
-                    remaining_percent: remaining(limit.used_percent),
-                    reset_at: limit.resets_at.and_then(epoch),
-                }
-            })
-            .collect(),
-        Measurement::Codex(m) => m
-            .groups
-            .iter()
-            .flat_map(|g| {
-                let scope = if g.id == CodexGroupId::Main {
-                    Scope::Main
-                } else {
-                    Scope::Other
-                };
-                g.primary.iter().chain(&g.secondary).map(move |w| Window {
-                    inactive: false,
-                    reply_at: None,
-                    scope,
-                    seconds: w.limit_window.map(|d| d.as_secs()),
-                    remaining_percent: remaining(w.used_percent),
-                    reset_at: w.resets_at(m.observed_at).and_then(epoch),
-                })
-            })
-            .collect(),
-    }
+    measurement
+        .limits
+        .iter()
+        .map(|limit| {
+            // Name every published dimension here so a new worker field
+            // requires a projection decision.
+            let Limit {
+                scope,
+                duration,
+                used_percent,
+                resets_at,
+                inactive,
+            } = *limit;
+            Window {
+                inactive,
+                reply_at: None,
+                scope: match scope {
+                    LimitScope::Main => Scope::Main,
+                    LimitScope::Opus => Scope::Opus,
+                    LimitScope::Sonnet => Scope::Sonnet,
+                    LimitScope::Fable => Scope::Fable,
+                    LimitScope::Other => Scope::Other,
+                },
+                seconds: duration.map(|d| d.as_secs()),
+                remaining_percent: remaining(used_percent),
+                reset_at: resets_at.and_then(epoch),
+            }
+        })
+        .collect()
 }
 
 fn failure_health(failure: FailureClass) -> Health {
@@ -319,7 +316,7 @@ fn failure_health(failure: FailureClass) -> Health {
         FailureClass::Timeout => Health::Timeout,
         FailureClass::Response => Health::InvalidResponse,
         FailureClass::Status(code) => Health::Http(code),
-        FailureClass::Dns | FailureClass::Connect | FailureClass::Tls | FailureClass::Transport => {
+        FailureClass::Connect | FailureClass::Tls | FailureClass::Transport => {
             Health::Network
         }
     }
@@ -347,9 +344,9 @@ fn source_health(source: &SourceView) -> Health {
         | Availability::Unreadable {
             persistent: false, ..
         } => Health::Pending,
-        Availability::Usable { .. } => match source.identity_health {
-            Some(EndpointHealth::Throttled { .. }) => Health::Throttled,
-            Some(EndpointHealth::Failing { failure, .. }) => failure_health(failure),
+        Availability::Usable => match source.identity_health {
+            Some(EndpointHealth::Throttled) => Health::Throttled,
+            Some(EndpointHealth::Failing { failure }) => failure_health(failure),
             _ => Health::Pending,
         },
     }
@@ -406,7 +403,7 @@ fn stale(observed: Option<u64>, now: u64) -> bool {
 }
 
 fn account(a: &AccountView, now: u64, sources: &[SourceView]) -> Reading {
-    let observed_at = a.measurement.as_ref().and_then(|m| epoch(m.observed_at()));
+    let observed_at = a.measurement.as_ref().and_then(|m| epoch(m.observed_at));
     let health = match a.usage {
         _ if !a.has_usable_credential => sources
             .iter()
@@ -415,10 +412,10 @@ fn account(a: &AccountView, now: u64, sources: &[SourceView]) -> Reading {
             .find(|h| *h != Health::Pending)
             .unwrap_or(Health::Pending),
         EndpointHealth::Pending => Health::Pending,
-        EndpointHealth::Failing { failure, .. } => failure_health(failure),
-        EndpointHealth::Throttled { .. } => Health::Throttled,
-        EndpointHealth::Ok { .. } if stale(observed_at, now) => Health::Stale,
-        EndpointHealth::Ok { .. } => Health::Current,
+        EndpointHealth::Failing { failure } => failure_health(failure),
+        EndpointHealth::Throttled => Health::Throttled,
+        EndpointHealth::Ok if stale(observed_at, now) => Health::Stale,
+        EndpointHealth::Ok => Health::Current,
     };
     let mut windows = a.measurement.as_ref().map_or_else(Vec::new, windows);
     windows.sort_by_key(|w| (w.scope != Scope::Main, w.seconds));
@@ -525,11 +522,10 @@ pub(super) fn project(
 ) -> Vec<Reading> {
     let seconds = epoch(now).unwrap_or_default();
     let minute = seconds / 60;
-    // A previous login's cached sample no longer describes this host.
+    // The worker publishes only accounts still held by a source.
     let mut readings: Vec<_> = snapshot
         .accounts
         .iter()
-        .filter(|a| !a.sources.is_empty())
         .map(|a| {
             let mut reading = account(a, seconds, &snapshot.sources);
             if a.has_usable_credential
@@ -570,7 +566,7 @@ pub(super) fn project(
         // another account. Report missing files once per absent provider.
         if source.availability != Availability::Missing {
             readings.push(unavailable(
-                provider(source.locator.provider),
+                provider(source.provider),
                 source_health(source),
                 minute,
             ));
@@ -592,7 +588,7 @@ pub(super) fn project(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shepr_usage::{AccountKey, CodexGroup, CodexMeasurement, CodexWindow};
+    use shepr_usage::AccountKey;
 
     #[test]
     fn codex_reset_counts_down_on_each_minute_boundary_and_stops_at_zero() {
@@ -609,21 +605,22 @@ mod tests {
             (0, 0, None),
         ] {
             let (reset, next) = codex_reset(schedule, at - Duration::from_secs(before));
-            assert!(reset.banked);
-            assert_eq!(reset.minutes, Some(minutes));
+            let time = std::num::NonZeroU64::new(minutes).map_or(ResetTime::Elapsed, ResetTime::In);
+            assert_eq!(reset, Announcement::Banked(time));
             assert_eq!(next, delay.map(Duration::from_secs));
         }
         let fraction = Duration::from_nanos(1);
         let (reset, next) = codex_reset(schedule, at - fraction);
-        assert_eq!((reset.minutes, next), (Some(1), Some(fraction)));
+        assert_eq!(reset, Announcement::Banked(ResetTime::In(std::num::NonZeroU64::MIN)));
+        assert_eq!(next, Some(fraction));
         let (reset, next) = codex_reset(schedule, at + Duration::from_secs(60));
-        assert_eq!((reset.minutes, next), (Some(0), None));
+        assert_eq!((reset, next), (Announcement::Banked(ResetTime::Elapsed), None));
         let unknown = shepr_usage::codex_resets::Schedule {
             at: None,
             ..schedule
         };
         let (reset, next) = codex_reset(unknown, at);
-        assert_eq!((reset.minutes, next), (None, None));
+        assert_eq!((reset, next), (Announcement::Banked(ResetTime::Unspecified), None));
     }
 
     #[test]
@@ -640,15 +637,9 @@ mod tests {
                     provider: shepr_usage::Provider::Claude,
                     generation,
                 },
-                plan: Default::default(),
                 measurement: None,
                 has_usable_credential: true,
                 usage: EndpointHealth::Pending,
-                profile: None,
-                sources: vec![shepr_usage::SourceLocator {
-                    provider: shepr_usage::Provider::Claude,
-                    directory: "fixture".into(),
-                }],
                 identity_problem: Some(shepr_usage::IdentityProblem::ExternalToken),
             }],
             ..Default::default()
@@ -690,7 +681,7 @@ mod tests {
 
     #[test]
     fn status_windows_ignore_redraws_and_expire_by_login_and_period() {
-        let replies = ReplyLimits::default();
+        let replies = ReplyLimits::new(Refresh::default());
         let login = shepr_usage::Generation::external_claude(b"fixture");
         let at = |seconds| UNIX_EPOCH + Duration::from_secs(seconds);
         let send = |time, weekly: Option<f64>, short: Option<f64>| {
@@ -731,7 +722,7 @@ mod tests {
         let cache = ReplyLimits::new(refresh.clone());
         let login = shepr_usage::Generation::external_claude(b"fixture");
         let digest = login.local_digest();
-        let sample = |time, used, source| cache.observe(digest, time, 18000, used, 5000, source);
+        let sample = |time, used, source| cache.observe(digest, time, [Some((used, 5000)), None], source);
         sample(10, 50., Observation::StatusLine);
         assert!(refresh.take());
         sample(20, 50., Observation::MasterReply);
@@ -753,7 +744,7 @@ mod tests {
         let login = shepr_usage::Generation::external_claude(b"fixture");
         let at = |time| UNIX_EPOCH + Duration::from_secs(time);
         for (stream, status) in [(10, 20), (20, 10)] {
-            let cache = ReplyLimits::default();
+            let cache = ReplyLimits::new(Refresh::default());
             let record = || {
                 cache.record(
                     login.local_digest(),
@@ -793,30 +784,83 @@ mod tests {
 
     #[test]
     fn fable_and_activity_survive_provider_projection() {
-        let limits = [None, Some(false), Some(true)].map(|is_active| shepr_usage::ClaudeLimit {
-            kind: "weekly_scoped".into(),
-            model: Some("Fable".into()),
-            surface: None,
-            duration: Some(Duration::from_secs(604800)),
-            used_percent: Some(0.),
-            resets_at: None,
-            is_active,
-            legacy: false,
-        });
-        let rows = windows(&Measurement::Claude(shepr_usage::ClaudeMeasurement {
+        let rows = windows(&Measurement {
             observed_at: UNIX_EPOCH,
-            limits: limits.into(),
-        }));
-        assert!(rows.iter().all(|w| w.scope == Scope::Fable));
-        assert_eq!(
-            rows.iter().map(|w| w.inactive).collect::<Vec<_>>(),
-            [false, true, false]
-        );
+            limits: vec![Limit {
+                scope: LimitScope::Fable,
+                duration: Some(Duration::from_secs(604800)),
+                used_percent: Some(0.),
+                resets_at: None,
+                inactive: true,
+            }],
+        });
+        assert_eq!(rows[0].scope, Scope::Fable);
+        assert!(rows[0].inactive);
+    }
+
+    #[test]
+    fn unified_updates_are_atomic_for_concurrent_readers() {
+        let cache = ReplyLimits::new(Refresh::default());
+        let event = serde_json::json!({"unifiedWindows":{
+            "five_hour":{"utilization":0.3,"resetsAt":5000},
+            "seven_day":{"utilization":0.3,"resetsAt":5000}
+        }});
+        cache.record([1; 32], &event, UNIX_EPOCH);
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for second in 1..=1000 {
+                    cache.record([1; 32], &event, UNIX_EPOCH + Duration::from_secs(second));
+                }
+            });
+            start.wait();
+            for _ in 0..1000 {
+                let windows = cache.windows([1; 32], 0);
+                assert_eq!(windows.len(), 2);
+                assert_eq!(windows[0].reply_at, windows[1].reply_at);
+            }
+        });
+        let last = cache.windows([1; 32], 0);
+        assert_eq!(last.len(), 2);
+        assert!(last.iter().all(|w| w.reply_at == Some(1000)));
+    }
+
+    #[test]
+    fn a_poisoned_batch_is_discarded_before_reuse() {
+        let cache = ReplyLimits::new(Refresh::default());
+        let write = || cache.observe([1; 32], 1, [None, Some((10., 300))], Observation::StatusLine);
+        write();
+        let accounts = &cache.0.as_ref().expect("enabled").accounts;
+        assert!(std::panic::catch_unwind(|| {
+            let _guard = accounts.lock().expect("healthy");
+            panic!("interrupted update");
+        }).is_err());
+        assert!(cache.windows([1; 32], 1).is_empty());
+        write();
+        assert_eq!(cache.windows([1; 32], 1).len(), 1);
+    }
+
+    #[test]
+    fn partial_updates_evict_whole_logins_and_disabled_tracking_keeps_nothing() {
+        let cache = ReplyLimits::new(Refresh::default());
+        let send = |sink: &ReplyLimits, id, weekly| {
+            sink.observe([id; 32], 1, [Some((10., 300)), weekly], Observation::StatusLine);
+        };
+        let disabled = ReplyLimits::default();
+        send(&disabled, 0, None);
+        assert!(disabled.windows([0; 32], 1).is_empty());
+        send(&cache, 0, Some((20., 5000)));
+        for i in 1..=crate::limits::REPLY_LIMIT_ACCOUNTS {
+            send(&cache, u8::try_from(i).expect("fixture login"), None);
+        }
+        assert!(cache.windows([0; 32], 1).is_empty());
+        assert_eq!(cache.windows([1; 32], 1).len(), 1);
     }
 
     #[test]
     fn unified_windows_take_priority_and_omit_unusable_figures() {
-        let cache = ReplyLimits::default();
+        let cache = ReplyLimits::new(Refresh::default());
         let event = serde_json::json!({
             "rateLimitType":"seven_day","utilization":0.3,"resetsAt":901,
             "unifiedWindows":{
@@ -842,12 +886,8 @@ mod tests {
 
     #[test]
     fn missing_default_does_not_hide_or_duplicate_a_login_problem() {
-        let source = |dir: &str, availability| SourceView {
-            locator: shepr_usage::SourceLocator {
-                provider: shepr_usage::Provider::Claude,
-                directory: dir.into(),
-            },
-            origin: shepr_usage::SourceOrigin::Server,
+        let source = |availability| SourceView {
+            provider: shepr_usage::Provider::Claude,
             availability,
             identity_health: None,
             account: None,
@@ -855,8 +895,8 @@ mod tests {
         let mut snapshot = UsageSnapshot {
             revision: 1,
             sources: vec![
-                source("default", Availability::Missing),
-                source("override", Availability::MissingProfileScope),
+                source(Availability::Missing),
+                source(Availability::MissingProfileScope),
             ],
             ..UsageSnapshot::default()
         };
@@ -872,11 +912,9 @@ mod tests {
             project(&snapshot, UNIX_EPOCH, &ReplyLimits::default())[0].health,
             Health::ClaudeHelperFailed
         );
-        snapshot.sources[1].availability = Availability::Usable { expires_at: None };
+        snapshot.sources[1].availability = Availability::Usable;
         snapshot.sources[1].identity_health = Some(EndpointHealth::Failing {
             failure: FailureClass::Status(503),
-            retry_at: UNIX_EPOCH,
-            streak: 1,
         });
         assert_eq!(
             project(&snapshot, UNIX_EPOCH, &ReplyLimits::default())[0].health,
@@ -885,7 +923,7 @@ mod tests {
     }
 
     #[test]
-    fn usage_projection_uses_real_duration_relative_reset_and_whitelisted_data() {
+    fn usage_projection_uses_real_duration_and_whitelisted_data() {
         let at = UNIX_EPOCH + Duration::from_secs(600);
         let private = "private@example.org";
         let mut a = AccountView {
@@ -893,53 +931,38 @@ mod tests {
                 principal: private.into(),
                 account_id: "acct".into(),
             },
-            plan: Default::default(),
-            measurement: Some(Measurement::Codex(CodexMeasurement {
+            measurement: Some(Measurement {
                 observed_at: at,
-                plan_type: Some(private.into()),
-                reached_type: None,
-                groups: vec![CodexGroup {
-                    id: CodexGroupId::Main,
-                    allowed: None,
-                    limit_reached: None,
-                    primary: Some(CodexWindow {
-                        limit_window: Some(Duration::from_secs(604800)),
-                        used_percent: Some(19.0),
-                        reset_at: None,
-                        reset_after: Some(Duration::from_secs(120)),
-                    }),
-                    secondary: None,
+                limits: vec![Limit {
+                    scope: LimitScope::Main,
+                    inactive: false,
+                    duration: Some(Duration::from_secs(604800)),
+                    used_percent: Some(19.0),
+                    resets_at: Some(at + Duration::from_secs(120)),
                 }],
-            })),
+            }),
             has_usable_credential: true,
-            usage: EndpointHealth::Ok { at },
-            profile: None,
-            sources: vec![],
+            usage: EndpointHealth::Ok,
             identity_problem: None,
         };
         let r = account(&a, 600, &[]);
         assert!(r.identity.is_some());
         assert!(!format!("{r:?}").contains(private));
-        let login = |dir: &str, availability| SourceView {
-            locator: shepr_usage::SourceLocator {
-                provider: shepr_usage::Provider::Codex,
-                directory: dir.into(),
-            },
-            origin: shepr_usage::SourceOrigin::Agent,
+        let login = |availability| SourceView {
+            provider: shepr_usage::Provider::Codex,
             availability,
             identity_health: None,
             account: Some(a.key.clone()),
         };
         let mut snapshot = UsageSnapshot {
             sources: vec![
-                login("/good", Availability::Usable { expires_at: None }),
-                login("/bad", Availability::Rejected),
-                login("/also-bad", Availability::Rejected),
+                login(Availability::Usable),
+                login(Availability::Rejected),
+                login(Availability::Rejected),
             ],
             accounts: vec![a.clone()],
             ..Default::default()
         };
-        snapshot.accounts[0].sources = snapshot.sources.iter().map(|s| s.locator.clone()).collect();
         for _ in 0..2 {
             let rows: Vec<_> = project(&snapshot, at, &ReplyLimits::default())
                 .into_iter()
@@ -950,7 +973,6 @@ mod tests {
             assert_eq!(rows[1].identity, r.identity);
             assert_eq!(rows[1].health, Health::Rejected);
             assert!(rows[1].windows.is_empty());
-            assert!(!format!("{rows:?}").contains("/bad"));
             snapshot.sources.reverse();
         }
         assert_eq!(r.windows[0].remaining_percent, Some(81));

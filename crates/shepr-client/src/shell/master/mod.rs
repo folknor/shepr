@@ -393,18 +393,18 @@ impl Chat {
                     s.id == page.conversation.id && page.conversation.revision > s.revision
                 }) =>
             {
-                if let Some(submitted) = &self.submitted {
-                    match page.events.first() {
-                        Some(Event::Owner { text }) if text == submitted.as_str() => {}
-                        Some(Event::Held { text }) if text == submitted.as_str() => {
-                            if let Some(follow) = &mut self.follow {
-                                follow.held();
-                            }
-                        }
-                        _ => {
-                            self.failed(request, None, now);
-                            return true;
-                        }
+                if let (Some(submitted), Some(summary)) = (&self.submitted, &self.summary) {
+                    let Some(order) = crate::MasterPane::acknowledged(
+                        &summary.id,
+                        summary.revision,
+                        submitted.as_str(),
+                        &page,
+                    ) else {
+                        self.failed(request, None, now);
+                        return true;
+                    };
+                    if let Some(follow) = &mut self.follow {
+                        follow.order = order;
                     }
                     self.submitted = None;
                 }

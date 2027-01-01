@@ -684,7 +684,7 @@ impl Desktop {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll();
-            for problem in &s.problems {
+            for (_, problem) in &s.problems {
                 content = content.child(div().text_color(rgb(0xffbf83)).child(problem.clone()));
             }
             card = card.child(self.font_rows(content, cx));

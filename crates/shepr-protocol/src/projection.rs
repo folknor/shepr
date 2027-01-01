@@ -9,6 +9,7 @@ pub use shepr_agent::StateChangeSeq;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientShellSnapshot {
     pub usage: Vec<usage::Reading>,
+    /// Only hosts responsible for the public feed report a check.
     pub codex_reset: Option<usage::CodexReset>,
     /// The host's brokkr lock. Only the window shows it.
     pub builds: builds::Builds,

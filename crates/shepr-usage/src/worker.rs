@@ -30,13 +30,12 @@ use crate::limits::{
     WORKER_MIN_SLEEP,
 };
 use crate::model::{
-    AccountKey, AccountView, Availability, ClaudeMeasurement, CodexMeasurement, EndpointHealth,
-    FailureClass, IdentityProblem, Measurement, Plan, ReadFailure, RegistryHealth, SourceView,
-    UsageSnapshot,
+    AccountKey, AccountView, Availability, EndpointHealth, FailureClass, IdentityProblem,
+    Measurement, ReadFailure, RegistryHealth, SourceView, UsageSnapshot,
 };
 use crate::reader::ReadResult;
 use crate::registry::RegistryWriter;
-use crate::schedule::{Backoff, Gate, Timing};
+use crate::schedule::{Gate, Timing};
 use crate::secret::Secret;
 use crate::source::{DiscoveredSource, Provider, SourceLocator, SourceOrigin};
 use crate::transport::{Host, Outcome, Request, RetryAfter};
@@ -369,7 +368,6 @@ struct GenerationState {
     provider: Provider,
     identity: Identity,
     identity_health: EndpointHealth,
-    plan: Option<String>,
 }
 
 impl GenerationState {
@@ -396,21 +394,17 @@ impl GenerationState {
 
 struct AccountState {
     detached_at: Option<Instant>,
-    plan: Plan,
     measurement: Option<Measurement>,
     usage: EndpointHealth,
-    profile: Option<EndpointHealth>,
     identity_problem: Option<IdentityProblem>,
 }
 
 impl AccountState {
-    fn new(key: &AccountKey, identity_problem: Option<IdentityProblem>) -> Self {
+    fn new(identity_problem: Option<IdentityProblem>) -> Self {
         Self {
             detached_at: None,
-            plan: Plan::default(),
             measurement: None,
             usage: EndpointHealth::Pending,
-            profile: matches!(key, AccountKey::Claude { .. }).then_some(EndpointHealth::Pending),
             identity_problem,
         }
     }
@@ -985,9 +979,6 @@ impl Worker {
             return;
         };
         let provider = first.provider;
-        let plan = holders
-            .iter()
-            .find_map(|credential| credential.identity.plan.clone());
         let codex_identity = (provider == Provider::Codex).then(|| {
             let mut identities = holders.iter().map(|credential| codex_identity(credential));
             let first = identities
@@ -1006,9 +997,7 @@ impl Worker {
                 provider,
                 identity: Identity::Pending,
                 identity_health: EndpointHealth::Pending,
-                plan: None,
             });
-        state.plan = plan;
         if first.access_token.is_none() {
             state.identity = Identity::Unresolved(IdentityProblem::ExternalToken);
         } else if let Some(identity) = codex_identity {
@@ -1028,17 +1017,11 @@ impl Worker {
             Identity::Unresolved(problem) => Some(*problem),
             Identity::Pending | Identity::Known(_) => None,
         };
-        let plan = state.plan.clone();
         let account = self
             .accounts
-            .entry(key.clone())
-            .or_insert_with(|| AccountState::new(&key, problem));
+            .entry(key)
+            .or_insert_with(|| AccountState::new(problem));
         account.identity_problem = problem;
-        // Codex hints come from the credential; Claude's come from
-        // `/profile` and are not overwritten here.
-        if key.provider() == Provider::Codex && account.plan.kind.is_none() {
-            account.plan.kind = plan;
-        }
     }
 
     /// Keep answers with their schedules, but only holders supply accounts.
@@ -1275,7 +1258,7 @@ impl Worker {
             (credential.generation == generation
                 && matches!(
                     self.availability(source, now, wall),
-                    Availability::Usable { .. }
+                    Availability::Usable
                 ))
             .then_some(credential)
         })
@@ -1426,7 +1409,7 @@ impl Worker {
                 error = %error,
                 "could not start usage request"
             );
-            self.failed(&job, FailureClass::Transport, RetryAfter::None, now, wall);
+            self.failed(&job, FailureClass::Transport, RetryAfter::None, now);
         } else {
             state.next_class = job.class() + 1;
             state.in_flight = Some(attempt);
@@ -1505,7 +1488,6 @@ impl Worker {
                     FailureClass::Transport,
                     RetryAfter::None,
                     now,
-                    wall,
                 );
             }
             // Credential-specific refusals mark that generation only, never
@@ -1523,18 +1505,11 @@ impl Worker {
                 retry_after,
             } => {
                 let timing = self.timing;
-                let Backoff { retry_at, streak } = self
-                    .gates
+                self.gates
                     .entry(pending.job.gate())
                     .or_default()
                     .throttled(now, &timing, retry_after);
-                self.set_health(
-                    &pending.job,
-                    EndpointHealth::Throttled {
-                        retry_at: wall_of(retry_at, now, wall),
-                        streak,
-                    },
-                );
+                self.set_health(&pending.job, EndpointHealth::Throttled);
             }
             Outcome::Status {
                 status,
@@ -1544,10 +1519,9 @@ impl Worker {
                 FailureClass::Status(status),
                 retry_after,
                 now,
-                wall,
             ),
             Outcome::Failed(class) | Outcome::InvalidBody(class) => {
-                self.failed(&pending.job, class, RetryAfter::None, now, wall);
+                self.failed(&pending.job, class, RetryAfter::None, now);
             }
             Outcome::Success(body) => {
                 self.succeeded(&pending.job, generation, &body, received_at, now, wall);
@@ -1572,22 +1546,13 @@ impl Worker {
         failure: FailureClass,
         hint: RetryAfter,
         now: Instant,
-        wall: SystemTime,
     ) {
         let timing = self.timing;
-        let Backoff { retry_at, streak } = self
-            .gates
+        self.gates
             .entry(job.gate())
             .or_default()
             .failed(now, &timing, hint);
-        self.set_health(
-            job,
-            EndpointHealth::Failing {
-                failure,
-                retry_at: wall_of(retry_at, now, wall),
-                streak,
-            },
-        );
+        self.set_health(job, EndpointHealth::Failing { failure });
     }
 
     /// Records an endpoint's health. Usage and profile health are separate:
@@ -1604,11 +1569,9 @@ impl Worker {
                     account.usage = health;
                 }
             }
-            Job::Profile(key) => {
-                if let Some(account) = self.accounts.get_mut(key) {
-                    account.profile = Some(health);
-                }
-            }
+            // A routine identity refresh has its own gate and failure
+            // log. Its outcome says nothing about the measured limits.
+            Job::Profile(_) => {}
         }
     }
 
@@ -1626,18 +1589,18 @@ impl Worker {
             Job::Identity(_) | Job::Profile(_) => {
                 let Some(profile) = claude_api::parse_profile(body) else {
                     log_failure(job, Some(200), "invalid response");
-                    self.failed(job, FailureClass::Response, RetryAfter::None, now, wall);
+                    self.failed(job, FailureClass::Response, RetryAfter::None, now);
                     return;
                 };
                 self.gates
                     .entry(job.gate())
                     .or_default()
                     .succeeded_after(now, timing.profile_refresh);
-                let identity = match (&profile.account_uuid, &profile.organization_uuid) {
+                let identity = match (profile.account_uuid, profile.organization_uuid) {
                     (Some(account_uuid), Some(organization_uuid)) => {
                         Identity::Known(AccountKey::Claude {
-                            account_uuid: account_uuid.clone(),
-                            organization_uuid: organization_uuid.clone(),
+                            account_uuid,
+                            organization_uuid,
                         })
                     }
                     _ => Identity::Unresolved(IdentityProblem::ProfileIncomplete),
@@ -1651,39 +1614,30 @@ impl Worker {
                     return;
                 };
                 self.ensure_account_for(generation);
-                if let Some(account) = self.accounts.get_mut(&key) {
-                    account.plan = profile.plan;
-                    if matches!(key, AccountKey::Claude { .. }) {
-                        account.profile = Some(EndpointHealth::Ok { at: received_at });
-                        // An identity answer refreshes the profile too, so the
-                        // routine refresh can wait; it never shortens an
-                        // outstanding profile backoff.
-                        let gate = self.gates.entry(GateKey::Profile(key)).or_default();
-                        if matches!(job, Job::Identity(_)) {
-                            gate.extend_to(now + timing.profile_refresh);
-                        } else {
-                            gate.succeeded_after(now, timing.profile_refresh);
-                        }
+                if matches!(key, AccountKey::Claude { .. }) {
+                    // An identity answer refreshes the profile too, without
+                    // shortening an outstanding profile backoff.
+                    let gate = self.gates.entry(GateKey::Profile(key)).or_default();
+                    if matches!(job, Job::Identity(_)) {
+                        gate.extend_to(now + timing.profile_refresh);
+                    } else {
+                        gate.succeeded_after(now, timing.profile_refresh);
                     }
                 }
             }
             Job::Usage(key) => {
                 let measurement = match key.provider() {
-                    Provider::Claude => {
-                        claude_api::parse_usage(body, received_at).map(Measurement::Claude)
-                    }
-                    Provider::Codex => {
-                        codex_api::parse_usage(body, received_at).map(Measurement::Codex)
-                    }
+                    Provider::Claude => claude_api::parse_usage(body, received_at),
+                    Provider::Codex => codex_api::parse_usage(body, received_at),
                 };
                 let Some(measurement) = measurement else {
                     log_failure(job, Some(200), "invalid response");
-                    self.failed(job, FailureClass::Response, RetryAfter::None, now, wall);
+                    self.failed(job, FailureClass::Response, RetryAfter::None, now);
                     return;
                 };
                 let gate = self.gates.entry(job.gate()).or_default();
                 gate.succeeded(now, &timing, key);
-                for reset in resets(&measurement) {
+                for reset in measurement.limits.iter().filter_map(|limit| limit.resets_at) {
                     if let Ok(until) = reset.duration_since(wall)
                         && let Some(at) = now.checked_add(until)
                     {
@@ -1693,14 +1647,9 @@ impl Worker {
                 let account = self
                     .accounts
                     .entry(key.clone())
-                    .or_insert_with(|| AccountState::new(key, None));
-                if let Measurement::Codex(codex) = &measurement
-                    && codex.plan_type.is_some()
-                {
-                    account.plan.kind.clone_from(&codex.plan_type);
-                }
+                    .or_insert_with(|| AccountState::new(None));
                 account.measurement = Some(measurement);
-                account.usage = EndpointHealth::Ok { at: received_at };
+                account.usage = EndpointHealth::Ok;
             }
         }
     }
@@ -1792,8 +1741,7 @@ impl Worker {
                         .and_then(|state| state.account(credential.generation))
                 });
                 SourceView {
-                    locator: locator.clone(),
-                    origin: source.origin,
+                    provider: locator.provider,
                     availability: self.availability(source, now, wall),
                     identity_health: credential
                         .and_then(|credential| self.generations.get(&credential.generation))
@@ -1813,16 +1761,9 @@ impl Worker {
             })
             .map(|(key, account)| AccountView {
                 key: key.clone(),
-                plan: account.plan.clone(),
                 measurement: account.measurement.clone(),
                 has_usable_credential: self.generation_for_account(key, now, wall).is_some(),
                 usage: account.usage.clone(),
-                profile: account.profile.clone(),
-                sources: sources
-                    .iter()
-                    .filter(|view| view.account.as_ref() == Some(key))
-                    .map(|view| view.locator.clone())
-                    .collect(),
                 identity_problem: account.identity_problem,
             })
             .collect();
@@ -1879,9 +1820,7 @@ impl Worker {
                 } else if credential.expires_at.is_some_and(|expiry| wall >= expiry) {
                     Availability::Expired
                 } else {
-                    Availability::Usable {
-                        expires_at: credential.expires_at,
-                    }
+                    Availability::Usable
                 }
             }
         }
@@ -1960,32 +1899,6 @@ fn build_request(job: &Job, credential: &Credential, bearer: Secret) -> Request 
             }
         },
     }
-}
-
-/// The reset times a measurement names, absolute or derived from
-/// `reset_after` relative to when it was observed.
-fn resets(measurement: &Measurement) -> Vec<SystemTime> {
-    match measurement {
-        Measurement::Claude(ClaudeMeasurement { limits, .. }) => {
-            limits.iter().filter_map(|limit| limit.resets_at).collect()
-        }
-        Measurement::Codex(CodexMeasurement {
-            observed_at,
-            groups,
-            ..
-        }) => groups
-            .iter()
-            .flat_map(|group| [&group.primary, &group.secondary])
-            .flatten()
-            .filter_map(|window| window.resets_at(*observed_at))
-            .collect(),
-    }
-}
-
-/// A monotonic instant expressed as wall time, for publication.
-fn wall_of(at: Instant, now: Instant, wall: SystemTime) -> SystemTime {
-    wall.checked_add(at.saturating_duration_since(now))
-        .unwrap_or(wall)
 }
 
 #[cfg(test)]

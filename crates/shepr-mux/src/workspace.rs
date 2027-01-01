@@ -884,7 +884,7 @@ mod tests {
         let cwd = ws.identity_cwd().to_path_buf();
         let mut status = GitStatus {
             cwd: cwd.clone(),
-            key: GitStatusKey::Outside(cwd.clone()),
+            key: GitStatusKey::Cwd(cwd.clone()),
             branch: GitBranch::Detached,
             ahead_behind: None,
         };

@@ -170,8 +170,7 @@ fn claude_file(token: &str) -> Vec<u8> {
 
 fn codex_usage(percent: u32) -> Outcome {
     Outcome::Success(serde_json::json!({
-        "plan_type": "pro",
-        "rate_limit": {"allowed": true, "limit_reached": false,
+        "rate_limit": {
             "primary_window": {"used_percent": percent, "limit_window_seconds": 18000,
                                "reset_after_seconds": 100, "reset_at": 4_000_000_000_u64}}
     }))
@@ -201,11 +200,11 @@ fn a_codex_source_is_polled_with_its_routing_and_measured() {
             account_id: "acct-1".into()
         }
     );
-    assert_eq!(account.sources, vec![codex.locator.clone()]);
-    let Some(Measurement::Codex(measurement)) = &account.measurement else {
+    assert_eq!(snapshot.sources[0].account.as_ref(), Some(&account.key));
+    let Some(measurement) = &account.measurement else {
         panic!("codex measurement");
     };
-    let primary = measurement.groups[0].primary.as_ref().expect("primary");
+    let primary = &measurement.limits[0];
     assert_eq!(primary.used_percent, Some(42.0));
     let request = &io.requests()[0];
     assert!(
@@ -224,8 +223,8 @@ fn claude_identity_comes_from_profile_before_usage_is_asked() {
     io.respond(
         claude_api::PROFILE_URL,
         vec![Outcome::Success(serde_json::json!({
-            "account": {"uuid": "acc", "email": "a@example.com"},
-            "organization": {"uuid": "org", "organization_type": "claude_max"}
+            "account": {"uuid": "acc"},
+            "organization": {"uuid": "org"}
         }))],
     );
     io.respond(
@@ -252,7 +251,6 @@ fn claude_identity_comes_from_profile_before_usage_is_asked() {
             organization_uuid: "org".into()
         }
     );
-    assert_eq!(account.plan.kind.as_deref(), Some("claude_max"));
     let urls: Vec<&str> = io.requests().iter().map(|request| request.url).collect();
     assert_eq!(urls[0], claude_api::PROFILE_URL);
     assert!(urls.contains(&claude_api::USAGE_URL));
@@ -329,7 +327,7 @@ fn two_directories_with_one_codex_account_share_one_account_and_one_gate() {
 
     let snapshot = wait_for(&worker, "both sources on one account", |snapshot| {
         snapshot.accounts.len() == 1
-            && snapshot.accounts[0].sources.len() == 2
+            && snapshot.sources.iter().filter(|s| s.account.is_some()).count() == 2
             && snapshot.accounts[0].measurement.is_some()
     });
     assert_eq!(snapshot.sources.len(), 2);
@@ -570,7 +568,7 @@ fn check_generation_refusal(outcome: Outcome, expected: &Availability) {
             .any(|account| account.measurement.is_some())
     });
     let account = &snapshot.accounts[0];
-    assert!(matches!(account.usage, EndpointHealth::Ok { .. }));
+    assert!(matches!(account.usage, EndpointHealth::Ok));
     assert!(account.has_usable_credential);
     assert!(
         snapshot
@@ -809,7 +807,7 @@ fn throttled_profile_is_visible_before_the_account_is_known() {
         snapshot.sources.iter().any(|source| {
             matches!(
                 source.identity_health,
-                Some(EndpointHealth::Throttled { .. })
+                Some(EndpointHealth::Throttled)
             )
         })
     });
@@ -825,7 +823,7 @@ fn throttled_profile_is_visible_before_the_account_is_known() {
     wait_for(&worker, "the returning login", |snapshot| {
         matches!(
             snapshot.sources[0].identity_health,
-            Some(EndpointHealth::Throttled { .. })
+            Some(EndpointHealth::Throttled)
         )
     });
     assert_eq!(
@@ -895,7 +893,7 @@ fn saved_claude_retries_temporary_usage_throttling() {
     let snapshot = wait_for(&worker, "retry", |s| {
         s.accounts.iter().any(|a| a.measurement.is_some())
     });
-    let Some(Measurement::Claude(sample)) = &snapshot.accounts[0].measurement else {
+    let Some(sample) = &snapshot.accounts[0].measurement else {
         panic!("Claude sample")
     };
     assert_eq!(sample.limits[0].used_percent, Some(92.0));
@@ -943,6 +941,41 @@ fn isolated_scheduler() -> Worker {
         None,
         mpsc::channel().0,
     )
+}
+
+#[test]
+fn profile_refresh_rebinds_the_login_and_schedules_the_new_account() {
+    let mut worker = isolated_scheduler();
+    let now = worker.last_tick;
+    let wall = SystemTime::UNIX_EPOCH;
+    let generation = Generation::external_claude(b"fixture");
+    let account = |org: &str| AccountKey::Claude {
+        account_uuid: "user".into(),
+        organization_uuid: org.into(),
+    };
+    worker.generations.insert(
+        generation,
+        GenerationState {
+            provider: Provider::Claude,
+            identity: Identity::Known(account("old")),
+            identity_health: EndpointHealth::Pending,
+        },
+    );
+    worker.succeeded(
+        &Job::Profile(account("old")),
+        generation,
+        &serde_json::json!({"account":{"uuid":"user"},"organization":{"uuid":"new"}}),
+        wall,
+        now,
+        wall,
+    );
+    let new = account("new");
+    assert_eq!(worker.generations[&generation].identity, Identity::Known(new.clone()));
+    assert!(worker.accounts[&new].measurement.is_none());
+    assert_eq!(
+        worker.gate(&GateKey::Profile(new)).and_then(Gate::due_at),
+        Some(now + worker.timing.profile_refresh)
+    );
 }
 
 #[test]
@@ -1036,7 +1069,6 @@ fn codex_retry_survives_a_binding_change_before_or_after_completion() {
                     old.clone()
                 }),
                 identity_health: EndpointHealth::Pending,
-                plan: None,
             },
         );
         worker.pending.insert(

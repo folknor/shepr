@@ -97,7 +97,8 @@ function node(tag, text) {
   return n;
 }
 function entry(event, time, revision) {
-  const {kind, action, output} = event;
+  const {kind, output} = event;
+  const action = kind === 'running' || kind === 'approval';
   const card = document.createElement('article');
   card.className = kind;
   const titles = {owner:'You', answer:'Master', approval:'Approval required', held:'Waiting for session choice',
@@ -170,18 +171,13 @@ $('latest').onclick = () => { history.scrollTop = history.scrollHeight; };
 function followRequest(event,index) {
   if (follow == null || !visible() || index < follow.index) return;
   if (follow.opening) return;
-  const a = last?.kind === 'running' && last.action;
-  if (event.kind !== 'report' || !(a?.drive === 'show' || (a?.drive === 'start' && a.show))) return;
+  const link = event.open;
+  if (!link) return;
   const ticket = follow;
-  follow = null;
-  const link = event.started || event.output;
-  if (!link || link.machine !== a.machine || event.output?.error || event.output?.outcome === 'failed') return;
-  if (a.drive === 'start' ? !event.started?.submission : link.pane_id !== a.pane_id) return;
   ticket.opening = true;
-  follow = ticket;
   const current = () => ticket === follow && visible() && latest();
   const ready = () => current() && !locked() && !held && !voice.busy();
-  panes.open(link.machine, link.pane_id, link, current, ready, ticket.connections.get(link.machine)).then(ok => {
+  panes.open(link.machine, link.pane_id, link.ticket, current, ready, ticket.connections(link.machine)).then(ok => {
     if (!current()) return;
     const canSwitch = ready();
     follow = null;
@@ -434,7 +430,7 @@ onTurn($('record'), () => {
   // count. Only a new recording revokes.
   if (!voice.busy() && summary?.state !== 'blocked') revokeFollow();
   const token = target();
-  const decision = canDecide() && last?.kind === 'approval' && last.action.drive !== 'publish';
+  const decision = canDecide() && last?.kind === 'approval' && !last.publish;
   voice.record($('record'), target, (words, text) => {
     if (token !== target() || locked()) return voice.review(words);
     if (draft.value) {

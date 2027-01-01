@@ -232,7 +232,11 @@ mod tests {
         let runtime =
             shepr_mux::pane::PaneRuntime::test_with_screen_bytes(80, 24, b"captured screen");
         runtime.test_process_pty_bytes(b"\x1b]2;Action Required\x1b\\\x1b]9;4;3;\x1b\\");
-        let detection_text = runtime.read().detection_text();
+        let detection_text = runtime
+            .read()
+            .agent_detection_inputs()
+            .expect("screen")
+            .screen_text;
         app.terminal_runtimes.insert(pane_id, runtime);
         let pane = app
             .state

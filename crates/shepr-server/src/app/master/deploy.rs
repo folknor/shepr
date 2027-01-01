@@ -524,6 +524,8 @@ pub(super) async fn inspect(
     }
     let list = run(loc, "deploy", &["list"], home).await?;
     let prefix = format!("  {project} ({}) -> ", entry.kind);
+    // Deploy renders the parsed, ASCII-lowercase host in list, status
+    // and survey alike. Preserve exact checks against that resolved value.
     let suffix = format!(" [host: {}]", entry.destination().unwrap_or_default());
     if list.code != Some(0)
         || !list
@@ -753,7 +755,7 @@ mod tests {
 
     fn deployment() -> Deployment {
         serde_json::from_value(serde_json::json!({
-            "type": "rust", "host": "green"
+            "type": "rust", "host": "GrEeN"
         }))
         .expect("deployment")
     }

@@ -234,8 +234,7 @@ mod tests {
             paths.clone(),
         );
         let lease = shepr_mux::persist::DataDirLease::acquire(paths.data_dir()).expect("lease");
-        (server.app, server.outputs) =
-            crate::app::App::open(&config, &paths, lease, server.app.clock());
+        (server.app, server.outputs) = crate::app::App::open(&config, lease, server.app.clock());
         let (respond_to, rx) = std::sync::mpsc::channel();
         let msg = shepr_api::ApiRequestMessage {
             request: AppRequest {

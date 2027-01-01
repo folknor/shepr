@@ -3,7 +3,6 @@
 
 use shepr_core::layout::PaneId;
 use shepr_detect::ownership::{AgentOwnershipMutation, EffectiveStateChange};
-use shepr_mux::events::RuntimeEvent;
 use shepr_mux::git::WorkspaceGitStatus;
 use shepr_mux::workspace::PaneRemovalScope;
 

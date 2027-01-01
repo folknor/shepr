@@ -122,7 +122,10 @@ same choices as the dictation shortcuts. System default and Norwegian are the in
 These choices live in the GUI directory under the host's client state
 directory (`$XDG_STATE_HOME/shepr-client/gui`, normally
 `~/.local/state/shepr-client/gui`, or `shepr-dev-client/gui` in development).
-Each window reads them on launch and writes only the changed value.
+Each window reads them on launch and saves only the changed value.
+Saves run in order in the background. Normal exit waits for pending saves.
+Each preference must be a regular file of at most 1 MiB. Larger files
+are left in place and treated as unreadable.
 Open windows keep their own choices. For the same value, the last save
 wins for future windows. A missing family stays selected, with JetBrains
 Mono used until it is available on launch. Settings reports missing fonts
@@ -147,7 +150,9 @@ microphone indicator to stop immediately and discard the current recording.
 This also saves Off for the next launch. Hold to talk still works on
 the same stream. Wake words and phrases work in the background without
 raising the window. Settings pauses them. Close dialogs before dictating
-to a pane. A machine dialog need not prevent a message to Master.
+to a pane. A wake word can still target Master during a machine dialog.
+Close Settings, menus, the usage card and login or restart prompts before
+starting a hold with Alt or Alt+Shift.
 
 Type part of a word in the picker to filter it. Choosing a wake word
 reveals Sensitivity and Send speech to. Lowering the threshold
@@ -872,12 +877,15 @@ pane, even if another process made the change.
 Until a matching reply supplies figures, check the account details.
 "token command failed" means the helper failed.
 
-Each reported window shows how long ago shepr saw it. A later reply may
-update just one window. For the same reset, shepr keeps the highest
-reported usage. A pane figure ages from the first observation of that
+Each reported window shows how long ago shepr saw it. Windows in one
+report appear together. A later reply may update just one window. For
+the same reset, shepr keeps the highest reported usage. A pane figure ages from the first observation of that
 level. A Master reply confirming it renews the age. Redrawing the status
 line does not. A credit may take until reset to show. Other windows
-keep their own ages until reset.
+keep their own ages until reset. Each server keeps figures for up to
+eight tokens. If a ninth needs space, both windows of the least recently
+updated token go together.
+
 An absent window is unknown. Restarting the server clears reply figures. A token
 has no verified account identity, so each host has its own entry and
 a different token cannot inherit the previous token's figures.

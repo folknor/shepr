@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import wave
 from contextlib import ExitStack
 from pathlib import Path
@@ -13,6 +14,21 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import window
+
+
+def wait_saved(path, matches):
+    # A settled frame can precede the atomic replacement on disk.
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            value = path.read_text()
+        except FileNotFoundError:
+            value = None
+        if value is not None and matches(value):
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"Save did not arrive at {path}, last value {value!r}")
+        time.sleep(.02)
 
 
 def exercise():
@@ -118,13 +134,20 @@ def exercise():
             rows = tree("key:Down", "key:Down", "key:Down", "key:Return")
             assert "Correct names" in rows
             tree("key:Return", "text:Off", "click:File triggers", "type: testword", "key:Return")
-            enabled, words = json.loads((gui / "names.json").read_text())
-            assert not enabled and ["testword", "File"] in words
+
+            def edited(value):
+                enabled, words = json.loads(value)
+                return not enabled and ["testword", "File"] in words
+
+            def restored(value):
+                enabled, words = json.loads(value)
+                return enabled and ["testword", "File"] not in words and ["fil", "File"] in words
+
+            wait_saved(gui / "names.json", edited)
             tree("click:Restore default triggers", "click:Correct names", "key:Escape")
-            enabled, words = json.loads((gui / "names.json").read_text())
-            assert enabled and ["testword", "File"] not in words and ["fil", "File"] in words
+            wait_saved(gui / "names.json", restored)
             rows = tree("key:Up", "key:Up", "key:Return")
-            assert json.loads((gui / "speech.json").read_text())[4] == [[1, "stopp", 1, "interrupt"]]
+            wait_saved(gui / "speech.json", lambda v: json.loads(v)[4] == [[1, "stopp", 1, "interrupt"]])
             assert "Remove stopp" in rows and "Try stopp" in rows
             rows = tree("key:Up", "key:Up", "key:Up", "key:Return")
             assert rows["Interrupt what is working"]["selected"]
@@ -132,10 +155,10 @@ def exercise():
             assert "Cancel this dictation" in rows and "Paste clipboard" not in rows
             tree("click:Stop and send this dictation", "key:Up", "key:Up", "key:Up", "key:Up", "key:Return", "click:Always")
             speech = window.BASE / ("w-" + name) / "state/shepr-dev-client/gui/speech.json"
-            assert json.loads(speech.read_text())[4] == [[1, "stopp", 0, "send"]]
+            wait_saved(speech, lambda v: json.loads(v)[4] == [[1, "stopp", 0, "send"]])
             tree("click:Add phrase", "type:STOPP", "key:Return", "text:already in use")
             tree("key:Escape", "key:Up", "key:Return")
-            assert json.loads(speech.read_text())[4] == []
+            wait_saved(speech, lambda v: json.loads(v)[4] == [])
             tree("key:Escape", "key:Escape")
             tree("key:ctrl+shift+p", "type:interrupt master", "key:Return", "text:No interruptible")
             tree("key:ctrl+shift+p", "type:interrupt the focused", "key:Return", "text:No working agent")
@@ -155,7 +178,7 @@ def exercise():
                 ("body-font", "JetBrains Mono"), ("body-size", "16"),
                 ("dictation-language", "English"), ("vector-text", "true"), ("meters", "true"),
             ]:
-                assert (gui / key).read_text() == value
+                wait_saved(gui / key, lambda v, expected=value: v == expected)
                 shutil.copy(gui / key, saved)
         finally:
             subprocess.run([command, "stop", name], check=True)
@@ -255,7 +278,7 @@ def audio():
                 request(home, ["do", "wait:0.3"])
                 assert (home / "kept-focus").exists()
                 request(home, ["do", "click:Stop listening", "still"])
-                assert (home / "state/shepr-dev-client/gui/listening").read_text() == "false"
+                wait_saved(home / "state/shepr-dev-client/gui/listening", lambda v: v == "false")
 
             steps = ["type:python3 /work/other.py", "key:Return", "text:Second window focused", "text:Listening /"]
             if action:

@@ -53,15 +53,8 @@ fn server_with_held_runtime_exit() -> (
         .pending_checkpointed_pane_exits
         .front()
         .expect("runtime-tagged pane exit should wait for its checkpoint");
-    assert!(matches!(
-        &held.event,
-        AppEvent::Runtime {
-            pane_id: held_pane_id,
-            generation: held_generation,
-            ..
-        } if *held_pane_id == pane_id && *held_generation == generation
-    ));
-    let checkpoint_generation = held.checkpoint_generation;
+    assert_eq!(held.producer(), (pane_id, generation));
+    let checkpoint_generation = held.generation();
 
     (server, pane_id, generation, checkpoint_generation)
 }
@@ -167,7 +160,7 @@ async fn a_released_exit_is_replayed_by_the_pass_after_the_autosave_that_followe
         .pending_checkpointed_pane_exits
         .front()
         .expect("held exit")
-        .checkpoint_generation;
+        .generation();
     autosave.complete(Ok(()));
     assert!(server.app.reap_finished_session_save());
     for _ in 0..crate::limits::CHECKPOINT_MAX_FAILURES {

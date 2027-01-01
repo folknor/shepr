@@ -37,6 +37,7 @@ fn shows_all(mask: gpui::Bounds<gpui::Pixels>, bounds: gpui::Bounds<gpui::Pixels
 struct Chat {
     navigation: u64,
     follow: Option<Follow>,
+    probe: Option<gpui::Task<()>>,
     id: String,
     events: Vec<Event>,
     times: Vec<Option<u64>>,
@@ -309,19 +310,14 @@ async fn poll(
         && command != Command::Status
     {
         let order = match &command {
-            Command::Say { revision, .. } => Some(*revision),
+            Command::Say { id, revision, text, .. } => Some((id, *revision, text)),
             _ => None,
         };
         match route.send(&command).await {
             Ok(reply) => {
                 out.sent = true;
-                if let (Some(index), ResponseResult::MasterPage(page)) = (order, reply) {
-                    out.order = match page.events.first() {
-                        Some(Event::Owner { .. }) => Some(index),
-                        // Held, then Continued or NewSession, then Owner.
-                        Some(Event::Held { .. }) => Some(index + 2),
-                        _ => None,
-                    };
+                if let (Some((id, revision, text)), ResponseResult::MasterPage(page)) = (order, reply) {
+                    out.order = jump::Link::acknowledged(id, revision, text, &page);
                 }
             }
             Err(e) => {
@@ -389,9 +385,10 @@ async fn poll(
 }
 
 impl Master {
-    // Both the drive read and the subsequent frame wait belong to one click.
+    // Both the live check and the subsequent frame wait belong to one click.
     // A conversation id alone survives leaving and reopening Master.
     pub(super) fn navigate(&mut self) -> u64 {
+        self.chat.probe = None;
         self.chat.follow = None;
         self.chat.navigation += 1;
         self.chat.navigation
@@ -445,6 +442,7 @@ impl Master {
             && t.summary.as_ref() != Some(&c)
         {
             if t.id != c.id {
+                t.probe = None;
                 t.navigation += 1;
                 t.follow = None;
                 t.clear_page();
@@ -480,6 +478,7 @@ impl Master {
                 changed |= t.page(end, page);
             }
         }
+        t.recheck_jump();
         Refresh {
             changed,
             read_again,
@@ -803,6 +802,7 @@ impl Master {
             chat.warning = "Master unavailable. Draft kept.".into();
             return false;
         }
+        chat.probe = None;
         chat.navigation += 1;
         chat.follow = Some(Follow::Sending);
         chat.pending = true;

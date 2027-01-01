@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 use serde_json::Value;
 
 use crate::credentials::text;
-use crate::model::{ClaudeLimit, ClaudeMeasurement, Plan};
+use crate::model::{Limit, LimitScope, Measurement};
 
 pub(crate) const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 pub(crate) const PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
@@ -22,27 +22,29 @@ const FIVE_HOURS: Duration = Duration::from_secs(5 * 60 * 60);
 // limits-exempt: as above.
 const SEVEN_DAYS: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-/// The identity and plan `/profile` reports.
+/// The identity `/profile` reports.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Profile {
     pub(crate) account_uuid: Option<String>,
     pub(crate) organization_uuid: Option<String>,
-    pub(crate) plan: Plan,
 }
 
 pub(crate) fn parse_profile(body: &Value) -> Option<Profile> {
     let account = body.get("account")?;
-    let organization = body.get("organization");
-    let org_text = |key| organization.and_then(|organization| text(organization, key));
     Some(Profile {
         account_uuid: text(account, "uuid"),
-        organization_uuid: org_text("uuid"),
-        plan: Plan {
-            kind: org_text("organization_type"),
-            tier: org_text("rate_limit_tier"),
-            status: org_text("subscription_status"),
-        },
+        organization_uuid: text(&body["organization"], "uuid"),
     })
+}
+
+fn limit_scope(model: Option<&str>, main: bool) -> LimitScope {
+    match model {
+        Some(name) if name.eq_ignore_ascii_case("fable") => LimitScope::Fable,
+        Some(name) if name.eq_ignore_ascii_case("opus") => LimitScope::Opus,
+        Some(name) if name.eq_ignore_ascii_case("sonnet") => LimitScope::Sonnet,
+        None if main => LimitScope::Main,
+        _ => LimitScope::Other,
+    }
 }
 
 /// A percent that is a finite number; anything else is unknown, never zero.
@@ -63,7 +65,7 @@ fn reset(value: Option<&Value>) -> Option<SystemTime> {
 /// Reads a usage response. `None` when the body is not an object with any
 /// recognizable limits, so a changed shape reads as a response failure
 /// rather than an empty measurement.
-pub(crate) fn parse_usage(body: &Value, observed_at: SystemTime) -> Option<ClaudeMeasurement> {
+pub(crate) fn parse_usage(body: &Value, observed_at: SystemTime) -> Option<Measurement> {
     let object = body.as_object()?;
     let mut limits = Vec::new();
     if let Some(entries) = object.get("limits").and_then(Value::as_array) {
@@ -81,72 +83,58 @@ pub(crate) fn parse_usage(body: &Value, observed_at: SystemTime) -> Option<Claud
                 WEEKLY_KIND | "weekly_scoped" => Some(SEVEN_DAYS),
                 _ => None,
             };
-            limits.push(ClaudeLimit {
+            let main = surface.is_none()
+                && matches!(kind.as_str(), SESSION_KIND | WEEKLY_KIND | LEGACY_FIVE_HOUR | LEGACY_SEVEN_DAY);
+            limits.push(Limit {
                 used_percent: percent(entry.get("percent")),
                 resets_at: reset(entry.get("resets_at")),
-                is_active: entry.get("is_active").and_then(Value::as_bool),
-                kind,
-                model,
-                surface,
+                inactive: entry.get("is_active").and_then(Value::as_bool) == Some(false),
+                scope: limit_scope(model.as_deref(), main),
                 duration,
-                legacy: false,
             });
         }
     }
-    let has = |limits: &[ClaudeLimit], kind: &str| {
-        limits.iter().any(|limit| {
-            !limit.legacy && limit.kind == kind && limit.model.is_none() && limit.surface.is_none()
-        })
-    };
-    for (legacy, modern, duration) in [
-        (LEGACY_FIVE_HOUR, SESSION_KIND, FIVE_HOURS),
-        (LEGACY_SEVEN_DAY, WEEKLY_KIND, SEVEN_DAYS),
+    for (legacy, duration) in [
+        (LEGACY_FIVE_HOUR, FIVE_HOURS),
+        (LEGACY_SEVEN_DAY, SEVEN_DAYS),
     ] {
         let Some(block) = object.get(legacy).filter(|block| block.is_object()) else {
             continue;
         };
-        if has(&limits, modern) {
+        if limits.iter().any(|limit| {
+            limit.scope == LimitScope::Main && limit.duration == Some(duration)
+        }) {
             continue;
         }
-        limits.push(ClaudeLimit {
-            kind: legacy.to_owned(),
-            model: None,
-            surface: None,
+        limits.push(Limit {
+            scope: LimitScope::Main,
             duration: Some(duration),
             used_percent: percent(block.get("utilization")),
             resets_at: reset(block.get("resets_at")),
-            is_active: block.get("is_active").and_then(Value::as_bool),
-            legacy: true,
+            inactive: block.get("is_active").and_then(Value::as_bool) == Some(false),
         });
     }
     // Older responses can carry weekly model limits alongside the
     // overall budget. Never duplicate a modern model window.
     for (key, model) in [
-        ("seven_day_opus", "Opus"),
-        ("seven_day_sonnet", "Sonnet"),
-        ("seven_day_fable", "Fable"),
+        ("seven_day_opus", LimitScope::Opus),
+        ("seven_day_sonnet", LimitScope::Sonnet),
+        ("seven_day_fable", LimitScope::Fable),
     ] {
         let Some(block) = object.get(key).filter(|value| value.is_object()) else {
             continue;
         };
         if limits.iter().any(|limit| {
-            limit.duration == Some(SEVEN_DAYS)
-                && limit
-                    .model
-                    .as_deref()
-                    .is_some_and(|name| name.eq_ignore_ascii_case(model))
+            limit.duration == Some(SEVEN_DAYS) && limit.scope == model
         }) {
             continue;
         }
-        limits.push(ClaudeLimit {
-            kind: key.into(),
-            model: Some(model.into()),
-            surface: None,
+        limits.push(Limit {
+            scope: model,
             duration: Some(SEVEN_DAYS),
             used_percent: percent(block.get("utilization")),
             resets_at: reset(block.get("resets_at")),
-            is_active: block.get("is_active").and_then(Value::as_bool),
-            legacy: true,
+            inactive: block.get("is_active").and_then(Value::as_bool) == Some(false),
         });
     }
     // An explicit empty array withdraws the last reading.
@@ -154,7 +142,7 @@ pub(crate) fn parse_usage(body: &Value, observed_at: SystemTime) -> Option<Claud
     if limits.is_empty() && !withdrawn {
         return None;
     }
-    Some(ClaudeMeasurement {
+    Some(Measurement {
         observed_at,
         limits,
     })
@@ -186,21 +174,35 @@ mod tests {
         let measurement = parse_usage(&body, at(5)).expect("limits");
         assert_eq!(measurement.observed_at, at(5));
         assert_eq!(measurement.limits.len(), 4);
-        assert_eq!(measurement.limits[3].model.as_deref(), Some("Sonnet"));
+        assert_eq!(measurement.limits[3].scope, LimitScope::Sonnet);
         assert_eq!(measurement.limits[3].used_percent, Some(23.0));
         let session = &measurement.limits[0];
-        assert_eq!(session.kind, "session");
+        assert_eq!(session.scope, LimitScope::Main);
         assert_eq!(session.used_percent, Some(42.5));
         assert_eq!(session.resets_at, Some(at(1_791_378_000)));
         assert_eq!(session.duration, Some(FIVE_HOURS));
-        assert_eq!(session.is_active, Some(true));
+        assert!(!session.inactive);
         let scoped = &measurement.limits[1];
-        assert_eq!(scoped.model.as_deref(), Some("Opus"));
+        assert_eq!(scoped.scope, LimitScope::Opus);
         // The five-hour legacy block is ignored, the weekly one fills the gap.
         let weekly = &measurement.limits[2];
-        assert_eq!(weekly.kind, "seven_day");
-        assert!(weekly.legacy);
+        assert_eq!(weekly.scope, LimitScope::Main);
+        assert_eq!(weekly.duration, Some(SEVEN_DAYS));
         assert_eq!(weekly.used_percent, Some(30.0));
+    }
+
+    #[test]
+    fn only_explicit_false_marks_a_limit_inactive() {
+        let body = serde_json::json!({
+            "limits": [{"kind":"weekly_scoped","scope":{"model":{"id":"Fable"}},"is_active":false}],
+            "seven_day_fable": {"utilization":12},
+            "five_hour": {"utilization":3}
+        });
+        let sample = parse_usage(&body, at(0)).expect("limits");
+        assert_eq!(sample.limits.len(), 2);
+        assert_eq!(sample.limits[0].scope, LimitScope::Fable);
+        assert!(sample.limits[0].inactive);
+        assert!(!sample.limits[1].inactive);
     }
 
     #[test]
@@ -231,7 +233,7 @@ mod tests {
     }
 
     #[test]
-    fn profile_reads_identity_and_plan() {
+    fn profile_reads_identity() {
         let body = serde_json::json!({
             "account": {"uuid": "acc", "email": "a@example.com"},
             "organization": {"uuid": "org", "organization_type": "claude_max",
@@ -240,7 +242,5 @@ mod tests {
         let profile = parse_profile(&body).expect("profile");
         assert_eq!(profile.account_uuid.as_deref(), Some("acc"));
         assert_eq!(profile.organization_uuid.as_deref(), Some("org"));
-        assert_eq!(profile.plan.kind.as_deref(), Some("claude_max"));
-        assert_eq!(profile.plan.tier.as_deref(), Some("default_claude_max_5x"));
     }
 }

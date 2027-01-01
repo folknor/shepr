@@ -38,15 +38,6 @@ pub enum LaunchKind {
     AgentResume,
 }
 
-impl LaunchKind {
-    /// Whether the shell must start in the requested directory or not at all
-    /// (the pane then becomes a placeholder that says why). Only a fresh
-    /// launch may fall back.
-    pub fn requires_cwd(self) -> bool {
-        !matches!(self, Self::Fresh)
-    }
-}
-
 pub(super) fn apply_pane_terminal_env(cmd: &mut PtyCommand) {
     // Each pane is rendered by shepr's own terminal layer, not the outer terminal
     // that launched the app. Advertising the inherited TERM leaks the host terminal
@@ -124,29 +115,14 @@ impl<'a> PaneShellConfig<'a> {
 }
 
 /// Carry the validated shell unchanged into the child command.
-pub(super) fn pane_shell_command_builder(
-    shell_config: PaneShellConfig<'_>,
-    kind: LaunchKind,
-) -> PtyCommand {
-    let mut command =
-        PtyCommand::interactive_shell(shell_config.default_shell, shell_config.login_shell);
-    if kind.requires_cwd() {
-        command.require_cwd();
-    }
-    command
+pub(super) fn pane_shell_command_builder(shell_config: PaneShellConfig<'_>) -> PtyCommand {
+    PtyCommand::interactive_shell(shell_config.default_shell, shell_config.login_shell)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use shepr_test_support::fixture::resolved_shell as test_shell;
-
-    #[test]
-    fn only_a_fresh_launch_may_fall_back_from_its_cwd() {
-        assert!(!LaunchKind::Fresh.requires_cwd());
-        assert!(LaunchKind::Restored.requires_cwd());
-        assert!(LaunchKind::AgentResume.requires_cwd());
-    }
 
     /// Every registered name with its pane policy, across both vocabularies.
     fn every_policy() -> Vec<(RegisteredEnv, PaneEnvPolicy)> {

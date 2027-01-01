@@ -181,7 +181,10 @@ impl Thread {
         }
         match &transition.session {
             Some(Update::Stop(session)) => {
-                if !prefix.is_empty() || !matches!(last, Event::Answer { .. }) {
+                // Older ledgers wrote the stop notice as an answer.
+                if !prefix.is_empty()
+                    || !matches!(last, Event::Notice { .. } | Event::Answer { .. })
+                {
                     return Err(invalid());
                 }
                 self.validate(session, self.offsets.len())?;
@@ -197,7 +200,8 @@ impl Thread {
             let session = match update {
                 Update::Model(mut session) => {
                     // The model has seen its own compaction and answer. An
-                    // advisory staged before its proposal is still news to it.
+                    // advisory staged before its proposal, policy notice or
+                    // deploy result is still news to it.
                     session.cursor += transition
                         .events
                         .iter()

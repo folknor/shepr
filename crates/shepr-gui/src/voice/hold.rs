@@ -1,6 +1,13 @@
 use super::*;
-use crate::input::gesture::Edge;
+use crate::input::{Owner, gesture::Edge};
 use std::time::Instant;
+
+// Modifier events bypass keyboard routing. Filter the binding before both
+// the initial press and a Shift retarget. A background wake has its own
+// rules for a covered Master.
+fn hold_binding(owner: Owner, picking: bool, binding: Option<bool>) -> Option<bool> {
+    binding.filter(|_| !owner.covers() && !picking)
+}
 
 impl Desktop {
     // Final decoding can outlast a visible permission request. A veto
@@ -87,12 +94,13 @@ impl Desktop {
             self.voice.inactive();
             return;
         }
-        let master = self
+        let binding = self
             .display
             .nav
             .bindings
             .as_ref()
             .and_then(|keys| keys.modifier_speech(m.shift));
+        let master = hold_binding(self.input_owner(), self.voice.picking(), binding);
         let hands_free = self
             .voice
             .recording
@@ -105,12 +113,7 @@ impl Desktop {
         {
             Edge::None => return,
             Edge::Start(master) => {
-                if !self.voice.can_start()
-                    || self.checked_destination(master).is_none()
-                    || self.menus.open()
-                    || self.usage_detail.is_some()
-                    || self.voice.picker.is_some()
-                {
+                if !self.voice.can_start() || self.checked_destination(master).is_none() {
                     self.voice.gesture.interrupt();
                     return;
                 }
@@ -149,5 +152,22 @@ impl Desktop {
             }
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cover_withholds_both_modifier_bindings() {
+        for binding in [Some(true), Some(false)] {
+            for owner in [Owner::Settings, Owner::Prompt, Owner::Popup, Owner::Usage(0), Owner::Commands] {
+                assert_eq!(hold_binding(owner, false, binding), None);
+            }
+            assert_eq!(hold_binding(Owner::Master, true, binding), None);
+            assert_eq!(hold_binding(Owner::Master, false, binding), binding);
+            assert_eq!(hold_binding(Owner::Pane, false, binding), binding);
+        }
     }
 }

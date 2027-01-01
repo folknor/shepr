@@ -189,6 +189,9 @@ pub fn ensure_running(
     timeout: Duration,
     build_check: BuildCheck,
 ) -> Result<ServerReady, LaunchError> {
+    // Reject an unrepresentable budget even on the fast attach path.
+    let lock_wait = timeout.saturating_add(LAUNCH_LOCK_WAIT_GRACE);
+    launch_deadline(real_now(), lock_wait)?;
     let already_running = |status| ServerReady {
         status,
         boot_notice: None,
@@ -207,41 +210,19 @@ pub fn ensure_running(
         Probed::NoServer | Probed::Starting(_) | Probed::Stopping(_) => {}
     }
     require_own_runtime_address(paths)?;
-    let _lock = acquire_launch_lock(paths, timeout.saturating_add(LAUNCH_LOCK_WAIT_GRACE))
+    let _lock = acquire_launch_lock(paths, lock_wait)
         .map_err(LaunchError::LaunchLock)?;
     // One budget covers every socket transition while this client owns the
     // launch lock; a server that repeatedly starts and releases cannot reset it.
-    // clock-io-ok: the launch budget measures real elapsed waiting on the socket
-    let transition_deadline = Instant::now() + timeout;
+    let transition_deadline = launch_deadline(real_now(), timeout)?;
     // A client that held the lock before us may have finished its launch.
-    let mut probed = probe_server(paths)?;
-    loop {
-        match probed {
-            Probed::Running(status) => {
-                shepr_platform::structured_log!(INFO, event = launch.server_start, outcome = Unchanged, socket = %paths.server_address().socket().display(), build_id = %status.build_id, boot_id = %status.boot_id, "server started by another client");
-                return accept_running(paths, status, build_check).map(already_running);
-            }
-            Probed::Unresponsive => return Err(unresponsive_error(paths)),
-            Probed::NoServer => break,
-            Probed::Starting(_) | Probed::Stopping(_) => {
-                shepr_platform::structured_log!(
-                    INFO,
-                    event = launch.server_start,
-                    outcome = Pending,
-                    "the server socket is in transition; waiting for it to settle"
-                );
-                // clock-io-ok: the launch budget measures real elapsed waiting
-                if transition_deadline
-                    .saturating_duration_since(Instant::now())
-                    .is_zero()
-                {
-                    return Err(server_transition_timeout(paths, timeout));
-                }
-                probed =
-                    wait_for_server_socket_to_settle_until(paths, transition_deadline, timeout)?
-                        .into();
-            }
+    match wait_for_server_socket_to_settle_until(paths, transition_deadline, timeout)? {
+        SettledServer::Running(status) => {
+            shepr_platform::structured_log!(INFO, event = launch.server_start, outcome = Unchanged, socket = %paths.server_address().socket().display(), build_id = %status.build_id, boot_id = %status.boot_id, "server started by another client");
+            return accept_running(paths, status, build_check).map(already_running);
         }
+        SettledServer::Unresponsive => return Err(unresponsive_error(paths)),
+        SettledServer::NoServer => {}
     }
 
     // The sibling is needed only if this client actually has to start a
@@ -341,7 +322,23 @@ enum Probed {
 }
 
 fn probe_server(paths: &shepr_paths::AppPaths) -> io::Result<Probed> {
-    probe_server_at(paths.server_address().socket()).map_err(|error| {
+    probe_server_until(paths, real_now() + STATUS_REQUEST_TIMEOUT)
+}
+
+fn probe_server_until(paths: &shepr_paths::AppPaths, deadline: Instant) -> io::Result<Probed> {
+    let deadline = deadline.min(real_now() + STATUS_REQUEST_TIMEOUT);
+    let result = observe_server_until(paths, deadline)?;
+    if real_now() >= deadline {
+        return match result {
+            Probed::NoServer => Err(io::ErrorKind::TimedOut.into()),
+            _ => Ok(Probed::Unresponsive),
+        };
+    }
+    Ok(result)
+}
+
+fn observe_server_until(paths: &shepr_paths::AppPaths, deadline: Instant) -> io::Result<Probed> {
+    probe_server_at_until(paths.server_address().socket(), deadline).map_err(|error| {
         if error.kind() == io::ErrorKind::InvalidData {
             io::Error::new(
                 error.kind(),
@@ -359,9 +356,9 @@ fn probe_server(paths: &shepr_paths::AppPaths) -> io::Result<Probed> {
 /// served by another user are errors: neither proves absence, so neither may
 /// lead to a second server. The status request itself checks who serves the
 /// socket before writing to it.
-fn probe_server_at(socket: &Path) -> io::Result<Probed> {
+fn probe_server_at_until(socket: &Path, deadline: Instant) -> io::Result<Probed> {
     Ok(
-        match crate::status::read_server_presence_at(socket, STATUS_REQUEST_TIMEOUT)? {
+        match crate::status::read_server_presence_until(socket, deadline)? {
             ServerPresence::Gone => Probed::NoServer,
             ServerPresence::Starting(status) => Probed::Starting(status.boot_id.process_id()),
             ServerPresence::Running(status) => Probed::Running(status),
@@ -398,7 +395,7 @@ fn wait_for_server_socket_to_settle_until(
     deadline: Instant,
     timeout: Duration,
 ) -> Result<SettledServer, LaunchError> {
-    let mut probe = || probe_server(paths);
+    let mut probe = || probe_server_until(paths, deadline);
     wait_for_server_socket_to_settle_until_with(
         paths,
         deadline,
@@ -417,21 +414,31 @@ fn wait_for_server_socket_to_settle_until_with(
     now: &mut impl FnMut() -> Instant,
     sleep: &mut impl FnMut(Duration),
 ) -> Result<SettledServer, LaunchError> {
-    // clock-io-ok: production callers bound a wait on another process's real socket.
-    loop {
-        match probe()? {
+    let mut first = true;
+    while now() < deadline {
+        let observation = probe();
+        let remaining = deadline.saturating_duration_since(now());
+        if remaining.is_zero() {
+            break;
+        }
+        match observation? {
             Probed::NoServer => return Ok(SettledServer::NoServer),
             Probed::Running(status) => return Ok(SettledServer::Running(status)),
             Probed::Unresponsive => return Ok(SettledServer::Unresponsive),
             Probed::Starting(_) | Probed::Stopping(_) => {}
         }
-        // clock-io-ok: production callers use the same real-socket wait.
-        let remaining = deadline.saturating_duration_since(now());
-        if remaining.is_zero() {
-            return Err(server_transition_timeout(paths, timeout));
+        if first {
+            first = false;
+            shepr_platform::structured_log!(
+                INFO,
+                event = launch.server_start,
+                outcome = Pending,
+                "the server socket is in transition; waiting for it to settle"
+            );
         }
-        sleep(LIFECYCLE_POLL_INTERVAL.min(remaining));
+        sleep(LIFECYCLE_POLL_INTERVAL.min(deadline.saturating_duration_since(now())));
     }
+    Err(server_transition_timeout(paths, timeout))
 }
 
 fn server_transition_timeout(paths: &shepr_paths::AppPaths, timeout: Duration) -> LaunchError {
@@ -448,8 +455,7 @@ fn wait_for_overridden_server(
     timeout: Duration,
     build_check: BuildCheck,
 ) -> Result<RuntimeStatus, LaunchError> {
-    // clock-io-ok: the launch budget measures real elapsed waiting on the socket
-    let deadline = Instant::now() + timeout;
+    let deadline = launch_deadline(real_now(), timeout)?;
     match wait_for_server_socket_to_settle_until(paths, deadline, timeout)? {
         SettledServer::Running(status) => accept_running(paths, status, build_check),
         SettledServer::NoServer => Err(no_server_at_override(paths)),
@@ -555,10 +561,10 @@ fn sibling_server_executable(client: &Path) -> io::Result<PathBuf> {
             ));
         }
     }
-    if !shepr_platform::has_execute_access(&server) {
+    if let Err(error) = shepr_platform::check_execute_access(&server) {
         return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("{} is not executable; {install_hint}", server.display()),
+            error.kind(),
+            format!("{} is not executable: {error}; {install_hint}", server.display()),
         ));
     }
     Ok(server)
@@ -600,7 +606,13 @@ pub fn sibling_server_status() -> SiblingServerJson {
 
 /// Drain both pipes on each poll, including one last pass after exit. A
 /// descendant may keep either writer open indefinitely.
-fn version_output(child: &mut Child, deadline: Instant, server: &Path) -> io::Result<String> {
+fn version_output(
+    child: &mut Child,
+    deadline: Instant,
+    server: &Path,
+    mut now: impl FnMut() -> Instant,
+    mut sleep: impl FnMut(Duration),
+) -> io::Result<String> {
     use std::os::fd::AsRawFd as _;
 
     let mut stdout = child
@@ -615,7 +627,7 @@ fn version_output(child: &mut Child, deadline: Instant, server: &Path) -> io::Re
     shepr_platform::set_nonblocking(stderr.as_raw_fd())?;
     let mut output = Vec::new();
     let mut diagnostic = Vec::new();
-    loop {
+    while now() < deadline {
         let status = child.try_wait()?;
         if drain_version_pipe(&mut stdout, &mut output)? {
             return Err(io::Error::new(
@@ -631,6 +643,10 @@ fn version_output(child: &mut Child, deadline: Instant, server: &Path) -> io::Re
         if drain_version_pipe(&mut stderr, &mut diagnostic)? {
             diagnostic.truncate(SIBLING_VERSION_OUTPUT_BYTES);
         }
+        let remaining = deadline.saturating_duration_since(now());
+        if remaining.is_zero() {
+            break;
+        }
         if let Some(status) = status {
             if !status.success() {
                 let detail = String::from_utf8_lossy(&diagnostic);
@@ -643,15 +659,12 @@ fn version_output(child: &mut Child, deadline: Instant, server: &Path) -> io::Re
             let text = String::from_utf8_lossy(&output);
             return Ok(text.lines().next().unwrap_or_default().to_owned());
         }
-        let remaining = deadline.saturating_duration_since(real_now());
-        if remaining.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("{} --version timed out", server.display()),
-            ));
-        }
-        std::thread::sleep(LIFECYCLE_POLL_INTERVAL.min(remaining));
+        sleep(LIFECYCLE_POLL_INTERVAL.min(remaining));
     }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("{} --version timed out", server.display()),
+    ))
 }
 
 /// Appends what the pipe holds now. Stops and returns true once `output`
@@ -678,6 +691,7 @@ fn drain_version_pipe(pipe: &mut impl io::Read, output: &mut Vec<u8>) -> io::Res
 /// Runs `server --version` under a deadline and returns its first output line.
 /// A child that outlives the deadline is killed and reaped.
 fn read_server_version_line(server: &Path, timeout: Duration) -> io::Result<String> {
+    let deadline = launch_deadline(real_now(), timeout)?;
     // Reserve the waiter before creating a child. Thread exhaustion then
     // fails the probe without leaving an unowned zombie or blocking cleanup.
     let (send, receive) = std::sync::mpsc::channel::<Child>();
@@ -702,7 +716,13 @@ fn read_server_version_line(server: &Path, timeout: Duration) -> io::Result<Stri
             format!("failed to run {} --version: {error}", server.display()),
         )
     })?;
-    let result = version_output(&mut child, real_now() + timeout, server);
+    let result = version_output(
+        &mut child,
+        deadline,
+        server,
+        real_now,
+        std::thread::sleep,
+    );
     if result.is_err() {
         // Child::kill leaves a child already reaped by try_wait alone.
         if let Err(error) = child.kill() {
@@ -749,25 +769,20 @@ fn acquire_launch_lock_with(
     now: &mut impl FnMut() -> Instant,
     sleep: &mut impl FnMut(Duration),
 ) -> io::Result<FlockLock> {
-    let deadline = now() + wait;
-    loop {
-        match shepr_platform::ipc::acquire_flock_lock(
+    let deadline = launch_deadline(now(), wait)?;
+    while now() < deadline {
+        let attempt = shepr_platform::ipc::acquire_flock_lock(
             lock_path,
             shepr_platform::ipc::LockWait::FailIfHeld,
-        ) {
+        );
+        let remaining = deadline.saturating_duration_since(now());
+        if remaining.is_zero() {
+            break;
+        }
+        match attempt {
             Ok(lock) => return Ok(lock),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                if now() >= deadline {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!(
-                            "another shepr is still starting the server: it has held {} for {}s",
-                            lock_path.display(),
-                            wait.as_secs()
-                        ),
-                    ));
-                }
-                sleep(LIFECYCLE_POLL_INTERVAL);
+                sleep(LIFECYCLE_POLL_INTERVAL.min(remaining));
             }
             Err(error) => {
                 return Err(io::Error::new(
@@ -780,6 +795,20 @@ fn acquire_launch_lock_with(
             }
         }
     }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "timed out waiting {}ms for the launch lock {}",
+            wait.as_millis(),
+            lock_path.display()
+        ),
+    ))
+}
+
+fn launch_deadline(start: Instant, timeout: Duration) -> io::Result<Instant> {
+    start.checked_add(timeout).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "launch timeout is too large")
+    })
 }
 
 /// The production clock of the launch loops.
@@ -836,7 +865,7 @@ fn launch_daemon(
             command.stderr(stderr);
             command.spawn()
         },
-        || probe_server(paths),
+        |deadline| observe_server_until(paths, deadline),
         &mut real_now,
         &mut std::thread::sleep,
     )
@@ -875,7 +904,7 @@ fn launch_with_outcome(
     files: &LaunchFiles<'_>,
     timeout: Duration,
     mut spawn: impl FnMut(Stdio) -> io::Result<Child>,
-    mut probe: impl FnMut() -> io::Result<Probed>,
+    mut probe: impl FnMut(Instant) -> io::Result<Probed>,
     now: &mut impl FnMut() -> Instant,
     sleep: &mut impl FnMut(Duration),
 ) -> Result<LaunchOutcome, LaunchError> {
@@ -928,7 +957,7 @@ fn launch_with_outcome(
     let (mut daemon, mut daemon_process_id) = spawn_daemon(&mut spawn)?;
     let mut last_spawn = now();
 
-    let deadline = now() + timeout;
+    let deadline = launch_deadline(last_spawn, timeout)?;
     let mut exited: Option<ExitStatus> = None;
     loop {
         if exited.is_none() {
@@ -948,7 +977,15 @@ fn launch_with_outcome(
         // other server won.
         let failed = exited
             .filter(|status| DaemonExit::from_code(status.code()) != DaemonExit::AlreadyRunning);
-        let probed = match probe() {
+        let started = now();
+        if started >= deadline {
+            return Err(failed.map_or_else(
+                || boot_timeout(files, timeout, exited.is_some()),
+                |status| boot_failure(files, status),
+            ));
+        }
+        let probe_deadline = deadline.min(started + STATUS_REQUEST_TIMEOUT);
+        let probed = match probe(probe_deadline) {
             Ok(probed) => probed,
             Err(error) => {
                 return Err(
@@ -956,11 +993,25 @@ fn launch_with_outcome(
                 );
             }
         };
-        if let Probed::Starting(pid) | Probed::Stopping(pid) = &probed
-            && *pid == daemon_process_id
-        {
+        // Even a late answer protects this daemon's possible final save.
+        // Record publication before rejecting a late readiness result.
+        let answering_pid = match &probed {
+            Probed::Starting(pid) | Probed::Stopping(pid) => Some(*pid),
+            Probed::Running(status) => Some(status.boot_id.process_id()),
+            Probed::NoServer | Probed::Unresponsive => None,
+        };
+        if answering_pid == Some(daemon_process_id) {
             daemon.mark_published();
         }
+        let observed = now();
+        if observed >= deadline {
+            return Err(boot_timeout(files, timeout, exited.is_some()));
+        }
+        let probed = if observed >= probe_deadline {
+            Probed::Unresponsive
+        } else {
+            probed
+        };
         let nothing_listens = matches!(probed, Probed::NoServer);
         if let Probed::Running(status) = probed {
             if status.build_id.is_this_build() {
@@ -996,7 +1047,6 @@ fn launch_with_outcome(
                     .process_id()
                     .is_some_and(|pid| boot_id_process_id(&status.boot_id) == Some(pid))
                 {
-                    daemon.mark_published();
                     return Err(sibling_build_mismatch(files, &status));
                 }
                 // A directly launched server can bind after our second probe
@@ -1046,14 +1096,17 @@ fn launch_with_outcome(
             // Truncate through the launcher's validated handle before giving
             // a fresh clone to the next daemon.
             truncate_boot_log_before_retry(&boot_log_handle, files.boot_log)?;
+            if now() >= deadline {
+                return Err(boot_timeout(files, timeout, true));
+            }
             let (next_daemon, next_process_id) = spawn_daemon(&mut spawn)?;
             daemon = next_daemon;
             daemon_process_id = next_process_id;
-            last_spawn = current;
+            last_spawn = now();
             exited = None;
             continue;
         }
-        sleep(LIFECYCLE_POLL_INTERVAL);
+        sleep(LIFECYCLE_POLL_INTERVAL.min(deadline.saturating_duration_since(current)));
     }
 }
 
@@ -1185,11 +1238,11 @@ fn launch_with(
     files: &LaunchFiles<'_>,
     timeout: Duration,
     spawn: impl FnMut(Stdio) -> io::Result<Child>,
-    probe: impl FnMut() -> io::Result<Probed>,
+    mut probe: impl FnMut() -> io::Result<Probed>,
     now: &mut impl FnMut() -> Instant,
     sleep: &mut impl FnMut(Duration),
 ) -> Result<RuntimeStatus, LaunchError> {
-    launch_with_outcome(files, timeout, spawn, probe, now, sleep).map(|outcome| outcome.status)
+    launch_with_outcome(files, timeout, spawn, |_| probe(), now, sleep).map(|outcome| outcome.status)
 }
 
 #[cfg(test)]

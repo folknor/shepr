@@ -1,5 +1,6 @@
 //! What a pane surface means, above the wire that carries it: the server's
 //! delta planner (`delta`), the client's decoder and its baseline (`decode`),
+//! their revision and patch rules (`transition`),
 //! conversion from what ratatui renderers draw (`ratatui_conversion`), the
 //! wide-glyph rule for pane rows (`pane_row`), the repair of glyphs split by
 //! chrome laid over a frame (`glyph_repair`), and the client's frame
@@ -15,6 +16,7 @@ mod limits;
 pub mod pane_row;
 pub mod patch;
 pub mod ratatui_conversion;
+mod transition;
 
 /// Counters at small positions for this crate's tests, reached the way an
 /// owner reaches them: by stepping from zero.

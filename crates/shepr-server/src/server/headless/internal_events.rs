@@ -1,78 +1,31 @@
 use super::*;
 
-#[derive(Clone, Copy)]
-pub(super) enum EventOrigin {
-    Fresh,
-    Replay(app::CheckpointGeneration),
-}
-
 impl HeadlessServer {
-    /// Handles a single internal event with forwarding logic for clipboard
-    /// writes to connected clients.
-    ///
-    /// Every internal event the headless server handles is routed through
-    /// this method, so clipboard forwarding is never bypassed; the
-    /// `headless-internal-events-go-through-forwarding` textlint refuses a
-    /// direct call to the app's internal-event handlers anywhere else under
-    /// `crates/shepr-server/src/server/`.
-    ///
-    /// Returns true if the event changed visual state (requiring a re-render).
+    /// The only dispatch for fresh events. Clipboard and death cannot reach
+    /// the app update reducer, and only a prepared death can wait for replay.
     pub(super) fn handle_internal_event_with_forwarding(&mut self, ev: AppEvent) -> bool {
-        self.handle_internal_event_with_origin(ev, EventOrigin::Fresh)
-    }
-
-    /// Replays an event held for a checkpoint, through the same forwarding
-    /// path as every other internal event.
-    pub(super) fn replay_checkpointed_internal_event(
-        &mut self,
-        ev: AppEvent,
-        checkpoint_generation: app::CheckpointGeneration,
-    ) -> bool {
-        self.handle_internal_event_with_origin(ev, EventOrigin::Replay(checkpoint_generation))
-    }
-
-    /// Admits the event once; every path below takes the admitted value, so
-    /// no envelope is rebuilt between admissions. A death's generation is
-    /// looked up once more by `App::handle_prepared_pane_exit` before the
-    /// removal; nothing between the two can change the pane's runtime, and
-    /// neither check has an effect, so the event is still applied once.
-    fn handle_internal_event_with_origin(&mut self, ev: AppEvent, origin: EventOrigin) -> bool {
-        let Some(admitted) = self.app.admit_event(ev) else {
-            return false;
-        };
-        let pane = match admitted {
-            app::Admitted::Pane(pane) => pane,
-            git @ app::Admitted::GitRefreshed(_) => {
-                return self.app.handle_admitted_event(git);
-            }
-        };
-        match pane.into_death() {
-            Ok(death) => self.handle_admitted_pane_death(death, origin),
-            Err(pane) => {
-                if let shepr_mux::events::RuntimeEvent::ClipboardWrite { content } = &pane.event {
-                    // Clipboard writes are client-local side effects. They go to
-                    // the clients viewing the writing pane, or, when none views
-                    // it (a hidden workspace, a background program), to the foreground
-                    // client so the write is not lost.
-                    let message = ServerMessage::Clipboard {
-                        data: content.clone(),
-                    };
-                    let viewers = self.pane_viewers(pane.pane_id);
-                    if viewers.is_empty() {
-                        self.send_to_foreground_client(&message);
-                    } else {
-                        for client_id in viewers {
-                            self.send_to_client(client_id, &message);
-                        }
+        match self.app.admit_event(ev) {
+            None => false,
+            Some(app::Admitted::Update(update)) => self.app.handle_admitted_event(update),
+            Some(app::Admitted::Death(death)) => self.handle_admitted_pane_death(death),
+            Some(app::Admitted::Clipboard { pane_id, content }) => {
+                // A hidden pane has no viewers. Deliver its write to the
+                // foreground client so a background copy is still usable.
+                let message = ServerMessage::Clipboard { data: content };
+                let viewers = self.pane_viewers(pane_id);
+                if viewers.is_empty() {
+                    self.send_to_foreground_client(&message);
+                } else {
+                    for client_id in viewers {
+                        self.send_to_client(client_id, &message);
                     }
-                    return false;
                 }
-                self.app.handle_admitted_event(app::Admitted::Pane(pane))
+                false
             }
         }
     }
 
-    fn handle_admitted_pane_death(&mut self, death: app::PaneDeath, origin: EventOrigin) -> bool {
+    fn handle_admitted_pane_death(&mut self, death: app::PaneDeath) -> bool {
         // After a termination signal, the panes are most likely dying from the
         // same teardown. Removing them would save a session with panes missing.
         // The checkpoint taken before a signal-killed pane is removed does not
@@ -85,43 +38,37 @@ impl HeadlessServer {
         // Publishing the process exit can change what the sidebar shows
         // (the agent goes idle) even when the pane itself stays, held for
         // its checkpoint or not removed at all.
-        let mut projection_changed = false;
-        let prepared = match origin {
-            // A replayed exit was held for its checkpoint, so it was
-            // decided as checkpointed; it is finished that way whatever
-            // has happened to the pane since.
-            EventOrigin::Replay(generation) => {
-                if !self.app.pane_exit_checkpoint_generation_settled(generation) {
-                    self.pending_checkpointed_pane_exits
-                        .push_back(PendingCheckpointedPaneExit {
-                            event: death.into_envelope(),
-                            checkpoint_generation: generation,
-                        });
-                    return false;
-                }
-                app::PreparedPaneExit::replayed(death, generation)
+        let app::PaneExitPrepared {
+            prepared,
+            projection_changed,
+        } = self.app.prepare_pane_exit(death);
+        match prepared.into_ready() {
+            Ok(ready) => self.finish_pane_exit(ready) || projection_changed,
+            Err(held) => {
+                self.pending_checkpointed_pane_exits.push_back(held);
+                projection_changed
             }
-            EventOrigin::Fresh => {
-                let app::PaneExitPrepared {
-                    prepared,
-                    projection_changed: changed,
-                } = self.app.prepare_pane_exit(death);
-                projection_changed = changed;
-                if let Some(checkpoint_generation) = prepared.held_generation() {
-                    // Keep the pre-exit layout live until its checkpoint is durable.
-                    self.pending_checkpointed_pane_exits
-                        .push_back(PendingCheckpointedPaneExit {
-                            event: prepared.into_envelope(),
-                            checkpoint_generation,
-                        });
-                    return projection_changed;
-                }
-                prepared
-            }
-        };
+        }
+    }
 
+    pub(super) fn replay_pane_exit(&mut self, held: app::HeldPaneExit) -> bool {
+        if self.lifecycle.signal_quit_requested() {
+            return false;
+        }
+        // The host shutdown check after selecting this exit can thaw saves.
+        if !self
+            .app
+            .pane_exit_checkpoint_generation_settled(held.generation())
+        {
+            self.pending_checkpointed_pane_exits.push_back(held);
+            return false;
+        }
+        self.finish_pane_exit(held.into_prepared())
+    }
+
+    fn finish_pane_exit(&mut self, prepared: app::PreparedPaneExit) -> bool {
         if !self.app.handle_prepared_pane_exit(&prepared) {
-            return projection_changed;
+            return false;
         }
         self.immediate_pty_sources_dirty = true;
         self.host_input_modes_dirty = true;

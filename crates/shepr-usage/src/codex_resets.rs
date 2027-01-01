@@ -182,11 +182,20 @@ fn fetch(port: Option<NonZeroU16>, cache: Cache) -> Reply {
     }
 }
 
+/// A refresh keeps the last result until it finishes or times out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Check {
+    Pending,
+    Checked,
+    Failed,
+}
+
 /// Driven by the server's existing usage timer. A slow transfer occupies
 /// just its own slot and cannot hold up provider readings or the event loop.
 pub struct Tracker {
     port: Option<NonZeroU16>,
     cache: Cache,
+    check: Check,
     gate: Gate,
     pending: Option<Pending>,
 }
@@ -202,6 +211,7 @@ impl Tracker {
         Self {
             port,
             cache: Cache::default(),
+            check: Check::Pending,
             gate: Gate::default(),
             pending: None,
         }
@@ -220,10 +230,12 @@ impl Tracker {
                     .saturating_sub(cache.age);
                 self.gate
                     .succeeded_after(finished, interval.max(CODEX_RESETS_MIN_INTERVAL));
+                self.check = Check::Checked;
                 self.cache = cache;
             }
             Err(failure) => {
                 self.cache = Cache::default();
+                self.check = Check::Failed;
                 let backoff = if matches!(failure.kind, FailureKind::Status(429)) {
                     self.gate.throttled(now, &Timing::default(), failure.retry)
                 } else {
@@ -235,13 +247,19 @@ impl Tracker {
                     outcome = Error,
                     error = ?failure.kind,
                     retry_seconds = (backoff.retry_at - now).as_secs(),
+                    streak = backoff.streak,
                     "Codex reset check failed"
                 );
             }
         }
     }
 
-    pub fn poll(&mut self, now: Instant, active: bool) -> Option<Schedule> {
+    pub fn poll(&mut self, now: Instant, active: bool) -> (Check, Option<Schedule>) {
+        self.advance(now, active);
+        (self.check, self.cache.schedule)
+    }
+
+    fn advance(&mut self, now: Instant, active: bool) {
         if let Some(mut job) = self.pending.take() {
             let deadline = job.started + REQUEST_BUDGET;
             match job.rx.try_recv() {
@@ -252,7 +270,7 @@ impl Tracker {
                         self.accept(now, now, Err(Failure::new(FailureKind::Timeout)));
                     }
                     self.pending = Some(job);
-                    return self.cache.schedule;
+                    return;
                 }
                 _ if job.expired => {}
                 Ok((finished, reply)) if finished <= deadline => self.accept(now, finished, reply),
@@ -263,7 +281,8 @@ impl Tracker {
         if self.gate.due_at().is_none_or(|t| t <= now) {
             if !active {
                 self.cache = Cache::default();
-                return None;
+                self.check = Check::Pending;
+                return;
             }
             let (tx, rx) = mpsc::channel();
             let port = self.port;
@@ -286,7 +305,6 @@ impl Tracker {
                 self.accept(now, now, Err(Failure::default()));
             }
         }
-        self.cache.schedule
     }
 }
 
@@ -403,12 +421,13 @@ mod tests {
             at: None,
         };
         tracker.cache.schedule = Some(schedule);
+        tracker.check = Check::Checked;
         let deadline = started + REQUEST_BUDGET;
-        assert_eq!(tracker.poll(started, true), Some(schedule));
-        assert_eq!(tracker.poll(deadline, true), None);
+        assert_eq!(tracker.poll(started, true), (Check::Checked, Some(schedule)));
+        assert_eq!(tracker.poll(deadline, true), (Check::Failed, None));
         assert!(!tracker.pending());
         let retry = tracker.gate.due_at().expect("backoff");
-        assert_eq!(tracker.poll(retry, true), None);
+        assert_eq!(tracker.poll(retry, true), (Check::Failed, None));
         tx.send((
             retry,
             Ok(Cache {
@@ -417,7 +436,7 @@ mod tests {
             }),
         ))
         .expect("slot held");
-        assert_eq!(tracker.poll(retry, false), None);
+        assert_eq!(tracker.poll(retry, false), (Check::Pending, None));
         assert!(tracker.pending.is_none());
         assert!(tracker.cache.schedule.is_none());
     }
@@ -483,7 +502,7 @@ mod tests {
                 tracker.gate.due_at(),
                 Some(now + Duration::from_secs(delay))
             );
-            assert_eq!(tracker.poll(now, true).is_some(), i < 2);
+            assert_eq!(tracker.poll(now, true).1.is_some(), i < 2);
             assert!(!tracker.pending());
         }
         assert!(matches!(
@@ -500,7 +519,7 @@ mod tests {
     fn a_new_response_clears_the_schedule_and_a_detached_server_stays_quiet() {
         let mut t = Tracker::new(NonZeroU16::new(1));
         let now = Instant::now();
-        assert!(t.poll(now, false).is_none());
+        assert_eq!(t.poll(now, false), (Check::Pending, None));
         assert!(!t.pending());
         let cache = Cache {
             schedule: Some(Schedule {
@@ -513,11 +532,11 @@ mod tests {
         };
         t.accept(now, now, Ok(cache.clone()));
         assert_eq!(t.gate.due_at(), Some(now + CODEX_RESETS_MIN_INTERVAL));
-        assert_eq!(t.poll(now, true), cache.schedule);
+        assert_eq!(t.poll(now, true), (Check::Checked, cache.schedule));
         t.accept(now, now, Ok(Cache::default()));
-        assert!(t.poll(now, true).is_none());
+        assert_eq!(t.poll(now, true), (Check::Checked, None));
         t.accept(now, now, Ok(cache));
-        assert!(t.poll(now + CODEX_RESETS_MIN_INTERVAL, false).is_none());
+        assert_eq!(t.poll(now + CODEX_RESETS_MIN_INTERVAL, false), (Check::Pending, None));
         assert!(!t.pending());
         assert!(t.cache.etag.is_none());
     }

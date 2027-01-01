@@ -12,6 +12,10 @@ use std::os::unix::net::UnixListener;
 // Helpers
 // ---------------------------------------------------------------------------
 
+fn probe_server_at(socket: &Path) -> io::Result<Probed> {
+    probe_server_at_until(socket, Instant::now() + STATUS_REQUEST_TIMEOUT)
+}
+
 fn status_of_build(build_id: &str) -> RuntimeStatus {
     RuntimeStatus {
         version: "0.0.0".to_owned(),
@@ -326,6 +330,15 @@ fn serve_starting_until_released(
 }
 
 #[test]
+fn a_launch_budget_must_fit_the_clock() {
+    let _env = IsolatedEnv::new();
+    let paths = shepr_paths::AppPaths::resolve().expect("paths");
+    let error = ensure_running(&paths, Duration::MAX, BuildCheck::BeforeAttach)
+        .expect_err("unrepresentable budget");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+}
+
+#[test]
 fn repeated_socket_transitions_share_one_wait_deadline() {
     let _env = IsolatedEnv::new();
     let paths = shepr_paths::AppPaths::resolve().expect("paths");
@@ -356,6 +369,19 @@ fn repeated_socket_transitions_share_one_wait_deadline() {
         SettledServer::NoServer
     ));
     assert_eq!(elapsed.get(), transition_after);
+    let late = wait_for_server_socket_to_settle_until_with(
+        &paths,
+        deadline,
+        timeout,
+        &mut || {
+            elapsed.set(timeout);
+            Ok(Probed::NoServer)
+        },
+        &mut now,
+        &mut sleep,
+    );
+    assert!(matches!(late, Err(LaunchError::TransitionTimeout { .. })));
+    elapsed.set(transition_after);
     let mut second_probe = || Ok(Probed::Starting(1));
     let error = wait_for_server_socket_to_settle_until_with(
         &paths,
@@ -519,6 +545,28 @@ fn a_failing_sibling_version_is_an_error() {
 }
 
 #[test]
+fn a_completed_version_read_at_expiry_cannot_win() {
+    let mut child = fixture::command(&[Step::Print("version".into()), Step::Exit(0)])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sibling");
+    assert!(child.wait().expect("wait for exit").success());
+    let start = Instant::now();
+    let deadline = start + LIFECYCLE_POLL_INTERVAL;
+    let time = Cell::new(start);
+    let error = version_output(
+        &mut child,
+        deadline,
+        Path::new(SERVER_BINARY_NAME),
+        || time.replace(deadline),
+        |_| panic!("expired"),
+    )
+    .expect_err("completion first observed at expiry");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+}
+
+#[test]
 fn a_hung_sibling_version_is_cut_off_at_the_deadline() {
     let dir = ScratchDir::new("sibling-version-hangs");
     let server = fixture::stand_in(
@@ -549,7 +597,7 @@ fn the_launch_lock_wait_is_bounded_and_its_file_persists() {
         .expect("lock file exists")
         .ino();
 
-    let wait = LIFECYCLE_POLL_INTERVAL * 3;
+    let wait = LIFECYCLE_POLL_INTERVAL * 3 + Duration::from_millis(1);
     let start = Instant::now();
     let time = Cell::new(start);
     let mut now = || time.get();
@@ -920,6 +968,39 @@ fn a_stop_during_restore_outlives_the_launch_deadline() {
 }
 
 #[test]
+fn a_late_ready_answer_protects_the_daemon_without_winning_the_wait() {
+    let dir = ScratchDir::new("launch-late-ready");
+    let start = Instant::now();
+    let time = Cell::new(start);
+    let pid = Cell::new(0);
+    let steps = idle_daemon_steps();
+    let result = launch_with_outcome(
+        &LaunchFiles {
+            server: &dir.join("shepr-server"),
+            boot_log: &shepr_paths::boot_log_path(dir.path()),
+            server_log: &shepr_paths::server_log_path(dir.path()),
+        },
+        LIFECYCLE_POLL_INTERVAL,
+        fixture_daemon(&steps, &pid),
+        |deadline| {
+            time.set(deadline);
+            Ok(Probed::Running(RuntimeStatus {
+                boot_id: shepr_protocol::BootId::from_process_clock(
+                    pid.get(),
+                    Ok(Duration::from_secs(1_700_000_000)),
+                ),
+                ..this_build()
+            }))
+        },
+        &mut || time.get(),
+        &mut |_| panic!("expired"),
+    );
+    let group = FixtureDaemonGuard::new(pid.get());
+    assert!(matches!(result, Err(LaunchError::BootTimeout { .. })));
+    assert!(!group_is_gone(group.process_group()));
+}
+
+#[test]
 fn readiness_keeps_an_oversized_log_and_reports_its_tail() {
     let dir = ScratchDir::new("launch-ready-overflow");
     let server = dir.join("shepr-server");
@@ -935,7 +1016,7 @@ fn readiness_keeps_an_oversized_log_and_reports_its_tail() {
         },
         Duration::from_secs(5),
         fixture_daemon(&steps, &pid),
-        || {
+        |_| {
             let mut log = std::fs::OpenOptions::new()
                 .append(true)
                 .open(&boot_log)

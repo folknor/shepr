@@ -18,8 +18,7 @@ pub(crate) const USAGE_POLL_JITTER_PERCENT: u32 = 20;
 /// identity and profile requests included.
 pub(crate) const HOST_REQUEST_SPACING: Duration = Duration::from_secs(5);
 
-/// How often a Claude account's profile (plan metadata) is refreshed once its
-/// identity is known. Identity bootstrap for a new credential is separate.
+/// Recheck the Claude account and organization after identity bootstrap.
 pub(crate) const PROFILE_REFRESH_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Successive delays after a 429, the last repeating. A positive

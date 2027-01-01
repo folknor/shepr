@@ -8,6 +8,7 @@ use std::process::Command;
 use std::time::Instant;
 
 use serde_json::{Value, json};
+use shepr_config::projects::{Problem, directory_present};
 use shepr_launch::limits::{DRIVE_PROJECT_BYTES, DRIVE_PROJECT_TIMEOUT};
 use shepr_platform::supervised::{
     ChildBudget, ChildEnd, ChildStream, Overflow, PreparedChild, StreamSpec, SupervisedRun,
@@ -20,13 +21,10 @@ pub(super) fn directory(path: &Path) -> Report {
     let Some(names) = shepr_platform::host_names() else {
         return Report::failed("cannot identify target hostname");
     };
-    let present = match path.metadata() {
-        Ok(metadata) if metadata.is_dir() => true,
-        // A file blocks checkout creation. Reporting missing would suggest
-        // that cowbell could populate this path.
-        Ok(_) => return Report::failed("project path is not a directory"),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => return Report::failed(error.to_string()),
+    let present = match directory_present(path) {
+        Ok(present) => present,
+        Err(Problem::NotDirectory) => return Report::failed("project path is not a directory"),
+        Err(_) => return Report::failed("cannot inspect project directory"),
     };
     Report::Directory {
         host: names.short().to_owned(),

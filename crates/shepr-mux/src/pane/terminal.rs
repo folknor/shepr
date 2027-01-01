@@ -120,6 +120,19 @@ impl TerminalSearchWindow {
 pub use shepr_term::copy_motion::CopyReadError as TerminalCopyMotionError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SelectionError {
+    Read(TerminalCopyMotionError),
+    Changed,
+    TooLarge(usize),
+}
+
+impl From<TerminalCopyMotionError> for SelectionError {
+    fn from(error: TerminalCopyMotionError) -> Self {
+        Self::Read(error)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalCursorState {
     pub x: u16,
     pub y: u16,

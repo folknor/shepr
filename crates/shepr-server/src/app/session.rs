@@ -2098,8 +2098,7 @@ mod tests {
         std::fs::write(shepr_mux::persist::session_path(&data_dir), &original)
             .expect("test precondition");
 
-        let (mut app, _outputs) =
-            App::open(&config, &paths, lease, super::super::tests::test_clock());
+        let (mut app, _outputs) = App::open(&config, lease, super::super::tests::test_clock());
         assert_eq!(
             app.state
                 .workspaces()
@@ -2307,6 +2306,7 @@ mod tests {
         #[tokio::test]
         async fn detector_release_before_pane_exit_keeps_checkpoint_resume_identity() {
             use shepr_agent::resume::{AgentSessionRef, PersistedAgentSession};
+            use shepr_mux::events::RuntimeEvent;
             let _env = crate::test_support::IsolatedEnv::new();
             let mut server = crate::server::headless::tests::test_headless_server();
             server.install_test_app(test_app());
@@ -2344,8 +2344,34 @@ mod tests {
             terminal
                 .ownership_mut()
                 .set_persisted_agent_session(session.clone());
-            // Delivered from the live runtime, so admission passes them and only
-            // the exited child decides that they are ignored.
+            // The runtime still matches. Child exit closes both detector
+            // routes while the last clipboard and cwd reports remain valid.
+            let app = &server.app;
+            let release = app.test_owner_event(pane_id, None, 2, now);
+            assert!(app.admit_event(release).is_none());
+            let screen = RuntimeEvent::StateChanged {
+                tenure: 0,
+                agent: None,
+                detection: shepr_detect::Detection::Working,
+                observed_at: now,
+            };
+            assert!(
+                app.admit_event(app.from_pane_runtime(pane_id, screen))
+                    .is_none()
+            );
+            for event in [
+                RuntimeEvent::ClipboardWrite {
+                    content: b"last".to_vec(),
+                },
+                RuntimeEvent::TerminalCwdReported {
+                    cwd: shepr_mux::UsableCwd::new("/".into()).expect("root"),
+                },
+            ] {
+                assert!(
+                    app.admit_event(app.from_pane_runtime(pane_id, event))
+                        .is_some()
+                );
+            }
             release_agent(&mut server.app, pane_id);
             assert_eq!(
                 server

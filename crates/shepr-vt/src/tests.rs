@@ -1455,6 +1455,46 @@ fn kitty_keyboard_depth_follows_screen_swaps_and_ris() {
 }
 
 #[test]
+fn halfwidth_kana_match_direct_term_input() {
+    // unicode-width 0.2.3 gives both marks one column. Check the grid and
+    // pending wrap independently, since Grid equality excludes its cursor.
+    for charset in ["\x1b(B", "\x1b(0"] {
+        for insert in ["\x1b[4l", "\x1b[4h"] {
+            for wrap in ["\x1b[?7l", "\x1b[?7h"] {
+                let new = || {
+                    Terminal::new(
+                        shepr_core::geometry::PaneGeometry::cells_only(6, 2),
+                        ScrollbackBudget::new(0),
+                    )
+                };
+                let mut direct = new();
+                let mut adapted = new();
+                for col in [2, 5, 6] {
+                    let setup = format!("{charset}{wrap}\x1b[4l\x1b[H123456\x1b[{col}G{insert}");
+                    for base in '\u{ff66}'..='\u{ff9d}' {
+                        for mark in ['\u{ff9e}', '\u{ff9f}'] {
+                            let pair = format!("{base}{mark}");
+                            assert_eq!(width::text_width(&pair), 2);
+                            assert_eq!(unicode_text_width(&pair), 2);
+                            direct.write(setup.as_bytes());
+                            adapted.write(setup.as_bytes());
+                            for c in pair.chars() {
+                                vte::ansi::Handler::input(&mut direct.emu.term, c);
+                            }
+                            adapted.write(pair.as_bytes());
+                            let expected = direct.emu.term.grid();
+                            let actual = adapted.emu.term.grid();
+                            assert_eq!(actual, expected, "{setup:?} {pair}");
+                            assert_eq!(actual.cursor, expected.cursor, "{setup:?} {pair}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn halfwidth_voiced_marks_take_their_own_cell() {
     // Whole, split mid-character, inside a synchronized update, and (below)
     // with the mark wrapping onto a new line.

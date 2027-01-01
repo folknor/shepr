@@ -2,11 +2,11 @@
 //! requests text only while looking at a pane. Even during takeover it never
 //! presents a desktop surface, changes focus or sends a resize.
 use serde_json::{Value, json};
-use shepr_client::{WindowSession, WindowTarget};
+use shepr_client::{MasterPane, WindowSession, WindowTarget};
 use shepr_protocol::{
     ClientKeyCode as Key, ClientKeyKind, ClientPaneInputEvent as Input, ContentRevision,
     MAX_INPUT_PAYLOAD, PublicPaneId, WireModifiers,
-    command::{CommandKind, FollowEvidence, Observation, ObserverAction, ObserverRequest},
+    command::{CommandKind, Observation, ObserverAction, ObserverRequest},
     names,
 };
 use std::sync::Arc;
@@ -18,7 +18,7 @@ use crate::limits::READ as READ_LIMIT;
 /// reply can bind the revision and enable takeover.
 enum Cursor {
     Open,
-    Follow(FollowEvidence),
+    Follow(MasterPane),
     Pinned {
         runtime: u64,
         revision: ContentRevision,
@@ -58,7 +58,7 @@ fn list(session: &WindowSession) -> Value {
     json!({"type":"fleet","op":"list","machines":machines})
 }
 
-fn open(session: &WindowSession, msg: &Value) -> Option<View> {
+fn open(session: &WindowSession, msg: &Value, ticket: &crate::master::Ticket) -> Option<View> {
     let endpoint = session.endpoints().find(|e| msg["machine"] == e.label)?;
     let target = endpoint.target?;
     let pane = msg["pane"].as_str()?.parse().ok()?;
@@ -71,7 +71,16 @@ fn open(session: &WindowSession, msg: &Value) -> Option<View> {
     let cursor = if msg["link"].is_null() {
         Cursor::Open
     } else {
-        Cursor::Follow(link(&msg["link"], target.boot_id())?)
+        let serial = msg["link"].as_u64()?;
+        let mut pending = ticket.lock().ok()?;
+        let (issued, link) = pending.as_ref()?;
+        if *issued != serial
+            || link.pane_id != pane
+            || !link.machine.eq_ignore_ascii_case(endpoint.label)
+        {
+            return None;
+        }
+        Cursor::Follow(pending.take()?.1)
     };
     Some(View {
         id: msg["view"].as_u64()?,
@@ -83,23 +92,6 @@ fn open(session: &WindowSession, msg: &Value) -> Option<View> {
         read: None,
         pending: Vec::new(),
     })
-}
-
-fn link(evidence: &Value, boot: &str) -> Option<FollowEvidence> {
-    if let Some(expected) = evidence.get("boot_id") {
-        if expected != boot || evidence.get("submission").is_some() {
-            return None;
-        }
-        Some(FollowEvidence::Existing {
-            boot: boot.to_owned(),
-            origin: serde_json::from_value(evidence["origin"].clone()).ok()?,
-            agent: serde_json::from_value(evidence["agent"].clone()).ok()?,
-        })
-    } else if evidence.get("agent").is_some() || evidence.get("origin").is_some() {
-        None
-    } else {
-        FollowEvidence::start(evidence["submission"].as_str()?)
-    }
 }
 
 impl View {
@@ -119,10 +111,8 @@ impl View {
             (_, Some(_)) => return false,
             (Cursor::Open, None) => (None, ObserverAction::Read(None)),
             (Cursor::Follow(evidence), None) => {
-                let Some(action) = evidence.action(self.target.boot_id()) else {
-                    return false;
-                };
-                (None, action)
+                return evidence.probe(self.target.boot_id(), id)
+                    .is_some_and(|q| session.observe(&self.target, q));
             }
             (Cursor::Pinned { runtime, revision }, None) => {
                 (Some(*runtime), ObserverAction::Read(Some(*revision)))
@@ -368,7 +358,12 @@ impl Browser {
         }
     }
 
-    fn command(&mut self, session: &mut WindowSession, msg: &Value) -> Option<Value> {
+    fn command(
+        &mut self,
+        session: &mut WindowSession,
+        msg: &Value,
+        ticket: &crate::master::Ticket,
+    ) -> Option<Value> {
         let op = msg["op"].as_str()?;
         let id = msg["view"].as_u64().unwrap_or_default();
         match op {
@@ -380,7 +375,7 @@ impl Browser {
             }
             "open" => {
                 self.close(session);
-                self.view = open(session, msg);
+                self.view = open(session, msg, ticket);
                 return self
                     .view
                     .is_none()
@@ -445,6 +440,7 @@ pub(crate) async fn run(
     tx: mpsc::Sender<Value>,
     config: Arc<shepr_config::ValidatedClientConfig>,
     accounts: tokio::sync::watch::Sender<Vec<shepr_api::schema::master::Account>>,
+    ticket: crate::master::Ticket,
 ) -> anyhow::Result<()> {
     let mut session = match WindowSession::observer(&config) {
         Ok(session) => session,
@@ -478,7 +474,7 @@ pub(crate) async fn run(
             command=rx.recv()=>{
                 let Some(msg)=command else {break Ok(())};
                 if rx.is_closed() || tx.is_closed() {break Ok(());}
-                messages.extend(browser.command(&mut session,&msg));
+                messages.extend(browser.command(&mut session,&msg,&ticket));
             }
             _=tick.tick(), if browser.view.is_some()=>{
                 messages.extend(browser.poll(&mut session));
@@ -570,17 +566,6 @@ mod tests {
         );
         assert_eq!(browser.finish(4, answer.clone()), None);
         assert_eq!(browser.finish(3, answer), Some(correction(1, None, None)));
-    }
-
-    #[test]
-    fn following_requires_the_original_start_or_existing_agent() {
-        assert!(link(&json!({"submission":""}), "new").is_none());
-        assert!(link(&json!({"submission":"start"}), "new").is_some());
-        let previous = json!({"agent":"claude","boot_id":"old","origin":null});
-        assert!(link(&previous, "new").is_none());
-        assert!(link(&previous, "old").is_some());
-        let mixed = json!({"submission":"start","agent":"claude"});
-        assert!(link(&mixed, "new").is_none());
     }
 
     #[test]

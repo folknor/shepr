@@ -1,38 +1,6 @@
 use super::*;
 use crate::app::events::StateEvent;
 
-impl StateEvent {
-    /// The state part of a runtime payload from `pane_id`; `None` for the
-    /// payloads the App applies itself (a pane's death and launch settlement,
-    /// a clipboard write).
-    pub(crate) fn from_runtime(pane_id: PaneId, event: RuntimeEvent) -> Option<Self> {
-        match event {
-            RuntimeEvent::OwnerObserved(observation) => Some(Self::OwnerObserved {
-                pane_id,
-                observation,
-            }),
-            RuntimeEvent::StateChanged {
-                tenure: _,
-                agent,
-                detection,
-                observed_at,
-            } => Some(Self::StateChanged {
-                pane_id,
-                agent,
-                detection,
-                process_exited: false,
-                observed_at,
-            }),
-            RuntimeEvent::TerminalCwdReported { cwd } => {
-                Some(Self::TerminalCwdReported { pane_id, cwd })
-            }
-            RuntimeEvent::PaneLaunchSettled { .. }
-            | RuntimeEvent::PaneDied { .. }
-            | RuntimeEvent::ClipboardWrite { .. } => None,
-        }
-    }
-}
-
 /// Only attributed reports reach arbitration. A state waiting for its
 /// start or a superseded sequence still acknowledges delivery.
 fn admit_hook_outcome(

@@ -191,6 +191,8 @@ async fn connection(mut socket: WebSocket, app: Arc<App>) {
     let api = shepr_api::client::ApiClient::local(app.config.paths());
     let replies = tx.clone();
     let (readings, accounts) = tokio::sync::watch::channel(Vec::new());
+    let mut follow = master::Follow::default();
+    let ticket = Arc::clone(&follow.ticket);
     let mut master = tokio::spawn(async move {
         let api = Arc::new(api);
         while let Some(input) = inputs.recv().await {
@@ -205,12 +207,13 @@ async fn connection(mut socket: WebSocket, app: Arc<App>) {
             } else {
                 Vec::new()
             };
-            let Ok(result) =
-                tokio::task::spawn_blocking(move || master::handle(&instance, input, snapshot))
-                    .await
-            else {
+            let Ok((result, next)) = tokio::task::spawn_blocking(move || {
+                let reply = master::handle(&mut follow, &instance, input, snapshot);
+                (reply, follow)
+            }).await else {
                 break;
             };
+            follow = next;
             if replies.send(result).await.is_err() {
                 break;
             }
@@ -222,6 +225,7 @@ async fn connection(mut socket: WebSocket, app: Arc<App>) {
         tx.clone(),
         Arc::clone(&app.config),
         readings,
+        ticket,
     ));
     let mut browser = Browser {
         commands,

@@ -1,5 +1,6 @@
 //! Request ownership. Work can carry typed text; log ids and kinds only.
 
+use crate::limits::{COMMAND_QUEUE_TIMEOUT, MAX_PENDING_COMMAND_BYTES, MAX_PENDING_COMMANDS};
 use crate::shell::copy::CopySession;
 use crate::shell::copy::keys::drop_copy_flight;
 use crate::shell::input::scroll_lanes::ScrollLanes;
@@ -38,6 +39,7 @@ pub(in crate::shell) struct Ticket(u64);
 pub(crate) struct ClientShellEndpointRequest {
     pub(crate) id: RequestId,
     pub(crate) command: EndpointCommand,
+    pub(crate) send_by: Instant,
 }
 
 impl std::fmt::Debug for ClientShellEndpointRequest {
@@ -53,18 +55,21 @@ impl std::fmt::Debug for ClientShellEndpointRequest {
 pub(in crate::shell) struct Ledger {
     next_ticket: u64,
     entries: HashMap<RequestId, Entry>,
+    pending_bytes: usize,
 }
 impl Default for Ledger {
     fn default() -> Self {
         Self {
             next_ticket: 1,
             entries: HashMap::new(),
+            pending_bytes: 0,
         }
     }
 }
 pub(in crate::shell) struct Entry {
     pub(in crate::shell) boot_id: BootId,
     pub(in crate::shell) command: CommandKind,
+    bytes: usize,
     screen_generation: Option<u64>,
     pub(in crate::shell) work: Work,
 }
@@ -76,18 +81,37 @@ impl Ledger {
         self.next_ticket = self.next_ticket.saturating_add(1);
         ticket
     }
-    /// Allocates a request identity and records its shell work.
-    pub(in crate::shell) fn open(
+    /// Every ordinary action passes here before reaching a lane. Charge the encoded
+    /// command plus any second copy of search text until answer or drop, including
+    /// coalescing. The count bounds fixed overhead even for tiny commands.
+    fn admission_bytes(&self, command: &EndpointCommand, work: &Work) -> Option<usize> {
+        if self.entries.len() >= MAX_PENDING_COMMANDS {
+            return None;
+        }
+        let retained = match work {
+            Work::CopySearch { query, .. } => query.as_str().len(),
+            _ => 0,
+        };
+        let bytes = shepr_protocol::codec::encoded_len(command)
+            .ok()?
+            .checked_add(retained)?;
+        (bytes <= MAX_PENDING_COMMAND_BYTES - self.pending_bytes).then_some(bytes)
+    }
+
+    fn open(
         &mut self,
         boot_id: BootId,
         command: CommandKind,
         screen_generation: Option<u64>,
         work: Work,
+        bytes: usize,
     ) -> RequestId {
+        self.pending_bytes += bytes;
         let id = RequestId::allocate();
         self.entries.insert(
             id.clone(),
             Entry {
+                bytes,
                 boot_id,
                 command,
                 screen_generation,
@@ -103,7 +127,9 @@ impl Ledger {
         self.entries.keys().cloned().collect()
     }
     fn take(&mut self, id: &RequestId) -> Option<Entry> {
-        self.entries.remove(id)
+        let entry = self.entries.remove(id)?;
+        self.pending_bytes -= entry.bytes;
+        Some(entry)
     }
 }
 /// What a request owns: the feature state its answer completes and its drop rolls back.
@@ -167,8 +193,10 @@ pub(crate) enum DropReason {
     /// connection was lost, or the lane cancelled it as possibly sent. Only work that
     /// reports interruption shows the interruption notice.
     Interrupted,
-    /// Rejected before entering the send lane, so its outcome is known.
+    /// Cancelled before writer admission, so its outcome is known.
     Unsent,
+    /// The command aged out before writer admission.
+    QueueExpired,
     /// The answer came for another server boot than the request was made for.
     WrongBoot,
     /// Boot change or endpoint switch, with no interruption notice.
@@ -360,7 +388,7 @@ impl Work {
 impl ClientShellState {
     /// Opens a ledger entry for `command` at the current snapshot's boot and appends the
     /// endpoint action. `Refused` (and no entry) when the endpoint is not online or has no
-    /// snapshot, or the command does not match its continuation.
+    /// snapshot, the command does not match its continuation, or the ledger is full.
     pub(in crate::shell) fn submit(
         &mut self,
         command: EndpointCommand,
@@ -369,9 +397,6 @@ impl ClientShellState {
     ) -> Submitted {
         if !work.matches_command(&command) {
             return Submitted::Refused;
-        }
-        if command.traits().changes_focus {
-            outcome.repaint |= self.pending_workspace_highlight.take().is_some();
         }
         if !self.endpoint_usable(self.endpoints.presented()) {
             let endpoint = self.endpoints.presented().clone();
@@ -385,6 +410,20 @@ impl ClientShellState {
         let Some(snapshot) = self.endpoints.active.snapshot() else {
             return Submitted::Refused;
         };
+        let Some(bytes) = self.ledger.admission_bytes(&command, &work) else {
+            outcome.repaint |= self.push_endpoint_notice_at_boot(
+                Some(snapshot.boot_id.clone()),
+                ClientEndpointNoticeKind::Rejected,
+                NoticeCode::SizeLimit,
+                "Action not sent",
+                "The pending command limit was reached.",
+            );
+            work.dropped(&mut self.rollback()).apply_to(outcome);
+            return Submitted::Refused;
+        };
+        if command.traits().clears_workspace_highlight {
+            outcome.repaint |= self.pending_workspace_highlight.take().is_some();
+        }
         let screen_generation = match &command {
             EndpointCommand::PaneSelectionRead(p) => Some(p.screen_generation),
             EndpointCommand::PaneCopyMotion(p) => Some(p.screen_generation),
@@ -396,6 +435,7 @@ impl ClientShellState {
             command_kind,
             screen_generation,
             work,
+            bytes,
         );
         outcome.actions.push(ClientShellAction::Endpoint {
             endpoint_id: self.endpoints.presented().clone(),
@@ -403,6 +443,7 @@ impl ClientShellState {
             request: Box::new(ClientShellEndpointRequest {
                 id: request_id,
                 command,
+                send_by: self.now + COMMAND_QUEUE_TIMEOUT,
             }),
         });
         Submitted::Opened
@@ -507,6 +548,17 @@ impl ClientShellState {
     }
     fn dropped_entry(&mut self, entry: Entry, reason: DropReason) -> Repaint {
         let mut repaint = Repaint::Unchanged;
+        if matches!(reason, DropReason::QueueExpired)
+            && self.push_endpoint_notice_at_boot(
+                Some(entry.boot_id.clone()),
+                ClientEndpointNoticeKind::Rejected,
+                NoticeCode::Cancelled,
+                "Action not sent",
+                "The action waited too long behind another command.",
+            )
+        {
+            repaint = Repaint::Needed;
+        }
         if matches!(reason, DropReason::Interrupted)
             && entry.work.reports_interruption()
             && self.push_endpoint_notice_at_boot(
@@ -576,6 +628,7 @@ impl Ledger {
     /// The one removal outside answer and drop, for tests that keep a single request.
     pub(in crate::shell) fn retain(&mut self, mut keep: impl FnMut(&RequestId) -> bool) {
         self.entries.retain(|id, _| keep(id));
+        self.pending_bytes = self.entries.values().map(|entry| entry.bytes).sum();
     }
     pub(in crate::shell) fn contains(&self, id: &RequestId) -> bool {
         self.entries.contains_key(id)

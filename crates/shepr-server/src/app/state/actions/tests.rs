@@ -188,7 +188,7 @@ fn apply_workspace_git_statuses_updates_matching_workspace() {
             status: shepr_mux::git::GitStatus {
                 cwd: first_cwd.clone(),
                 key: shepr_mux::git::GitStatusKey::Checkout(first_cwd.clone()),
-                branch: shepr_mux::git::GitBranch::Named("main".into()),
+                branch: shepr_mux::git::GitBranch::named("main").expect("valid branch"),
                 ahead_behind: Some(shepr_mux::git::AheadBehind {
                     ahead: 2,
                     behind: 1,
@@ -221,7 +221,7 @@ fn apply_workspace_git_statuses_ignores_stale_cwd() {
         shepr_mux::git::GitStatus {
             cwd: cwd.clone(),
             key: shepr_mux::git::GitStatusKey::Checkout(cwd.clone()),
-            branch: shepr_mux::git::GitBranch::Named("old".into()),
+            branch: shepr_mux::git::GitBranch::named("old").expect("valid branch"),
             ahead_behind: Some(shepr_mux::git::AheadBehind {
                 ahead: 1,
                 behind: 0,
@@ -240,7 +240,7 @@ fn apply_workspace_git_statuses_ignores_stale_cwd() {
                 key: shepr_mux::git::GitStatusKey::Checkout(std::path::PathBuf::from(
                     "/definitely/not/current",
                 )),
-                branch: shepr_mux::git::GitBranch::Named("main".into()),
+                branch: shepr_mux::git::GitBranch::named("main").expect("valid branch"),
                 ahead_behind: Some(shepr_mux::git::AheadBehind {
                     ahead: 0,
                     behind: 1,
@@ -271,7 +271,7 @@ fn apply_workspace_git_statuses_clears_missing_git_status() {
         shepr_mux::git::GitStatus {
             cwd: cwd.clone(),
             key: shepr_mux::git::GitStatusKey::Checkout(cwd.clone()),
-            branch: shepr_mux::git::GitBranch::Named("main".into()),
+            branch: shepr_mux::git::GitBranch::named("main").expect("valid branch"),
             ahead_behind: Some(shepr_mux::git::AheadBehind {
                 ahead: 1,
                 behind: 2,
@@ -285,7 +285,7 @@ fn apply_workspace_git_statuses_clears_missing_git_status() {
             owner: workspace_id,
             status: shepr_mux::git::GitStatus {
                 cwd: cwd.clone(),
-                key: shepr_mux::git::GitStatusKey::Outside(cwd.clone()),
+                key: shepr_mux::git::GitStatusKey::Cwd(cwd.clone()),
                 branch: shepr_mux::git::GitBranch::OutsideRepository,
                 ahead_behind: None,
             },

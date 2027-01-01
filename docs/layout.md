@@ -271,8 +271,10 @@ While clients are attached, speilegg checks the public status from
 [Codex Resets](https://codex-resets.com) for the whole fleet. It sends
 no account details or login credentials. Successful checks are at least
 a minute apart. A refresh coming due keeps the notice visible during
-the check for up to ten seconds. The notice clears when the
-announcement clears, the check fails or speilegg disconnects. Forecasts
+the check for up to ten seconds. "Checking" appears until the first result.
+"Check failed" replaces a notice after a failed check. The terminal
+uses "Checking resets" and "Reset check failed". A successful check
+with no announcement or a disconnect clears the row. Forecasts
 and completed resets stay hidden.
 
 A single account shows just the provider, such as Codex. With several,

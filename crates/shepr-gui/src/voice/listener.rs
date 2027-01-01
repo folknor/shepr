@@ -45,14 +45,14 @@ fn filename(name: &str, ext: &str) -> bool {
     Path::new(name).file_name().is_some_and(|n| n == name) && name.ends_with(ext)
 }
 impl Choices {
-    pub(super) fn load(problems: &mut Vec<String>) -> Self {
-        let (device, english) = preferences::load(problems);
-        Self::speech(device, english, problems, None)
+    pub(super) fn load(store: &mut Store) -> Self {
+        let (device, english) = preferences::load(store);
+        Self::speech(device, english, store, None)
     }
     fn speech(
         device: Device,
         english: bool,
-        problems: &mut Vec<String>,
+        store: &mut Store,
         fallback: Option<&Self>,
     ) -> Self {
         let mut c = Self {
@@ -68,8 +68,8 @@ impl Choices {
         // choice. The rows before it win, as they did when phrases could
         // still clash. Name it, since the next save writes the list without.
         let mut ignored = Vec::new();
-        if let Some((model, word, cutoff, pane, rows)) = preferences::read(
-            "speech.json",
+        if let Some((model, word, cutoff, pane, rows)) = store.read(
+            Key::Speech,
             |b| {
                 let mut data: (String, String, u8, bool, Vec<Row>) =
                     serde_json::from_slice(b).ok()?;
@@ -89,23 +89,23 @@ impl Choices {
                 }
                 Some(data)
             },
-            problems,
         ) {
             (c.model, c.word, c.cutoff, c.pane, c.rows) = (model, word, cutoff, pane, rows);
         } else if let Some(previous) = fallback {
             return previous.clone();
         }
-        problems.extend(ignored);
+        store.problems.extend(ignored.into_iter().map(|e| (Key::Speech, e)));
         c
     }
-    fn save(&self, previous: &Self) -> io::Result<()> {
-        let _guard = acquire_flock_lock(&preferences::path("speech.lock")?, LockWait::UntilFree)?;
+    fn save(&self, previous: &Self, store: &mut Store) -> io::Result<()> {
+        std::fs::create_dir_all(&store.root)?;
+        let _guard = acquire_flock_lock(&store.root.join("speech.lock"), LockWait::UntilFree)?;
         // The live setup must keep the values its engine was prepared with.
         // Merge only on disk, using the last choices displayed in this window.
         let mut current = Self::speech(
             self.device.clone(),
             self.english,
-            &mut Vec::new(),
+            store,
             Some(previous),
         );
         if self.model != previous.model {
@@ -123,8 +123,8 @@ impl Choices {
         if self.rows != previous.rows {
             current.rows.clone_from(&self.rows);
         }
-        preferences::write(
-            "speech.json",
+        store.write(
+            Key::Speech,
             &serde_json::to_vec(&(
                 current.model,
                 current.word,
@@ -337,45 +337,49 @@ pub(super) struct Listener {
     busy: Work,
     pub error: String,
     pub enabled: bool,
+    root: std::path::PathBuf,
     persisted: bool,
-    pub save_errors: std::collections::BTreeMap<&'static str, String>,
+    pub save_errors: std::collections::BTreeMap<Key, String>,
     pub override_value: Option<f32>,
     pub levels: Option<tokio::sync::watch::Sender<meter::Levels>>,
 }
 impl Listener {
     pub(super) fn microphone(&mut self) -> Result<Arc<FlockLock>, String> {
-        let lease = self.lease.upgrade().map_or_else(lock, Ok)?;
+        let lease = self.lease.upgrade().map_or_else(|| lock(&self.root), Ok)?;
         self.lease = Arc::downgrade(&lease);
         Ok(lease)
     }
 
-    pub(super) fn load(problems: &mut Vec<String>) -> Self {
-        let enabled = preferences::read("listening", |b| serde_json::from_slice(b).ok(), problems)
+    pub(super) fn load(store: &mut Store) -> Self {
+        let enabled = store.read(Key::Listening, |b| serde_json::from_slice(b).ok())
             .unwrap_or(false);
         Self {
             enabled,
+            root: store.root.clone(),
             persisted: enabled,
             ..Default::default()
         }
     }
-    pub(super) fn remember(&mut self, on: bool) {
+    pub(super) fn remember(&mut self, on: bool, writer: &Writer) {
         self.enabled = on;
-        let result = preferences::write("listening", if on { b"true" } else { b"false" });
-        if result.is_ok() {
-            self.persisted = on;
-        }
-        self.saved("listening", result);
+        writer.submit(Key::Listening, Some(on), move |store| {
+            store.write(Key::Listening, if on { b"true" } else { b"false" })
+        });
     }
 
-    pub(super) fn saved(&mut self, file: &'static str, result: io::Result<()>) {
+    pub(super) fn saved(&mut self, key: Key, listening: Option<bool>, result: io::Result<()>) {
         if let Err(error) = result {
-            let mut message = format!("Cannot save {file}. {error}");
-            if file == "listening" && self.persisted {
+            let mut message = format!("Cannot save {}. {error}", key.name());
+            if key == Key::Listening && self.persisted {
                 message.push_str(" Listening is saved as On for next launch.");
             }
-            self.save_errors.insert(file, message);
+            self.save_errors.insert(key, message);
         } else {
-            self.save_errors.remove(file);
+            // The button can have changed again while this save was pending.
+            if let Some(on) = listening {
+                self.persisted = on;
+            }
+            self.save_errors.remove(&key);
         }
     }
 
@@ -409,8 +413,9 @@ impl Listener {
         self.busy.available("")
     }
 }
-fn lock() -> Result<Arc<FlockLock>, String> {
-    let path = preferences::path("listener.lock").map_err(|e| e.to_string())?;
+fn lock(root: &Path) -> Result<Arc<FlockLock>, String> {
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    let path = root.join("listener.lock");
     acquire_flock_lock(&path, LockWait::FailIfHeld)
         .map(Arc::new)
         .map_err(|e| {
@@ -705,10 +710,7 @@ impl Desktop {
 
     pub(super) fn off(&mut self, cx: &mut Context<'_, Self>) {
         self.stop_listener(true, cx);
-        self.voice.listener.remember(false);
-        if let Some(message) = self.voice.listener.save_errors.get("listening").cloned() {
-            self.voice.notify_briefly(message, cx);
-        }
+        self.voice.listener.remember(false, &self.settings.writer);
     }
     fn stop_listener(&mut self, discard_completed: bool, cx: &mut Context<'_, Self>) {
         let v = &mut self.voice;
@@ -807,7 +809,7 @@ impl Desktop {
                         v.names.wake = None;
                     }
                     if changed {
-                        v.save_choices(&previous);
+                        v.save_choices(previous, &self.settings.writer);
                     }
                     if mic {
                         self.remember_voice(true, cx);
@@ -1054,9 +1056,9 @@ impl Dictation {
         }
     }
 
-    pub(super) fn save_choices(&mut self, previous: &Choices) {
-        self.listener
-            .saved("speech.json", self.choices.save(previous));
+    pub(super) fn save_choices(&self, previous: Choices, writer: &Writer) {
+        let choices = self.choices.clone();
+        writer.submit(Key::Speech, None, move |store| choices.save(&previous, store));
     }
 }
 
@@ -1068,7 +1070,7 @@ mod tests {
     fn late_phrases_follow_release_even_after_another_hold() {
         let _env = shepr_test_support::IsolatedEnv::new();
         for another in [false, true] {
-            let mut voice = Dictation::new(&mut Vec::new());
+            let mut voice = Dictation::test_new();
             let first = voice.test_wake();
             let commands = ["send", "interrupt", "next_machine", "master_next"];
             for action in commands {
@@ -1104,19 +1106,29 @@ mod tests {
     fn failed_off_survives_navigation_and_other_saves() -> io::Result<()> {
         let env = shepr_test_support::IsolatedEnv::new();
         env.set("XDG_STATE_HOME", env.path().join("state"));
-        let mut listener = Listener::load(&mut Vec::new());
-        listener.remember(true);
-        let path = preferences::path("listening")?;
+        let mut store = Store::new(env.path().join("gui"));
+        let path = store.root.join(Key::Listening.name());
+        let mut listener = Listener::load(&mut store);
+        let (writer, mut reports, worker) = Writer::start(store)?;
+        let mut receive = |listener: &mut Listener| {
+            let saved = reports.blocking_recv().expect("save report");
+            listener.saved(saved.key, saved.listening, saved.result);
+        };
+        listener.remember(true, &writer);
+        receive(&mut listener);
         std::fs::remove_file(&path)?;
         std::fs::create_dir(&path)?;
-        listener.remember(false);
+        listener.remember(false, &writer);
+        receive(&mut listener);
         listener.error.clear();
-        listener.saved("names.json", Ok(()));
+        listener.saved(Key::Names, None, Ok(()));
         assert!(!listener.enabled && listener.persisted);
-        assert!(listener.save_errors["listening"].contains("On"));
+        assert!(listener.save_errors[&Key::Listening].contains("On"));
         std::fs::remove_dir(path)?;
-        listener.remember(false);
+        listener.remember(false, &writer);
+        receive(&mut listener);
         assert!(!listener.persisted && listener.save_errors.is_empty());
+        writer.finish(worker).map_err(io::Error::other)?;
         Ok(())
     }
 
@@ -1190,7 +1202,8 @@ mod tests {
         env.set("XDG_STATE_HOME", env.path().join("state"));
         let (tx, commands) = mpsc::sync_channel(limits::LISTENER_COMMANDS);
         let life = Arc::new(Control::default());
-        let lease = lock()?;
+        let mut store = Store::new(env.path().join("gui"));
+        let lease = lock(&store.root)?;
         let stream = Arc::clone(&lease);
         let mut listener = Listener {
             pending: Some(Run {
@@ -1199,7 +1212,7 @@ mod tests {
                 life: Arc::clone(&life),
                 tx,
                 lease: Some(lease),
-                choices: Choices::load(&mut Vec::new()),
+                choices: Choices::load(&mut store),
                 busy_pending: 0,
                 waiting: Waiting::default(),
             }),
@@ -1234,9 +1247,9 @@ mod tests {
         assert!(commands.try_recv().is_err());
         drop(listener.pending.take());
         assert!(life.cancelled());
-        assert!(lock().is_err());
+        assert!(lock(&store.root).is_err());
         drop(stream);
-        drop(lock()?);
+        drop(lock(&store.root)?);
         Ok(())
     }
 
@@ -1244,58 +1257,59 @@ mod tests {
     fn one_listener_and_separate_preferences() -> Result<(), String> {
         let env = shepr_test_support::IsolatedEnv::new();
         env.set("XDG_STATE_HOME", env.path().join("state"));
-        let mut owner = Listener::load(&mut vec![]);
-        let mut other = Listener::load(&mut vec![]);
+        let mut store = Store::new(env.path().join("gui"));
+        let mut owner = Listener::load(&mut store);
+        let mut other = Listener::load(&mut store);
         let lease = owner.microphone()?;
         let capture = owner.microphone()?;
         drop(capture);
         assert!(other.microphone().is_err());
         drop(lease);
-        drop(lock()?);
-        let mut issues = vec![];
-        let mut listener = Listener::load(&mut issues);
-        assert!(!listener.enabled);
-        listener.remember(true);
-        assert!(Listener::load(&mut issues).enabled);
-        listener.remember(false);
-        assert!(!Listener::load(&mut issues).enabled);
-        let mut c = Choices::load(&mut issues);
+        drop(lock(&store.root)?);
+        assert!(!Listener::load(&mut store).enabled);
+        for on in [true, false] {
+            store.write(Key::Listening, on.to_string().as_bytes()).map_err(|e| e.to_string())?;
+            assert_eq!(Listener::load(&mut store).enabled, on);
+        }
+        let mut c = Choices::load(&mut store);
         assert!(c.rows.is_empty() && !c.pane && c.word.is_empty());
         let original = c.clone();
         c.rows.push((7, "stopp".into(), 2, "cancel".into()));
-        c.save(&original).map_err(|e| e.to_string())?;
-        assert_eq!(Choices::load(&mut issues).rows, c.rows);
+        c.save(&original, &mut store).map_err(|e| e.to_string())?;
+        assert_eq!(Choices::load(&mut store).rows, c.rows);
         let mut other = original.clone();
         other.pane = true;
-        other.save(&original).map_err(|e| e.to_string())?;
-        let merged = Choices::load(&mut issues);
+        other.save(&original, &mut store).map_err(|e| e.to_string())?;
+        let merged = Choices::load(&mut store);
         assert!(merged.pane);
         assert_eq!(merged.rows, c.rows);
         // Saved before these two counted as one utterance.
-        preferences::write(
-            "speech.json",
+        store.write(
+            Key::Speech,
             br#"["m.bin","w.onnx",70,true,[[1,"go go",0,"cancel"],[2,"go go go",1,"send"],[3,"stopp",2,"send"]]]"#,
         )
         .map_err(|e| e.to_string())?;
-        let kept = Choices::load(&mut issues);
+        let kept = Choices::load(&mut store);
         assert_eq!(
             (kept.word.as_str(), kept.cutoff, kept.pane),
             ("w.onnx", 70, true)
         );
         assert_eq!(kept.rows.iter().map(|r| r.0).collect::<Vec<_>>(), [1, 3]);
-        assert_eq!(issues.len(), 1);
-        assert!(issues[0].contains("go go go"));
-        issues.clear();
-        preferences::write("speech.json", b"[]").map_err(|e| e.to_string())?;
+        assert_eq!(store.problems.len(), 1);
+        assert!(store.problems[0].1.contains("go go go"));
+        store.problems.clear();
+        store.write(Key::Speech, b"[]").map_err(|e| e.to_string())?;
         let mut changed = kept.clone();
         changed.cutoff = 80;
-        changed.save(&kept).map_err(|e| e.to_string())?;
-        let restored = Choices::load(&mut issues);
+        changed.save(&kept, &mut store).map_err(|e| e.to_string())?;
+        assert_eq!(store.problems.len(), 1);
+        store.problems.clear();
+        let restored = Choices::load(&mut store);
         assert_eq!(restored.rows, kept.rows);
         assert_eq!(restored.word, kept.word);
         assert_eq!(restored.cutoff, 80);
         assert!(restored.pane);
-        assert!(issues.is_empty());
+        assert!(store.problems.is_empty());
         Ok(())
     }
 }

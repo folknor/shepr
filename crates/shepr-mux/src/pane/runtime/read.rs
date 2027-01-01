@@ -143,11 +143,6 @@ impl PaneRead<'_> {
         self.terminal.observe_text(since)
     }
 
-    /// Live text returned by the server's detect capture API.
-    pub fn detection_text(&self) -> String {
-        self.terminal.detection_text()
-    }
-
     pub fn terminal_title(&self) -> Option<String> {
         self.terminal.terminal_title()
     }
@@ -164,12 +159,30 @@ impl PaneRead<'_> {
             .ok_or(AgentDetectionReadError::TerminalCorePoisoned)
     }
 
+    /// A selection must fit the caller's reply budget. On early refusal
+    /// the measured size is the prefix already known to exceed that budget.
     pub fn extract_selection<P>(
         &self,
         generation: u64,
         selection: &shepr_vt::selection::Selection<P>,
-    ) -> Result<String, crate::pane::TerminalCopyMotionError> {
-        self.terminal.extract_selection(generation, selection)
+        max_bytes: usize,
+    ) -> Result<String, shepr_protocol::command::EndpointError> {
+        use crate::pane::terminal::SelectionError;
+        use shepr_protocol::command::EndpointError;
+        use shepr_protocol::{Limit, LimitExceeded, LimitKind};
+
+        self.terminal
+            .extract_selection(generation, selection, max_bytes)
+            .map_err(|error| match error {
+                SelectionError::Read(error) => EndpointError::CopyRead(error),
+                SelectionError::Changed => {
+                    EndpointError::Busy("terminal changed during selection read".into())
+                }
+                SelectionError::TooLarge(actual) => EndpointError::LimitExceeded(LimitExceeded::new(
+                    Limit::new(LimitKind::EndpointResponseBytes, max_bytes),
+                    actual,
+                )),
+            })
     }
 
     /// Draws the visible screen into `area` of a wire frame; see

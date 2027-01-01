@@ -14,7 +14,7 @@ use ratatui::{
 
 use crate::usage::{
     Account, CODEX_RESETS_URL, Figure, RESET_SOURCE as SOURCE, Standing, login_problem, merge,
-    reset_text,
+    fleet_reset, reset_text, reset_visible,
 };
 
 pub(super) struct Panel {
@@ -200,12 +200,15 @@ pub(super) fn reserve(area: &mut Rect, inputs: &SidebarInputs<'_>) -> Panel {
     let mut height = u16::try_from(lines.len()).unwrap_or(available);
     // Preserve the space for real account readings, even in a short terminal.
     let reset = if available - height >= 2 && area.width > display_width(SOURCE) {
-        inputs
-            .endpoints
-            .iter()
-            .filter(|e| e.state.usable())
-            .find_map(|e| e.snapshot()?.codex_reset)
-            .map(|r| reset_text(r, Some(width)).1)
+        fleet_reset(
+            inputs
+                .endpoints
+                .iter()
+                .filter(|e| e.state.usable())
+                .filter_map(|e| e.snapshot()?.codex_reset),
+        )
+        .filter(|r| reset_visible(*r))
+        .map(|r| reset_text(r, Some(width)).1)
     } else {
         None
     };
@@ -288,7 +291,9 @@ mod tests {
     use super::*;
     use crate::endpoint::ClientEndpointId;
     use crate::shell::tests::{frame_rows, state_with_remote};
-    use shepr_protocol::usage::{CodexReset, Health, Provider, Reading, Scope, Window};
+    use shepr_protocol::usage::{
+        Announcement, CodexReset, Health, Provider, Reading, ResetCheck, ResetTime, Scope, Window,
+    };
 
     fn sample(id: u8, at: u64) -> Reading {
         Reading {
@@ -382,8 +387,11 @@ mod tests {
             (Some(90), "Banked reset in 1h 30m", "Banked in 1h 30m"),
         ] {
             let reset = CodexReset {
-                banked: true,
-                minutes,
+                check: ResetCheck::Checked,
+                announcement: Some(Announcement::Banked(match minutes {
+                    None => ResetTime::Unspecified,
+                    Some(m) => std::num::NonZeroU64::new(m).map_or(ResetTime::Elapsed, ResetTime::In),
+                })),
             };
             assert_eq!(reset_text(reset, Some(30)).1, wide);
             assert_eq!(reset_text(reset, Some(19)).1, narrow);
@@ -532,8 +540,10 @@ mod tests {
     fn codex_reset_has_one_source_link_and_leaves_account_limits_alone() {
         let (mut state, remote) = state_with_remote();
         let reset = CodexReset {
-            banked: false,
-            minutes: Some(90),
+            check: ResetCheck::Checked,
+            announcement: Some(Announcement::Regular(ResetTime::In(
+                std::num::NonZeroU64::new(90).expect("positive minutes"),
+            ))),
         };
         let figure = |rows: &[String]| rows.iter().any(|r| r.contains("81%") && r.contains(" 2h"));
         state.edit_endpoint_snapshot(&remote, |s| {
@@ -556,7 +566,19 @@ mod tests {
             SOURCE.len()
         );
 
-        state.edit_endpoint_snapshot(&remote, |s| s.codex_reset = None);
+        for (check, text) in [
+            (ResetCheck::Pending, "Checking resets"),
+            (ResetCheck::Failed, "Reset check failed"),
+        ] {
+            state.edit_endpoint_snapshot(&remote, |s| {
+                s.codex_reset = Some(CodexReset { check, announcement: None });
+            });
+            let frame = state.compose(120, 40).expect("check status");
+            assert!(frame_rows(&frame).join("\n").contains(text));
+        }
+        state.edit_endpoint_snapshot(&remote, |s| {
+            s.codex_reset = Some(CodexReset { announcement: None, ..reset });
+        });
         let frame = state.compose(120, 40).expect("cleared");
         assert!(frame.hyperlinks().is_empty());
         let rows = frame_rows(&frame);

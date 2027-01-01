@@ -902,7 +902,12 @@ mod tests {
                 shepr_mux::pane::PaneRuntime::test_with_screen_bytes(40, 8, screen.as_bytes());
             let read = runtime.read();
             assert_eq!(
-                empty_agent_prompt(read, read.content_revision(), Codex, &read.detection_text()),
+                empty_agent_prompt(
+                    read,
+                    read.content_revision(),
+                    Codex,
+                    &read.agent_detection_inputs().expect("screen").screen_text,
+                ),
                 empty,
                 "{screen:?}"
             );
@@ -933,7 +938,7 @@ mod tests {
                         read,
                         read.content_revision(),
                         agent,
-                        &read.detection_text()
+                        &read.agent_detection_inputs().expect("screen").screen_text
                     ),
                     empty,
                     "{screen:?}"

@@ -921,36 +921,53 @@ fn an_off_page_order_requires_the_current_turn_index_before_opening_a_pane() {
 #[test]
 fn a_live_agent_check_can_finish_between_status_and_a_receipt() {
     use shepr_protocol::command::{Observation, ObserverReply};
-    let boot = crate::tests::test_boot_id("remote-boot");
-    let mut sender = idle();
-    pane_report(&mut sender, true, boot.as_str());
-    let query = check_for_jump(&mut sender).expect("one live check");
-    sender.now += MASTER_STREAM;
-    step(&mut sender);
-    reply(&mut sender, status(4, State::Idle));
-    sender.observed.push(ObserverReply {
-        id: query.id,
-        result: Ok(Observation::Text {
-            runtime: 1,
-            revision: Default::default(),
-            text: String::new(),
-        }),
-    });
-    assert!(
-        sender
+    for change in ["same", "missing", "different"] {
+        let boot = crate::tests::test_boot_id("remote-boot");
+        let mut sender = idle();
+        pane_report(&mut sender, true, boot.as_str());
+        let query = check_for_jump(&mut sender).expect("one live check");
+        sender.now += MASTER_STREAM;
+        step(&mut sender);
+        reply(&mut sender, status(4, State::Idle));
+        sender.observed.push(ObserverReply {
+            id: query.id,
+            result: Ok(Observation::Text {
+                runtime: 1,
+                revision: Default::default(),
+                text: String::new(),
+            }),
+        });
+        assert!(
+            sender
+                .follow_master(sender.now, |_, _| panic!("second probe"))
+                .is_none()
+        );
+        let mut events = sender.chat.as_ref().expect("chat").log.events.clone();
+        match change {
+            "missing" => events[2] = Event::Recovered,
+            "different" => {
+                let Event::Report { output, .. } = &mut events[2] else {
+                    panic!("expected a report");
+                };
+                output["origin"] = serde_json::json!("another launch");
+            }
+            _ => {}
+        }
+        events.push(Event::Answer {
+            text: "Opened".into(),
+        });
+        reply(&mut sender, page(4, State::Idle, events, ""));
+        let outcome = sender
             .follow_master(sender.now, |_, _| panic!("second probe"))
-            .is_none()
-    );
-    let mut events = sender.chat.as_ref().expect("chat").log.events.clone();
-    events.push(Event::Answer {
-        text: "Opened".into(),
-    });
-    reply(&mut sender, page(4, State::Idle, events, ""));
-    let outcome = sender
-        .follow_master(sender.now, |_, _| panic!("second probe"))
-        .expect("open");
-    assert!(
-        matches!(&outcome.actions[..], [ClientShellAction::ActivateEndpoint(location)] if location.pane_id() == Some(query.pane_id))
-    );
-    assert!(!sender.master_open());
+            .expect("open or warn");
+        if change == "same" {
+            assert!(
+                matches!(&outcome.actions[..], [ClientShellAction::ActivateEndpoint(location)] if location.pane_id() == Some(query.pane_id))
+            );
+            assert!(!sender.master_open());
+        } else {
+            assert!(outcome.actions.is_empty());
+            assert!(sender.master_open());
+        }
+    }
 }

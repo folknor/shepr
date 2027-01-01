@@ -10,6 +10,22 @@ pub enum LocationTarget {
     Pane(shepr_protocol::PublicPaneId),
 }
 
+impl LocationTarget {
+    /// Picking a workspace shows its whole layout. Picking a pane fills it.
+    /// A machine pick leaves its current view alone.
+    pub(crate) fn show_command(self) -> Option<shepr_protocol::command::EndpointCommand> {
+        use shepr_protocol::command::{EndpointCommand, PaneTarget, WorkspaceTarget};
+
+        match self {
+            Self::Machine => None,
+            Self::Workspace(workspace_id) => {
+                Some(EndpointCommand::WorkspaceShow(WorkspaceTarget { workspace_id }))
+            }
+            Self::Pane(pane_id) => Some(EndpointCommand::PaneShow(PaneTarget { pane_id })),
+        }
+    }
+}
+
 /// A shell destination always names the endpoint that owns it. It is also the one value an
 /// endpoint pick carries to the endpoint hub and its choice.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -588,7 +588,8 @@ impl Desktop {
                                 && let (Some(t), LocationTarget::Pane(pane)) = (&target, id)
                             {
                                 let navigation = this.master.navigate();
-                                this.open_chat_pane(navigation, t.clone(), pane, cx);
+                                let deadline = std::time::Instant::now() + crate::limits::OPEN_PANE_TIMEOUT;
+                                this.open_chat_pane(navigation, t.clone(), pane, deadline, cx);
                                 return;
                             }
                             this.show_master(false, cx);
@@ -893,7 +894,8 @@ pub(super) struct Opening {
     pane: PublicPaneId,
     dispatched: bool,
     pub(super) failed: bool,
-    _deadline: gpui::Task<()>,
+    deadline: std::time::Instant,
+    _timer: gpui::Task<()>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -919,6 +921,7 @@ impl Desktop {
         navigation: u64,
         target: WindowTarget,
         pane: PublicPaneId,
+        deadline: std::time::Instant,
         cx: &mut gpui::Context<'_, Self>,
     ) {
         self.opening = Some(Opening {
@@ -927,12 +930,15 @@ impl Desktop {
             pane,
             dispatched: false,
             failed: false,
-            _deadline: cx.spawn(async move |this, cx| {
+            deadline,
+            _timer: cx.spawn(async move |this, cx| {
                 cx.background_executor()
-                    .timer(crate::limits::OPEN_PANE_TIMEOUT)
+                    .timer(deadline.saturating_duration_since(std::time::Instant::now()))
                     .await;
                 let _result = this.update(cx, |this, cx| {
-                    if let Some(opening) = &mut this.opening {
+                    if let Some(opening) = &mut this.opening
+                        && opening.navigation == navigation
+                    {
                         opening.failed = true;
                         cx.notify();
                     }
@@ -952,6 +958,7 @@ impl Desktop {
             self.opening = None;
             return None;
         }
+        opening.failed |= std::time::Instant::now() >= opening.deadline;
         let pane = opening.pane;
         let machine = self
             .display
@@ -994,6 +1001,7 @@ impl Desktop {
                     && this.display.dialog.is_none()
                     && let Some(opening) = &this.opening
                     && !opening.failed
+                    && std::time::Instant::now() < opening.deadline
                     && let Some(s) = &this.display.surface
                     && s.destination.reached(&opening.target, Some(pane))
                     && this.display.nav.focused(&s.destination)

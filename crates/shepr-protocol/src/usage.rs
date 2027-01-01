@@ -1,16 +1,34 @@
 //! Subscription readings. No provider text, paths or credential identifiers.
 use serde::{Deserialize, Serialize};
 
-/// An announced, still pending reset for Codex. This is fleet-wide,
-/// independent of a particular subscription's reported limits.
-/// Clients take the first one any host sends, so send None after a failed
-/// check. Anything else would hide an announcement another host did read.
+/// The last check and the public announcement are independent of account
+/// limits. A check with no announcement must never mask another host's notice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodexReset {
-    pub banked: bool,
-    /// Whole minutes remaining, rounded up by the reporting host. None
-    /// means no time was given. Zero means the projected time has passed.
-    pub minutes: Option<u64>,
+    pub check: ResetCheck,
+    pub announcement: Option<Announcement>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResetCheck {
+    Pending,
+    Checked,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Announcement {
+    Regular(ResetTime),
+    Banked(ResetTime),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResetTime {
+    Unspecified,
+    /// Whole minutes remaining, rounded up by the reporting host.
+    In(std::num::NonZeroU64),
+    /// The projected time passed without confirmation of a refill.
+    Elapsed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

@@ -279,19 +279,17 @@ export function fleet(root, send, record, cancel, review, check) {
   // Only a live owner submission can initiate this handoff. The endpoint
   // checks the report evidence against drive state before returning the
   // first frame. A start may precede the first snapshot containing it.
-  async function open(machine, pane_id, evidence, current, ready, original) {
+  const machineKey = label => label.replace(/[A-Z]/g, c => c.toLowerCase());
+  async function open(machine, pane_id, link, current, ready, original) {
     // Let the transcript finish appending this batch and restore its scroll
     // position before testing whether the owner is still at the latest turn.
     await Promise.resolve();
-    if (!original?.boot || !evidence || !current || visible) return false;
-    const link = evidence.boot_id
-      ? {boot_id:evidence.boot_id, agent:evidence.agent, origin:evidence.origin}
-      : {submission:evidence.submission};
+    if (!original?.boot || !link || !current || visible) return false;
     const deadline = performance.now() + 5000;
     const initial = serial;
     let opening;
     while (performance.now() < deadline && !document.hidden && !visible && current()) {
-      const m = machines.find(m => m.label === machine);
+      const m = machines.find(m => machineKey(m.label) === machineKey(machine));
       if (original.boot !== m?.boot || original.connection !== m.connection) break;
       if (!opening) {
         if (serial !== initial) break;
@@ -448,7 +446,10 @@ export function fleet(root, send, record, cancel, review, check) {
   return {
     receive, open,
     recover: () => recoverDrafts(() => true),
-    connections: () => new Map(machines.map(m => [m.label, {boot:m.boot, connection:m.connection}])),
+    connections() {
+      const saved = new Map(machines.map(m => [machineKey(m.label), {boot:m.boot, connection:m.connection}]));
+      return label => saved.get(machineKey(label));
+    },
     show() { if (view && !view.verified) close(); visible = true; renderList(); },
     hide() { visible = false; close(); },
     offline() { unavailable = ""; serial++; close(); machines = []; renderList(); }

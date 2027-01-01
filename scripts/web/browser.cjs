@@ -416,7 +416,7 @@ async function step(spec) {
                         return true;
                     }, noop, noop, noop, noop);
                     client.receive({op:"list", machines:[host]});
-                    const open = () => client.open("host", "w2:p1", {submission:1}, () => true, () => true, host);
+                    const open = () => client.open("HOST", "w2:p1", 1, () => true, () => true, client.connections()("HOST"));
                     const first = open();
                     await Promise.resolve();
                     const screen = root.querySelector(".fleet-screen");

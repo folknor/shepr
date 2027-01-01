@@ -189,11 +189,6 @@ enum LoopEvent {
     ServerEvent(ServerEvent),
 }
 
-struct PendingCheckpointedPaneExit {
-    event: shepr_mux::events::AppEvent,
-    checkpoint_generation: app::CheckpointGeneration,
-}
-
 // ---------------------------------------------------------------------------
 // Headless server
 // ---------------------------------------------------------------------------
@@ -296,7 +291,7 @@ pub(crate) struct HeadlessServer {
     /// Acknowledgements for shutdown frames queued to client writer threads.
     shutdown_flushes: Vec<super::outbox::ClosingClient>,
     /// Pane exits held until their pre-removal session checkpoint reaches disk.
-    pending_checkpointed_pane_exits: VecDeque<PendingCheckpointedPaneExit>,
+    pending_checkpointed_pane_exits: VecDeque<app::HeldPaneExit>,
     /// Raised by client outboxes on closure or control-lane progress, client
     /// writers after a render drains, and the host shutdown monitor. Wakes an
     /// idle loop to reap, release replies, refresh surfaces, or sync shutdown.
@@ -1692,7 +1687,7 @@ impl HeadlessServer {
             };
             if self
                 .app
-                .pane_exit_checkpoint_generation_settled(pending.checkpoint_generation)
+                .pane_exit_checkpoint_generation_settled(pending.generation())
             {
                 if !synced_host_shutdown_for_exits {
                     // Check immediately before replaying this separate
@@ -1700,10 +1695,7 @@ impl HeadlessServer {
                     self.lifecycle.sync_host_shutdown_freeze(&mut self.app);
                     synced_host_shutdown_for_exits = true;
                 }
-                changed |= self.replay_checkpointed_internal_event(
-                    pending.event,
-                    pending.checkpoint_generation,
-                );
+                changed |= self.replay_pane_exit(pending);
             } else {
                 self.pending_checkpointed_pane_exits.push_back(pending);
             }

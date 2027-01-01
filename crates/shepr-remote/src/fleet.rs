@@ -52,9 +52,7 @@ impl DriveReceiver {
             shell_quote(request),
             receiver.as_str()
         ));
-        let output = self
-            .ssh
-            .sh_output_within(&script, wait + crate::limits::SSH_COMMAND_TIMEOUT)?;
+        let output = self.ssh.drive_output(&script, wait)?;
         if !output.status.success() {
             // Shell diagnostics may contain parts of the request.
             let error = command_failed("remote drive command failed", &output);

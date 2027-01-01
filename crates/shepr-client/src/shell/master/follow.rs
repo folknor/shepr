@@ -5,7 +5,6 @@ use crate::{
     MasterPane,
     shell::{ClientShellInput, Location},
 };
-use shepr_api::schema::master::Action;
 use shepr_protocol::command::{Observation, ObserverRequest};
 
 pub(super) struct Follow {
@@ -16,8 +15,9 @@ pub(super) struct Follow {
 }
 
 struct Probe {
-    id: u64,
-    location: Location,
+    request: ObserverRequest,
+    report: usize,
+    target: WindowTarget,
     deadline: Instant,
     verified: Option<bool>,
 }
@@ -36,38 +36,8 @@ impl Follow {
         self.probe.as_ref().map(|p| p.deadline)
     }
 
-    pub(super) fn held(&mut self) {
-        // Held, choice, Owner. Only the sender owns the last event.
-        self.order += 2;
-    }
-
-    fn candidate(&self, chat: &Chat) -> Option<Result<MasterPane, ()>> {
-        let rest = if let Some(start) = self.order.checked_sub(chat.log.start) {
-            let (Event::Owner { .. }, rest) = chat.log.events.get(start..)?.split_first()? else {
-                return None;
-            };
-            rest
-        } else {
-            // recent() checked this page against the server's turn index.
-            &chat.log.events[..]
-        };
-        if rest.iter().any(|event| {
-            matches!(
-                event,
-                Event::Owner { .. } | Event::Held { .. } | Event::NewSession
-            )
-        }) {
-            return None;
-        }
-        rest.windows(2).find_map(|pair| match pair {
-            [
-                Event::Running {
-                    action: action @ (Action::Show { .. } | Action::Start { show: true, .. }),
-                },
-                report @ Event::Report { .. },
-            ] => Some(MasterPane::report(action, report).ok_or(())),
-            _ => None,
-        })
+    fn candidate(&self, chat: &Chat) -> Result<Option<(usize, MasterPane)>, &'static str> {
+        MasterPane::candidate(self.order, chat.log.start, &chat.log.events)
     }
 }
 
@@ -100,7 +70,7 @@ impl ClientShellState {
         if let Some(mut probe) = follow.probe.take() {
             // An independent receipt can advance the transcript while the
             // live agent check is in flight. Wait for a consistent page.
-            if let Some(r) = replies.iter().find(|r| r.id == probe.id) {
+            if let Some(r) = replies.iter().find(|r| r.id == probe.request.id) {
                 probe.verified = Some(matches!(r.result, Ok(Observation::Text { .. })));
             }
             if now < probe.deadline && probe.verified != Some(false) {
@@ -109,40 +79,51 @@ impl ClientShellState {
                     chat.follow = Some(follow);
                     return None;
                 }
-                if matches!(follow.candidate(chat), Some(Ok(_))) {
+                if let Ok(Some((report, link))) = follow.candidate(chat)
+                    && report == probe.report
+                    && link.confirms(
+                        probe.target.endpoint.display_label(&self.config.local_label),
+                        probe.target.boot_id(),
+                        &probe.request,
+                    )
+                {
                     chat.leave();
-                    self.focus_or_activate(probe.location, &mut outcome);
+                    let location = Location::pane(probe.target.endpoint, link.pane_id);
+                    self.focus_or_activate(location, &mut outcome);
                     return Some(outcome);
                 }
             }
         } else if !chat.ready || chat.log.end <= follow.order {
             chat.follow = Some(follow);
             return None;
-        } else if let Some(candidate) = follow.candidate(chat) {
+        } else {
+            let candidate = follow.candidate(chat);
+            if matches!(candidate, Ok(None)) {
+                if chat.summary.as_ref()?.state != State::Idle {
+                    chat.follow = Some(follow);
+                }
+                return None;
+            }
             chat.serial += 1;
-            if let Ok(link) = candidate
+            if let Ok(Some((report, link))) = candidate
                 && let Some(target) = follow.targets.iter().find(|t| {
                     t.endpoint
                         .display_label(&self.config.local_label)
                         .eq_ignore_ascii_case(&link.machine)
                 })
                 && let Some(query) = link.probe(target.boot_id(), chat.serial)
-                && send(target, query)
+                && send(target, query.clone())
             {
                 follow.probe = Some(Probe {
-                    id: chat.serial,
-                    location: Location::pane(target.endpoint.clone(), link.pane_id),
+                    request: query,
+                    report,
+                    target: target.clone(),
                     deadline: now + MASTER_REPLY,
                     verified: None,
                 });
                 chat.follow = Some(follow);
                 return None;
             }
-        } else {
-            if chat.summary.as_ref()?.state != State::Idle {
-                chat.follow = Some(follow);
-            }
-            return None;
         }
         chat.warning = "Could not verify the requested agent pane.".into();
         Some(outcome)

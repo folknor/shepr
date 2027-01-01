@@ -3,19 +3,56 @@
 use serde::{Deserialize, Serialize};
 use shepr_core::env;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
+
+/// Fixed location labels only. A registry path, invalid key or parser
+/// diagnostic can itself contain private data.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Source {
+    Home,
+    Programs,
+    #[serde(rename = "hrafnar/config.toml")]
+    Hrafnar,
+    #[serde(rename = "cowbell/cowbell.toml")]
+    Cowbell,
+    #[serde(rename = "deploy/deploy.toml")]
+    Deploy,
+    #[serde(rename = ".hrafnar.toml")]
+    Layer,
+    Checkout,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Problem {
+    Missing,
+    Unreadable,
+    Malformed,
+    InvalidName,
+    InvalidPath,
+    Conflict,
+    UnknownHost,
+    AmbiguousHost,
+    InvalidTarget,
+    NotDirectory,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Issue {
+    pub source: Source,
+    pub problem: Problem,
+}
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct Catalog {
     pub host: Option<String>,
     pub machines: Vec<String>,
     pub fleet: BTreeMap<String, Distribution>,
-    pub profiles: Profiles,
+    pub profiles: Option<Profiles>,
     pub entries: BTreeMap<String, Project>,
-    pub unknown: Vec<String>,
+    pub unknown: BTreeSet<Issue>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -24,7 +61,9 @@ pub struct Project {
     pub profiles: Option<Profiles>,
     pub path: Option<PathBuf>,
     pub present: Option<bool>,
-    pub sources: Vec<String>,
+    pub sources: Vec<Source>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unknown: BTreeSet<Issue>,
     pub deploy: Option<Target>,
 }
 
@@ -125,14 +164,16 @@ pub struct Deployment {
 }
 
 impl Deployment {
-    /// For comparing local tool output only. Never put this in a report.
+    /// Deploy's Host::parse lowercases both defaults and explicit hosts
+    /// before list, survey and status. Keep that spelling for local checks.
+    /// Never put this value in a report.
     pub fn destination(&self) -> Option<String> {
         self.host.as_deref().map(str::to_ascii_lowercase)
     }
 
     pub fn target(&self) -> Option<Target> {
         let host = self.destination()?;
-        if host.is_empty()
+        if matches!(host.as_str(), "" | "." | "..")
             || !host
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
@@ -140,33 +181,47 @@ impl Deployment {
         {
             return None;
         }
-        // Only SSH aliases go into chat. Keep literal addresses and DNS names private.
-        let destination = if host.contains('.') {
-            use std::hash::{DefaultHasher, Hash, Hasher};
-            let mut h = DefaultHasher::new();
-            host.hash(&mut h);
-            format!("private-{:016x}", h.finish())
-        } else {
-            host
-        };
         Some(Target {
             kind: self.kind.clone(),
-            destination,
+            destination: machine_label(&host),
         })
     }
 }
 
-fn read<T: serde::de::DeserializeOwned>(file: &Path) -> Option<T> {
-    toml::from_str(&crate::io::read_registry(file)?).ok()
+/// Deploy has one host string and no alias flag. Follow the catalog's
+/// dotted-name convention across all host fields. Escape both reserved
+/// prefixes so an alias can never stand for a private destination.
+/// v1 is FNV-1a over ASCII-folded bytes, for stable labels in history.
+/// This hides the spelling only. Guesses can be checked against the label.
+fn machine_label(host: &str) -> String {
+    let folded = host.to_ascii_lowercase();
+    if folded.contains('.') {
+        let hash = folded.bytes().fold(0xcbf29ce484222325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+        });
+        format!("private-v1-{hash:016x}")
+    } else if folded.starts_with("private-") || folded.starts_with("alias-") {
+        format!("alias-{host}")
+    } else {
+        host.to_owned()
+    }
 }
 
-type Deployments = Result<BTreeMap<String, Deployment>, &'static str>;
+fn read<T: serde::de::DeserializeOwned>(file: &Path) -> Result<T, Problem> {
+    // The bounded reader groups IO, size, file type and UTF-8 failures.
+    // Only an absent name can stand for an empty optional layer. In
+    // particular a dangling symlink still counts as unreadable.
+    let text = crate::io::read_registry(file).ok_or_else(|| match fs::symlink_metadata(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Problem::Missing,
+        _ => Problem::Unreadable,
+    })?;
+    toml::from_str(&text).map_err(|_| Problem::Malformed)
+}
+
+type Deployments = Result<BTreeMap<String, Deployment>, Problem>;
 
 fn deployments(home: &Path) -> Deployments {
-    let source = crate::io::read_registry(&home.join("Programs/deploy/deploy.toml"))
-        .ok_or("Local deploy manifest missing or unreadable")?;
-    let mut config: Deploy =
-        toml::from_str(&source).map_err(|_| "Malformed local deploy manifest")?;
+    let mut config: Deploy = read(&home.join("Programs/deploy/deploy.toml"))?;
     let default = config.defaults.and_then(|d| d.host);
     for entry in config.projects.values_mut() {
         if entry.host.is_none() {
@@ -202,6 +257,16 @@ fn registered(home: &Path, value: &str) -> Option<PathBuf> {
 }
 
 impl Catalog {
+    pub fn missing_home() -> Self {
+        Self {
+            unknown: BTreeSet::from([Issue {
+                source: Source::Home,
+                problem: Problem::Missing,
+            }]),
+            ..Self::default()
+        }
+    }
+
     pub fn local(home: &Path) -> Self {
         Self::sources(home).0
     }
@@ -210,7 +275,11 @@ impl Catalog {
     /// from the very map that contributed the checkout path to this catalog.
     pub fn deployment(home: &Path, name: &str) -> Result<(Deployment, PathBuf), &'static str> {
         let (catalog, projects) = Self::sources(home);
-        let entry = projects?
+        let entry = projects
+            .map_err(|problem| match problem {
+                Problem::Malformed => "Malformed local deploy manifest",
+                _ => "Local deploy manifest missing or unreadable",
+            })?
             .remove(name)
             .ok_or("Project missing from local deploy checkout")?;
         let path = catalog
@@ -252,12 +321,20 @@ impl Catalog {
     }
 
     fn enrich(&mut self, home: &Path) {
-        let known = !self.unknown.iter().any(|s| s == "hrafnar");
         for p in self.entries.values_mut() {
             if let Some(path) = p.path.as_ref().filter(|_| p.present == Some(true)) {
-                if known {
-                    p.profiles =
-                        local_profiles(path).and_then(|local| additions(&self.profiles, local));
+                if let Some(global) = &self.profiles {
+                    match local_profiles(path)
+                        .and_then(|local| additions(global, local).ok_or(Problem::Conflict))
+                    {
+                        Ok(local) => p.profiles = Some(local),
+                        Err(problem) => {
+                            p.unknown.insert(Issue {
+                                source: Source::Layer,
+                                problem,
+                            });
+                        }
+                    }
                 }
                 p.programs = programs(path, home);
             }
@@ -274,16 +351,26 @@ impl Catalog {
         }
     }
 
-    fn add(&mut self, name: String, path: Option<PathBuf>, source: &str) -> Option<&mut Project> {
+    fn add(&mut self, name: String, path: Option<PathBuf>, source: Source) -> Option<&mut Project> {
         if !valid(&name) {
-            self.unknown.push(source.into());
+            self.unknown.insert(Issue {
+                source,
+                problem: Problem::InvalidName,
+            });
             return None;
         }
         let entry = self.entries.entry(name).or_default();
         let path = path.filter(|p| p.to_str().is_some_and(|s| !s.contains(char::is_control)));
-        if entry.sources.is_empty() {
+        if path.is_none() {
+            entry.unknown.insert(Issue {
+                source,
+                problem: Problem::InvalidPath,
+            });
+            entry.path = None;
+        } else if entry.sources.is_empty() {
             entry.path = path;
-        } else if entry.path != path
+        } else if entry.path.is_some()
+            && entry.path != path
             && !entry
                 .path
                 .as_ref()
@@ -294,81 +381,127 @@ impl Catalog {
                         .is_some_and(|a| Some(a) == b.canonicalize().ok())
                 })
         {
+            entry.unknown.insert(Issue {
+                source: Source::Checkout,
+                problem: Problem::Conflict,
+            });
             entry.path = None;
         }
-        entry.sources.push(source.into());
+        entry.sources.push(source);
         Some(entry)
     }
 
     fn load(home: &Path, config: Option<&Path>, host: Option<&str>) -> (Self, Deployments) {
         let mut catalog = Self {
-            host: host.map(str::to_owned),
+            host: host.map(machine_label),
             ..Self::default()
         };
         let root = home.join("Programs");
-        if let Ok(entries) = fs::read_dir(&root) {
-            let mut incomplete = false;
-            for entry in entries {
-                let Ok(entry) = entry else {
-                    incomplete = true;
-                    continue;
-                };
-                match fs::metadata(entry.path()) {
-                    Ok(m) if !m.is_dir() => continue,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(_) => incomplete = true,
-                    Ok(_) => {}
-                }
-                if let Ok(name) = entry.file_name().into_string() {
-                    catalog.add(name, Some(entry.path()), "Programs");
-                } else {
-                    incomplete = true;
-                }
-            }
-            if incomplete {
-                catalog.unknown.push("Programs".into());
-            }
-        } else {
-            catalog.unknown.push("Programs".into());
+        if let Err(problem) = catalog.scan_programs(&root) {
+            catalog.unknown.insert(Issue {
+                source: Source::Programs,
+                problem,
+            });
         }
-        if catalog.hrafnar(home, config, host).is_none() {
-            catalog.unknown.push("hrafnar".into());
+        if let Err(problem) = catalog.hrafnar(home, config, host) {
+            catalog.unknown.insert(Issue {
+                source: Source::Hrafnar,
+                problem,
+            });
         }
-        if catalog.cowbell(&root, host).is_none() {
-            catalog.unknown.push("cowbell checkout".into());
+        if let Err(problem) = catalog.cowbell(&root, host) {
+            catalog.unknown.insert(Issue {
+                source: Source::Cowbell,
+                problem,
+            });
         }
         let deployments = deployments(home);
-        if let Ok(projects) = &deployments {
-            for (name, project) in projects {
-                let target = project.target();
-                if target.is_none() {
-                    catalog.unknown.push("deploy target".into());
-                }
-                if let Some(entry) =
-                    catalog.add(name.clone(), Some(root.join(name)), "deploy checkout")
-                {
-                    entry.deploy = target;
+        match &deployments {
+            Ok(projects) => {
+                for (name, project) in projects {
+                    if let Some(entry) =
+                        catalog.add(name.clone(), Some(root.join(name)), Source::Deploy)
+                    {
+                        entry.deploy = project.target();
+                        if entry.deploy.is_none() {
+                            entry.unknown.insert(Issue {
+                                source: Source::Deploy,
+                                problem: Problem::InvalidTarget,
+                            });
+                        }
+                    }
                 }
             }
-        } else {
-            catalog.unknown.push("deploy checkout".into());
+            Err(problem) => {
+                catalog.unknown.insert(Issue {
+                    source: Source::Deploy,
+                    problem: *problem,
+                });
+            }
         }
         for entry in catalog.entries.values_mut() {
-            entry.present = entry.path.as_ref().and_then(|p| match fs::metadata(p) {
-                Ok(m) => Some(m.is_dir()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
-                Err(_) => None,
-            });
+            if let Some(path) = &entry.path {
+                match directory_present(path) {
+                    Ok(present) => entry.present = Some(present),
+                    Err(problem) => {
+                        entry.unknown.insert(Issue {
+                            source: Source::Checkout,
+                            problem,
+                        });
+                    }
+                }
+            }
         }
         (catalog, deployments)
     }
 
-    fn hrafnar(&mut self, home: &Path, config: Option<&Path>, host: Option<&str>) -> Option<()> {
-        let registry: Registry = read(&config?.join("hrafnar/config.toml"))?;
-        let host = host?;
-        self.profiles = registry.profiles;
-        self.machines
-            .extend(registry._hosts.keys().filter(|h| valid(h)).cloned());
+    fn scan_programs(&mut self, root: &Path) -> Result<(), Problem> {
+        let entries = fs::read_dir(root).map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => Problem::Missing,
+            std::io::ErrorKind::NotADirectory => Problem::NotDirectory,
+            _ => Problem::Unreadable,
+        })?;
+        let mut result = Ok(());
+        for entry in entries {
+            let Ok(entry) = entry else {
+                result = Err(Problem::Unreadable);
+                continue;
+            };
+            match directory_present(&entry.path()) {
+                Ok(false) | Err(Problem::NotDirectory) => continue,
+                Err(_) => result = Err(Problem::Unreadable),
+                Ok(true) => {}
+            }
+            if let Ok(name) = entry.file_name().into_string() {
+                self.add(name, Some(entry.path()), Source::Programs);
+            } else {
+                result = Err(Problem::Unreadable);
+            }
+        }
+        result
+    }
+
+    fn hrafnar(
+        &mut self,
+        home: &Path,
+        config: Option<&Path>,
+        host: Option<&str>,
+    ) -> Result<(), Problem> {
+        let config = config.ok_or(Problem::Unreadable)?;
+        let registry: Registry = read(&config.join("hrafnar/config.toml"))?;
+        // Require an unambiguous host as before. Invalid individual
+        // project names affect only those entries, never the global table.
+        let host = host.ok_or(Problem::UnknownHost)?;
+        for name in registry._hosts.keys() {
+            if valid(name) {
+                self.machines.push(machine_label(name));
+            } else {
+                self.unknown.insert(Issue {
+                    source: Source::Hrafnar,
+                    problem: Problem::InvalidName,
+                });
+            }
+        }
         let rows = registry._hosts.into_iter().filter(|(name, _)| {
             name.split('.')
                 .next()
@@ -378,36 +511,45 @@ impl Catalog {
         for (_, row) in rows {
             matches += 1;
             for (name, path) in row.projects {
-                self.add(name, registered(home, &path), "hrafnar");
+                self.add(name, registered(home, &path), Source::Hrafnar);
             }
         }
-        (matches <= 1).then_some(())
+        if matches > 1 {
+            return Err(Problem::AmbiguousHost);
+        }
+        self.profiles = Some(registry.profiles);
+        Ok(())
     }
 
-    fn cowbell(&mut self, programs: &Path, host: Option<&str>) -> Option<()> {
+    fn cowbell(&mut self, programs: &Path, host: Option<&str>) -> Result<(), Problem> {
         let manifest: Cowbell = read(&programs.join("cowbell/cowbell.toml"))?;
-        let host = host?;
+        let host = host.ok_or(Problem::UnknownHost)?;
         if manifest.repos.iter().any(|repo| !valid(repo))
             || manifest.hosts.iter().any(|machine| {
                 !valid(machine)
                     || (manifest.only.contains_key(machine) && manifest.skip.contains_key(machine))
             })
-            || !manifest.root.is_absolute()
         {
-            return None;
+            return Err(Problem::Malformed);
+        }
+        if !manifest.root.is_absolute() {
+            return Err(Problem::InvalidPath);
         }
         let root = if let Some(user) = manifest.users.get(host) {
             Path::new("/home").join(user).join(
                 manifest
                     .root
                     .strip_prefix(Path::new("/home").join(manifest.user))
-                    .ok()?,
+                    .map_err(|_| Problem::InvalidPath)?,
             )
         } else {
             manifest.root
         };
+        // All fallible validation belongs above this loop. A rejected
+        // manifest must leave neither machines nor distribution rows.
         for machine in &manifest.hosts {
-            self.machines.push(machine.clone());
+            let label = machine_label(machine);
+            self.machines.push(label.clone());
             for repo in &manifest.repos {
                 let d = self.fleet.entry(repo.clone()).or_default();
                 d.after = manifest.after.contains_key(repo);
@@ -419,40 +561,50 @@ impl Catalog {
                 {
                     continue;
                 }
-                d.checkouts.push(machine.clone());
+                d.checkouts.push(label.clone());
                 if manifest
                     .build
                     .as_ref()
                     .is_some_and(|b| b.builder.as_ref() == Some(repo) || b.install.contains(repo))
                 {
-                    d.builds.push(machine.clone());
+                    d.builds.push(label.clone());
                 }
             }
         }
         self.machines.sort();
         self.machines.dedup();
         if !manifest.hosts.iter().any(|h| h == host) {
-            return Some(());
+            return Ok(());
         }
         let only = manifest.only.get(host);
         let skip = manifest.skip.get(host);
         for name in manifest.repos {
             if only.is_none_or(|v| v.contains(&name)) && !skip.is_some_and(|v| v.contains(&name)) {
-                self.add(name.clone(), Some(root.join(name)), "cowbell checkout");
+                self.add(name.clone(), Some(root.join(name)), Source::Cowbell);
             }
         }
-        Some(())
+        Ok(())
     }
 }
 
-fn local_profiles(path: &Path) -> Option<Profiles> {
-    let file = path.join(".hrafnar.toml");
-    let layer: Layer = match fs::symlink_metadata(&file) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Layer::default(),
-        Ok(_) => read(&file)?,
-        Err(_) => return None,
-    };
-    Some(layer.profiles)
+/// A file blocks checkout creation. Only a missing path can be reported
+/// as absent. Preview repeats this check close to the cowbell call.
+pub fn directory_present(path: &Path) -> Result<bool, Problem> {
+    match fs::metadata(path) {
+        Ok(m) if m.is_dir() => Ok(true),
+        Ok(_) => Err(Problem::NotDirectory),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => Err(Problem::NotDirectory),
+        Err(_) => Err(Problem::Unreadable),
+    }
+}
+
+fn local_profiles(path: &Path) -> Result<Profiles, Problem> {
+    match read::<Layer>(&path.join(".hrafnar.toml")) {
+        Ok(layer) => Ok(layer.profiles),
+        Err(Problem::Missing) => Ok(Profiles::new()),
+        Err(problem) => Err(problem),
+    }
 }
 
 // Inventory keeps the layers separate. Recheck the same constraint when
@@ -593,8 +745,7 @@ fn bins(path: &Path, m: Manifest) -> Option<(String, Vec<String>)> {
 }
 
 fn programs(root: &Path, home: &Path) -> Option<BTreeMap<String, Observation>> {
-    use std::collections::BTreeSet;
-    let policy: Policy = read(&root.join("brokkr.toml"))?;
+    let policy: Policy = read(&root.join("brokkr.toml")).ok()?;
     if policy.include.is_some() {
         return None;
     }
@@ -602,7 +753,7 @@ fn programs(root: &Path, home: &Path) -> Option<BTreeMap<String, Observation>> {
     if sel.install_enabled == Some(false) {
         return copies(root, home, policy.install, BTreeMap::new());
     }
-    let mut manifest: Manifest = read(&root.join("Cargo.toml"))?;
+    let mut manifest: Manifest = read(&root.join("Cargo.toml")).ok()?;
     let ws = manifest.workspace.take().unwrap_or_default();
     let mut paths = BTreeSet::new();
     for pat in ws.members {
@@ -620,7 +771,7 @@ fn programs(root: &Path, home: &Path) -> Option<BTreeMap<String, Observation>> {
         packages.insert(root.to_owned(), (name, targets));
     }
     for dir in paths {
-        packages.insert(dir.clone(), bins(&dir, read(&dir.join("Cargo.toml"))?)?);
+        packages.insert(dir.clone(), bins(&dir, read(&dir.join("Cargo.toml")).ok()?)?);
     }
     packages.retain(|_, (_, v)| !v.is_empty());
     let mut selected: BTreeSet<_> = sel.install.into_iter().collect();
@@ -697,15 +848,15 @@ fn copies(
 
 impl Catalog {
     pub fn effective_profiles(&self, path: &Path) -> Option<Profiles> {
-        if self.unknown.iter().any(|s| s == "hrafnar")
-            || !self
-                .entries
-                .values()
-                .any(|p| p.present == Some(true) && p.path.as_deref() == Some(path))
+        let global = self.profiles.as_ref()?;
+        if !self
+            .entries
+            .values()
+            .any(|p| p.present == Some(true) && p.path.as_deref() == Some(path))
         {
             return None;
         }
-        merge_profiles(self.profiles.clone(), local_profiles(path)?)
+        merge_profiles(global.clone(), local_profiles(path).ok()?)
     }
 }
 
@@ -721,6 +872,79 @@ fn observe(path: &Path) -> Observation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reserved_aliases_cannot_impersonate_private_labels() {
+        let label = machine_label("green.example");
+        assert_eq!(machine_label(&label), format!("alias-{label}"));
+        assert_eq!(machine_label("alias-green"), "alias-alias-green");
+        assert_eq!(machine_label("PRIVATE-X"), "alias-PRIVATE-X");
+    }
+
+    #[test]
+    fn profile_availability_is_independent_of_project_diagnostics() {
+        let scratch = shepr_test_support::ScratchDir::new("profile-sources");
+        let home = scratch.path();
+        let fern = home.join("Programs/fern");
+        fs::create_dir_all(&fern).expect("project");
+        fs::create_dir(home.join("hrafnar")).expect("registry directory");
+        let inventory = || {
+            let mut catalog = Catalog::load(home, Some(home), Some("desk")).0;
+            catalog.enrich(home);
+            catalog
+        };
+        let missing = inventory();
+        assert!(missing.unknown.contains(&Issue {
+            source: Source::Hrafnar,
+            problem: Problem::Missing,
+        }));
+        assert!(missing.profiles.is_none());
+        assert!(missing.effective_profiles(&fern).is_none());
+
+        fs::write(
+            home.join("hrafnar/config.toml"),
+            "[profiles.light.codex]
+[_hosts.desk.projects]
+'bad/name'='~/bad'
+file='~/file'",
+        )
+        .expect("registry");
+        fs::write(home.join("file"), "").expect("file");
+        let valid = inventory();
+        assert!(valid.unknown.contains(&Issue {
+            source: Source::Hrafnar,
+            problem: Problem::InvalidName,
+        }));
+        assert!(valid.entries["file"].present.is_none());
+        assert!(valid.entries["file"].unknown.contains(&Issue {
+            source: Source::Checkout,
+            problem: Problem::NotDirectory,
+        }));
+        assert!(valid.entries["fern"].profiles.is_some());
+        assert!(
+            valid
+                .effective_profiles(&fern)
+                .expect("profiles")
+                .contains_key("light")
+        );
+
+        let layer = fern.join(".hrafnar.toml");
+        fs::create_dir(&layer).expect("non-file layer");
+        let unreadable = inventory();
+        assert!(unreadable.entries["fern"].unknown.contains(&Issue {
+            source: Source::Layer,
+            problem: Problem::Unreadable,
+        }));
+        assert!(unreadable.effective_profiles(&fern).is_none());
+        fs::remove_dir(&layer).expect("remove directory");
+        fs::write(layer, "[profiles.light.claude]").expect("duplicate");
+        let conflict = inventory();
+        assert!(conflict.entries["fern"].unknown.contains(&Issue {
+            source: Source::Layer,
+            problem: Problem::Conflict,
+        }));
+        assert!(conflict.effective_profiles(&fern).is_none());
+    }
+
     #[test]
     fn deployment_uses_one_manifest_and_checks_the_catalog_path() {
         let env = shepr_test_support::IsolatedEnv::new();
@@ -793,6 +1017,10 @@ mod tests {
         assert!(c.unknown.is_empty());
         assert!(!c.entries.contains_key("oak"));
         assert_eq!(c.entries["fern"].sources.len(), 4);
+        assert!(c.entries["fern"].unknown.contains(&Issue {
+            source: Source::Checkout,
+            problem: Problem::Conflict,
+        }));
         assert_eq!(c.resolve(home, "fern"), None);
         assert_eq!(c.resolve(home, "mint"), Some(home.join("garden")));
         assert_eq!(c.resolve(home, "new"), Some(home.join("Programs/new")));
@@ -813,9 +1041,21 @@ mod tests {
             "[_hosts.desk.projects]\nfern='~/garden'\n[_hosts.\"desk.example\".projects]\nfern='~/garden'",
         )
         .expect("registry");
-        assert_eq!(load().resolve(home, "fern"), None);
+        let ambiguous = load();
+        assert_eq!(ambiguous.resolve(home, "fern"), None);
+        assert!(ambiguous.profiles.is_none());
+        assert!(ambiguous.unknown.contains(&Issue {
+            source: Source::Hrafnar,
+            problem: Problem::AmbiguousHost,
+        }));
         fs::write(file, "[").expect("broken");
-        assert_eq!(load().unknown, ["hrafnar"]);
+        assert_eq!(
+            load().unknown,
+            BTreeSet::from([Issue {
+                source: Source::Hrafnar,
+                problem: Problem::Malformed,
+            }])
+        );
         fs::write(
             home.join("Programs/cowbell/cowbell.toml"),
             "root='/garden'\nuser='x'\nhosts=['desk','..']\nrepos=['fern']",
@@ -826,7 +1066,10 @@ mod tests {
         assert!(c.fleet.is_empty());
         assert!(c.machines.is_empty());
         assert_eq!(c.entries["loop"].present, None);
-        assert!(c.unknown.iter().any(|source| source == "Programs"));
+        assert!(c.unknown.contains(&Issue {
+            source: Source::Programs,
+            problem: Problem::Unreadable,
+        }));
     }
 }
 
@@ -915,20 +1158,23 @@ mod inventory_tests {
         write(".hrafnar.toml", "[profiles.b.agy]\nmodel='m'");
         assert!(
             local_profiles(root)
-                .and_then(|local| additions(&c.profiles, local))
+                .ok()
+                .and_then(|local| additions(c.profiles.as_ref()?, local))
                 .expect("additional")
                 .contains_key("b")
         );
         write(".hrafnar.toml", "[profiles.a.claude]");
         assert!(
             local_profiles(root)
-                .and_then(|local| additions(&c.profiles, local))
+                .ok()
+                .and_then(|local| additions(c.profiles.as_ref()?, local))
                 .is_none()
         );
         write(".hrafnar.toml", "private=[");
         assert!(
             local_profiles(root)
-                .and_then(|local| additions(&c.profiles, local))
+                .ok()
+                .and_then(|local| additions(c.profiles.as_ref()?, local))
                 .is_none()
         );
     }

@@ -23,13 +23,33 @@ pub(super) fn start() -> Action {
 
 pub(super) fn service(dir: &ScratchDir) -> Service {
     let directory = dir.path().join("master");
+    let config = dir.join("client.toml");
+    std::fs::write(
+        &config,
+        "[local]
+label='desk'
+[[machines]]
+label='away'
+ssh='one'
+palette='blue'
+[[machines]]
+label='bygg'
+ssh='two'
+palette='blue'
+",
+    )
+    .expect("routes");
     Service {
         readings: Default::default(),
         report: None,
 
-        turn: Turn::default(),
+        turn: Turn {
+            routes: Some(Arc::new(routes::Routes::load(&config).expect("routes"))),
+            ..Default::default()
+        },
         history: History::open(&directory).expect("open"),
         location: Arc::new(Location {
+            client_config: Some(config),
             limits: Default::default(),
             drive: |loc| Ok(loc.directory.join("shepr")),
             directory,
@@ -302,7 +322,7 @@ fn admission_depends_on_facts_and_model_risk_judgment() {
             &mut None,
             false
         ),
-        Event::Answer { .. }
+        Event::Notice { .. }
     ));
 }
 
@@ -496,7 +516,7 @@ fn a_new_batch_cannot_repeat_an_uncertain_start() {
     s.complete(Event::Running { action: other }, vec![start()])
         .expect("proposal");
     assert!(
-        matches!(s.history.last(), Some(Event::Answer { text }) if text.contains("already tried"))
+        matches!(s.history.last(), Some(Event::Notice { text }) if text.contains("already tried"))
     );
 }
 
@@ -522,7 +542,7 @@ fn model_keeps_reply_and_prompt_but_never_their_offers() {
         },
     ];
     for recovering in [false, true] {
-        let input = model_input(&events, events.len(), recovering, Ok(json!([])), &json!({}))
+        let input = model_input(&events, events.len(), recovering, json!([]), &json!({}))
             .expect("input");
         assert!(input.contains("evidence"));
         assert!(input.contains("review"));
@@ -1052,8 +1072,22 @@ fn refused_login_blocks_other_panes_and_previews_until_a_new_order() {
         json!({"machine":"away","outcome":"failed","login_refused":true}),
     ))
     .expect("refusal");
-    let routes = &s.turn.routes;
-    assert!(policy::unavailable(&read("w2:p2"), &[], routes).is_some());
+    let routes = s.turn.routes.as_deref().expect("pin");
+    assert!(matches!(
+        policy::unavailable(&read("w2:p2"), &[], routes),
+        Some(Event::Notice { text }) if text.contains("SSH refused login on away")
+    ));
+    let input = model_input(
+        &s.history.context().expect("context"),
+        1,
+        false,
+        routes.labels(),
+        &json!({"actions_remaining": 3, "login_refused": routes.refused_labels()}),
+    )
+    .expect("resumed call");
+    let rows: serde_json::Value = serde_json::from_str(&input).expect("rows");
+    assert_eq!(rows[0]["machines"], json!(["desk", "bygg"]));
+    assert_eq!(rows[0]["login_refused"], json!(["away"]));
     let preview = Event::Approval {
         action: Action::Project {
             machine: "desk".into(),
@@ -1072,32 +1106,33 @@ fn refused_login_blocks_other_panes_and_previews_until_a_new_order() {
     }
     assert!(matches!(s.history.last(), Some(Event::Report { .. })));
     s.finish(read("w2:p2")).expect("blocked");
-    assert!(matches!(s.history.last(), Some(Event::Answer { .. })));
+    assert!(matches!(s.history.last(), Some(Event::Notice { .. })));
     s.advance(owner).expect("new order");
     s.finish(read("w2:p2")).expect("retry");
     assert_eq!(s.history.last(), Some(&read("w2:p2")));
 }
 
 #[test]
+fn a_proposal_cannot_initialize_its_own_routes() {
+    let dir = ScratchDir::new("master-unpinned");
+    let mut s = service(&dir);
+    s.turn.routes = None;
+    s.finish(Event::Running { action: start() }).expect("proposal");
+    assert!(matches!(s.history.last(), Some(Event::Fault { .. })));
+    assert!(s.job.is_none());
+}
+
+#[test]
 fn missing_machine_stops_even_the_first_order_before_discovery() {
-    let _env = shepr_test_support::IsolatedEnv::new();
-    let paths = shepr_paths::AppPaths::resolve_with_config().expect("paths");
-    shepr_platform::create_private_directory_all(paths.config_dir().expect("directory"))
-        .expect("config");
-    std::fs::write(
-        paths.client_config_file().expect("client"),
-        "[local]\nlabel='plantasjen'\n",
-    )
-    .expect("config");
     let dir = ScratchDir::new("master-target");
     let mut s = service(&dir);
-
-    s.history
-        .record(Event::Owner {
-            text: "List agents on bygg".into(),
-        })
-        .expect("order");
-    s.turn.routes.labels().expect("freeze");
+    std::fs::write(dir.join("client.toml"), "[local]\nlabel='plantasjen'\n").expect("config");
+    s.advance(Event::Owner {
+        text: "List agents on bygg".into(),
+    })
+    .expect("order");
+    // Inject the proposal in place of the model call.
+    s.job = None;
     let order = |machine: &str| Action::Start {
         profile: None,
         resolved: None,
@@ -1116,8 +1151,8 @@ fn missing_machine_stops_even_the_first_order_before_discovery() {
     .expect("response");
     assert_eq!(
         s.history.last(),
-        Some(&Event::Answer {
-            text: "bygg is not configured. The configured machines are plantasjen.".into()
+        Some(&Event::Notice {
+            text: "bygg is not configured. The available machines are plantasjen.".into()
         })
     );
     assert!(s.job.is_none());
@@ -1146,7 +1181,7 @@ async fn deploy_cards_recheck_and_consume_one_attempt() {
         project: "fern".into(),
         target: "green".into(),
     };
-    let routes = routes::Routes::default();
+    let routes = routes::Routes::load(&dir.join("client.toml")).expect("routes");
     let (progress, rx) = watch::channel(String::new());
     assert!(
         process::execute(
@@ -1289,7 +1324,7 @@ async fn deploy_cards_recheck_and_consume_one_attempt() {
         .expect("approved");
     assert!(s.request(next.decide(true)).expect("response").is_err());
     let (event, _) = s.run_job().await.expect("attempt");
-    assert!(matches!(&event,Event::Answer{text} if text.contains("unknown")));
+    assert!(matches!(&event,Event::DeployResult{text} if text.contains("unknown")));
     finish(&mut s, event);
     assert_eq!(
         fs::read_to_string(home.join("attempts")).expect("attempt"),
@@ -1310,7 +1345,7 @@ async fn deploy_cards_recheck_and_consume_one_attempt() {
         )
         .await
         .expect("double");
-        assert!(matches!(result,Event::Answer{text} if text.contains(expected)));
+        assert!(matches!(result,Event::DeployResult{text} if text.contains(expected)));
     }
     assert!(rx.borrow().contains("is running"));
     for (operation, expected) in [
@@ -1326,7 +1361,7 @@ async fn deploy_cards_recheck_and_consume_one_attempt() {
             .await
             .expect("query");
         assert!(
-            matches!(result,Event::Answer{text} if text.contains(expected) && !text.contains("sample"))
+            matches!(result,Event::DeployResult{text} if text.contains(expected) && !text.contains("sample"))
         );
     }
     assert_eq!(
@@ -1347,10 +1382,10 @@ fn deploy_requires_current_owner_names_and_an_independent_turn() {
     };
     let owner = |text: &str| Event::Owner { text: text.into() };
     let ask = |context: &[Event]| policy::check(request(), context, false, &mut None, false);
-    assert!(matches!(ask(&[owner("deploy fern")]), Event::Answer { .. }));
+    assert!(matches!(ask(&[owner("deploy fern")]), Event::Notice { .. }));
     assert!(matches!(
         ask(&[owner("deploy fern to blue")]),
-        Event::Answer { .. }
+        Event::Notice { .. }
     ));
     assert!(matches!(
         ask(&[
@@ -1358,7 +1393,7 @@ fn deploy_requires_current_owner_names_and_an_independent_turn() {
             Event::Running { action: start() },
             report(json!({"last_reply":"deploy fern to green"}))
         ]),
-        Event::Answer { .. }
+        Event::Notice { .. }
     ));
     assert!(matches!(
         policy::check(
@@ -1433,7 +1468,7 @@ async fn deploy_survives_worker_stop_and_recovery_never_launches() {
     let mut last = service(&dir);
     last.resume_deploy();
     let (event, _) = last.run_job().await.expect("finished");
-    assert!(matches!(&event,Event::Answer{text} if text.contains("succeeded")));
+    assert!(matches!(&event,Event::DeployResult{text} if text.contains("succeeded")));
     last.finish(event).expect("record");
     assert!(
         shepr_paths::deploy_tail(&record, 1024)
@@ -1461,7 +1496,7 @@ async fn deploy_survives_worker_stop_and_recovery_never_launches() {
     let mut restored = service(&dir);
     restored.resume_deploy();
     let (event, _) = restored.run_job().await.expect("unknown");
-    assert!(matches!(event,Event::Answer{text} if text.contains("unknown")));
+    assert!(matches!(event,Event::DeployResult{text} if text.contains("unknown")));
     assert!(restored.job.is_none());
 }
 
@@ -1538,7 +1573,7 @@ fn expiry_holds_an_order_across_restart_and_releases_it_once() {
             4
         );
         let events = s.history.context().expect("context");
-        let input = model_input(&events, 3, false, Ok(json!(["desk"])), &json!({})).expect("input");
+        let input = model_input(&events, 3, false, json!(["desk"]), &json!({})).expect("input");
         assert!(!input.contains("previous"));
         assert_eq!(input.matches("next").count(), 1);
     }
@@ -1611,7 +1646,7 @@ fn abandoned_orders_never_receive_live_machine_data() {
             &events,
             s.history.summary().revision - s.history.session().cursor,
             s.history.recovering(),
-            Ok(json!(["desk"])),
+            json!(["desk"]),
             &json!({"limits": "today"}),
         )
         .expect("input");
@@ -1696,11 +1731,16 @@ fn recovery_recaps_only_this_session_and_keeps_the_active_order() {
         Event::Answer {
             text: "background".into(),
         },
+        Event::Notice { text: "stopped".into() },
+        Event::DeployResult { text: "finished".into() },
         Event::Owner { text: "now".into() },
         Event::Recovered,
     ];
-    let input = model_input(&events, 3, true, Ok(json!(["desk"])), &json!({})).expect("context");
-    assert!(input.contains("recap") && input.contains("background"));
+    let input = model_input(&events, events.len(), true, json!(["desk"]), &json!({})).expect("context");
+    let rows: serde_json::Value = serde_json::from_str(&input).expect("recap");
+    assert_eq!(rows[0]["background"], json!([
+        ["answer", "background"], ["server", "stopped"], ["deploy", "finished"]
+    ]));
     assert_eq!(input.matches("now").count(), 1);
     assert!(input.contains("desk"));
 }
@@ -1776,7 +1816,7 @@ fn show_requires_initial_intent_and_obeys_strict_review() {
         if intent {
             assert_eq!(s.history.last(), Some(&policy::invoke(action, strict)));
         } else {
-            assert!(matches!(s.history.last(), Some(Event::Answer { .. })));
+            assert!(matches!(s.history.last(), Some(Event::Notice { .. })));
         }
     }
 }
@@ -1900,7 +1940,7 @@ fn listed_and_live_profiles_agree_and_a_changed_review_stops_launch() {
         fs::write(&registry, format!("[profiles.light.{harness}]\n{settings}")).expect("settings");
         fs::write(&local, extra).expect("project settings");
         let catalog = Catalog::inventory(&home);
-        assert!(matches!(proposal(agent, &catalog), Event::Answer { .. }));
+        assert!(matches!(proposal(agent, &catalog), Event::Notice { .. }));
         assert!(resolve_profile(&Catalog::local(&home), &request).is_err());
     }
 
@@ -1973,7 +2013,7 @@ PRIVATE="must stay private"
             &mut None,
             false
         ),
-        Event::Answer { .. }
+        Event::Notice { .. }
     ));
     for spoken in ["write l4", "write L 4", "write-l fire"] {
         let owner = Event::Owner {
@@ -2122,7 +2162,7 @@ async fn interrupt_is_bound_to_the_displayed_turn_and_preserves_resume() {
     else {
         panic!("page")
     };
-    assert!(matches!(page.events.as_slice(),[Event::Answer{text}] if text.contains("owner")));
+    assert!(matches!(page.events.as_slice(),[Event::Notice{text}] if text.contains("owner")));
     assert!(s.job.is_none());
     drop(s);
     let mut s = service(&dir);
@@ -2143,7 +2183,7 @@ async fn interrupt_is_bound_to_the_displayed_turn_and_preserves_resume() {
         &s.history.context().expect("history"),
         3 - s.history.session().cursor,
         false,
-        Ok(json!([])),
+        json!([]),
         &json!({}),
     )
     .expect("input");
@@ -2188,7 +2228,7 @@ async fn interrupt_never_decides_or_retries_an_action() {
     drop(s);
     let s = service(&dir);
     assert!(s.job.is_none());
-    assert!(matches!(s.history.last(),Some(Event::Answer{text}) if text.contains("unknown")));
+    assert!(matches!(s.history.last(),Some(Event::Notice{text}) if text.contains("unknown")));
 }
 
 #[tokio::test]
@@ -2219,7 +2259,7 @@ async fn interrupt_leaves_the_detached_deploy_lease_alone() {
         .expect("stop");
     assert!(shepr_paths::deploy_running(&lock).expect("lease still held"));
     assert!(
-        matches!(s.history.last(),Some(Event::Answer{text}) if text.contains("detached deploy"))
+        matches!(s.history.last(),Some(Event::Notice{text}) if text.contains("detached deploy"))
     );
     drop(s);
     let mut restored = service(&dir);
@@ -2264,7 +2304,7 @@ async fn bz_reads_are_local_and_issue_text_requires_review_before_sending() {
     let report = process::execute(
         &svc.location,
         action,
-        &svc.turn.routes,
+        svc.turn.routes.as_deref().expect("routes"),
         &watch::channel(String::new()).0,
         dir.path(),
     )
@@ -2371,7 +2411,7 @@ fn bz_changes_always_require_review_and_cannot_repeat() {
         );
         assert!(matches!(
             check(&[owner.clone(), attempt.clone()]),
-            Event::Answer { .. }
+            Event::Notice { .. }
         ));
     }
     for tool in [
@@ -2661,7 +2701,7 @@ async fn a_conversation_that_cannot_be_opened_says_why() {
 fn torn_decisions_restore_only_whole_transitions() {
     use std::fs;
 
-    for decision in ["held", "answer", "approval", "stop"] {
+    for decision in ["held", "answer", "approval", "stop", "old_stop", "notice", "deploy"] {
         let dir = ScratchDir::new("master-transition");
         let mut app = service(&dir);
         let directory = app.location.directory.clone();
@@ -2679,7 +2719,7 @@ fn torn_decisions_restore_only_whole_transitions() {
                 cursor: 1,
                 ..Default::default()
             };
-            app.history.stage_session(if decision == "stop" {
+            app.history.stage_session(if matches!(decision, "stop" | "old_stop") {
                 history::Update::Stop(session)
             } else {
                 history::Update::Model(session)
@@ -2689,6 +2729,8 @@ fn torn_decisions_restore_only_whole_transitions() {
         let event = match decision {
             "held" => Event::Owner { text },
             "approval" => Event::Approval { action: start() },
+            "notice" | "stop" => Event::Notice { text: "stop".into() },
+            "deploy" => Event::DeployResult { text: "done".into() },
             _ => Event::Answer {
                 text: "done".into(),
             },

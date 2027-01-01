@@ -5,15 +5,13 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use crate::status::{
-    GitStatusCache, GitStatusCacheEntry, GitStatusDiscovery, git_status_discovery,
-    git_status_snapshot_for_cwd, git_status_snapshot_for_discovery,
-};
+use crate::discovery::Discovery;
+use crate::status::{GitStatusCache, GitStatusCacheEntry, git_status_discovery, git_status_entry};
 use crate::worker::RefreshProgress;
 use crate::{GitReadError, GitStatus, GitStatusKey};
 
 /// One cwd to refresh. `owner` is whatever the caller associates the answer
-/// with; the refresh only carries it back. `known_key` is the checkout key the
+/// with; the refresh only carries it back. `known_key` is the grouping key the
 /// caller last admitted for this cwd: with one, the refresh reuses that key's
 /// cached entry; without one, it discovers the repository again.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,8 +48,7 @@ impl<T> RefreshOutcome<T> {
 
 struct RefreshJob<T> {
     key: GitStatusKey,
-    cached: Option<GitStatusCacheEntry>,
-    discovery: Option<GitStatusDiscovery>,
+    discovery: Option<Discovery>,
     targets: Vec<(T, PathBuf)>,
 }
 
@@ -154,12 +151,10 @@ impl GitRefresher {
     }
 }
 
-/// Groups targets by checkout key. A target with a known key joins that
-/// key's cached entry; one without discovers its checkout, and a group any
-/// such target joins drops the cached entry so the status is read afresh.
+/// Group by checkout or fallback cwd. A fresh discovery from any member
+/// takes precedence over cached status for the whole group.
 fn group_targets<T>(
     targets: Vec<RefreshTarget<T>>,
-    cache: &GitStatusCache,
     progress: &RefreshProgress,
 ) -> Vec<RefreshJob<T>> {
     let mut indexes = HashMap::<GitStatusKey, usize>::new();
@@ -167,7 +162,6 @@ fn group_targets<T>(
 
     for target in targets {
         crate::access::start_job();
-        let reconcile = target.known_key.is_none();
         let (key, discovery) = match target.known_key {
             Some(key) => (key, None),
             None => {
@@ -176,12 +170,11 @@ fn group_targets<T>(
                 // through `crate::access`, which announces it; IO made here
                 // directly would stall under this logical path, not its mount.
                 progress.step(vec![target.cwd.clone()]);
-                let discovery = git_status_discovery(&target.cwd);
-                (discovery.cache_key().clone(), Some(discovery))
+                let (key, discovery) = git_status_discovery(&target.cwd);
+                (key, Some(discovery))
             }
         };
         if let Some(&index) = indexes.get(&key) {
-            jobs[index].cached = jobs[index].cached.take().filter(|_| !reconcile);
             if jobs[index].discovery.is_none() {
                 jobs[index].discovery = discovery;
             }
@@ -189,11 +182,9 @@ fn group_targets<T>(
             continue;
         }
 
-        let cached = cache.get(&key).filter(|_| !reconcile).cloned();
         indexes.insert(key.clone(), jobs.len());
         jobs.push(RefreshJob {
             key,
-            cached,
             discovery,
             targets: vec![(target.owner, target.cwd)],
         });
@@ -210,7 +201,7 @@ fn compute_refresh<T>(
     let mut statuses = Vec::new();
     let mut cache_updates = Vec::new();
 
-    for job in group_targets(targets, cache, progress) {
+    for job in group_targets(targets, progress) {
         crate::access::start_job();
         // Logical paths again, as in `group_targets`: the job's filesystem IO
         // goes through `crate::access`, which announces each mount it enters.
@@ -224,17 +215,13 @@ fn compute_refresh<T>(
         // in the pane's directory) therefore keeps the enclosing checkout's
         // branch until the caller next supplies a target without a key.
         // Accepted: it is rare, and the caller's periodic rediscovery heals it.
-        let (snapshot, cache_entry) = match job.discovery {
-            Some(discovery) => git_status_snapshot_for_discovery(discovery),
-            None => git_status_snapshot_for_cwd(job.key.as_path(), job.cached.as_ref()),
-        };
-        if let Some(cache_entry) = cache_entry {
-            cache_updates.push((job.key.clone(), cache_entry));
-        }
+        let entry = git_status_entry(job.key.as_path(), cache.get(&job.key), job.discovery);
+        let snapshot = entry.snapshot();
         statuses.extend(job.targets.into_iter().map(|(owner, cwd)| RefreshedStatus {
             owner,
             status: snapshot.clone().into_status(cwd, job.key.clone()),
         }));
+        cache_updates.push((job.key, entry));
     }
 
     ComputedRefresh {
@@ -248,6 +235,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+    use crate::status::MissCause;
     use crate::test_support::temp_test_dir;
 
     fn target(owner: usize, cwd: PathBuf, known_key: Option<GitStatusKey>) -> RefreshTarget<usize> {
@@ -298,7 +286,7 @@ mod tests {
         let cache_key = PathBuf::from("/");
         let cached = GitStatusCacheEntry::Miss {
             retry_after: Instant::now() + Duration::from_secs(30),
-            repo_root: Some(cache_key.clone()),
+            cause: MissCause::ReadFailed,
             read_errors: Vec::new(),
         };
         let targets = ["alpha", "beta"]
@@ -337,7 +325,7 @@ mod tests {
         // A pending retry answers from the cache, so the step touches nothing.
         let cached = GitStatusCacheEntry::Miss {
             retry_after: Instant::now() + Duration::from_secs(30),
-            repo_root: Some(key.clone()),
+            cause: MissCause::ReadFailed,
             read_errors: Vec::new(),
         };
         let mut cache = GitStatusCache::default();
@@ -366,25 +354,53 @@ mod tests {
     }
 
     #[test]
+    fn cwd_group_survives_a_failed_walk_and_a_new_checkout_until_rediscovery() {
+        let _env = shepr_test_support::IsolatedEnv::new();
+        let cwd = temp_test_dir("git-cwd-key");
+        let key = GitStatusKey::Cwd(cwd.clone());
+        let mut refresher = GitRefresher::default();
+        let progress = RefreshProgress::default();
+        std::fs::write(cwd.join(".git"), "invalid").expect("invalid marker");
+        let failed = refresher.refresh(vec![target(1, cwd.clone(), None)], &progress);
+        assert_eq!(failed.statuses[0].status.key, key);
+        assert_eq!(failed.statuses[0].status.branch, crate::GitBranch::ReadFailed);
+        assert!(!failed.new_read_errors.is_empty());
+
+        std::fs::remove_file(cwd.join(".git")).expect("remove marker");
+        crate::test_support::write_git_dir(&cwd.join(".git"), "main", false);
+        refresher.invalidate();
+        let retry = refresher.refresh(vec![target(1, cwd.clone(), Some(key.clone()))], &progress);
+        assert_eq!(retry.statuses[0].status.key, key);
+        assert_eq!(retry.statuses[0].status.branch.as_deref(), Some("main"));
+
+        let fresh = refresher.refresh(vec![target(1, cwd, None)], &progress);
+        assert!(matches!(fresh.statuses[0].status.key, GitStatusKey::Checkout(_)));
+    }
+
+    #[test]
     fn rediscovery_ignores_the_cached_entry_of_the_discovered_key() {
         let _env = shepr_test_support::IsolatedEnv::new();
         let cwd = temp_test_dir("git-refresh-rediscover");
         let cached = GitStatusCacheEntry::Miss {
-            retry_after: Instant::now(),
-            repo_root: None,
+            retry_after: Instant::now() + Duration::from_secs(30),
+            cause: MissCause::ReadFailed,
             read_errors: Vec::new(),
         };
         let mut cache = GitStatusCache::default();
-        cache.apply_refresh(vec![(GitStatusKey::Outside(cwd.clone()), cached)]);
+        let key = GitStatusKey::Cwd(cwd.clone());
+        cache.apply_refresh(vec![(key.clone(), cached)]);
 
-        let jobs = group_targets(
-            vec![target(1, cwd, None)],
+        let pass = compute_refresh(
+            vec![target(1, cwd.clone(), Some(key)), target(2, cwd, None)],
             &cache,
             &RefreshProgress::default(),
         );
 
-        assert_eq!(jobs.len(), 1);
-        assert!(jobs[0].cached.is_none());
+        assert_eq!(pass.cache_updates.len(), 1);
+        assert_eq!(pass.statuses.len(), 2);
+        for answer in pass.statuses {
+            assert_eq!(answer.status.branch, crate::GitBranch::OutsideRepository);
+        }
     }
 
     #[test]
@@ -407,7 +423,7 @@ mod tests {
         assert!(
             refresher
                 .cache
-                .get(&GitStatusKey::Outside(cwd.clone()))
+                .get(&GitStatusKey::Cwd(cwd.clone()))
                 .is_some()
         );
 

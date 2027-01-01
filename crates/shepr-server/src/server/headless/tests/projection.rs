@@ -538,7 +538,7 @@ async fn each_kind_of_change_sends_a_new_projection_through_its_real_path() {
                     status: shepr_git::GitStatus {
                         cwd: cwd.clone(),
                         key: shepr_git::GitStatusKey::Checkout(cwd),
-                        branch: shepr_git::GitBranch::Named("feature".into()),
+                        branch: shepr_git::GitBranch::named("feature").expect("valid branch"),
                         ahead_behind: None,
                     },
                 }],
@@ -782,7 +782,7 @@ fn unchanged_git_refresh_does_not_request_headless_render() {
     let cwd = workspace.identity_cwd().to_path_buf();
     let status = shepr_git::GitStatus {
         cwd: cwd.clone(),
-        key: shepr_git::GitStatusKey::Outside(cwd.clone()),
+        key: shepr_git::GitStatusKey::Cwd(cwd.clone()),
         branch: shepr_git::GitBranch::OutsideRepository,
         ahead_behind: None,
     };
@@ -854,7 +854,7 @@ fn changed_git_refresh_requests_headless_render() {
                 status: shepr_git::GitStatus {
                     cwd: cwd.clone(),
                     key: shepr_git::GitStatusKey::Checkout(cwd),
-                    branch: shepr_git::GitBranch::Named("changed".into()),
+                    branch: shepr_git::GitBranch::named("changed").expect("valid branch"),
                     ahead_behind: None,
                 },
             }],

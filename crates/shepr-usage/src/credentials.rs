@@ -68,7 +68,6 @@ pub(crate) struct IdentityHints {
     /// Codex: whether the id token names the same principal as the access
     /// token. `None` when either side is missing.
     pub(crate) id_token_bound: Option<bool>,
-    pub(crate) plan: Option<String>,
 }
 
 /// What a credential file says when it is read and well formed.
@@ -115,8 +114,6 @@ struct ClaudeOauth {
     refresh_expires_at: Option<Value>,
     #[serde(default)]
     scopes: Option<Value>,
-    #[serde(rename = "subscriptionType", default)]
-    subscription_type: Option<Value>,
 }
 
 /// Whether a secret string is nonempty. Its value is dropped by the parser.
@@ -255,10 +252,7 @@ fn parse_claude(file: ClaudeFile) -> ParsedCredentials {
         expires_at,
         login_ends_at,
         routing,
-        identity: IdentityHints {
-            plan: scalar_text(oauth.subscription_type.as_ref()),
-            ..IdentityHints::default()
-        },
+        identity: IdentityHints::default(),
     })
 }
 
@@ -321,8 +315,6 @@ fn parse_codex(file: CodexFile) -> ParsedCredentials {
         .and_then(Value::as_i64)
         // A pre-epoch claim is already expired.
         .and_then(|seconds| crate::time::from_epoch_seconds(seconds.max(0)));
-    let plan =
-        auth(&access_claims, "chatgpt_plan_type").or_else(|| auth(&id_claims, "chatgpt_plan_type"));
     let routing = Routing {
         account_id,
         fedramp,
@@ -343,7 +335,6 @@ fn parse_codex(file: CodexFile) -> ParsedCredentials {
         identity: IdentityHints {
             principal,
             id_token_bound,
-            plan,
         },
     })
 }
@@ -421,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_reads_token_expiry_and_plan_without_the_refresh_token() {
+    fn claude_reads_token_expiry_without_the_refresh_token() {
         let file = br#"{"claudeAiOauth":{"accessToken":"at-1","refreshToken":"rt-1",
             "expiresAt":1791378000000,"scopes":["user:inference","user:profile"],
             "subscriptionType":"max"}}"#;
@@ -438,7 +429,6 @@ mod tests {
             credential.expires_at,
             Some(UNIX_EPOCH + Duration::from_secs(1_791_378_000))
         );
-        assert_eq!(credential.identity.plan.as_deref(), Some("max"));
         assert!(!format!("{credential:?}").contains("rt-1"));
         assert!(!format!("{credential:?}").contains("at-1"));
     }
@@ -484,7 +474,6 @@ mod tests {
         assert!(credential.routing.fedramp);
         assert_eq!(credential.identity.principal.as_deref(), Some("user-1"));
         assert_eq!(credential.identity.id_token_bound, Some(true));
-        assert_eq!(credential.identity.plan.as_deref(), Some("pro"));
         assert_eq!(
             credential.expires_at,
             Some(UNIX_EPOCH + Duration::from_secs(1_791_378_000))

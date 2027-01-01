@@ -3,10 +3,8 @@
 //! The text needs the server's address (its socket override) and this build's
 //! entry point, and every launcher shows it: the CLI, the local server
 //! launcher and the TUI client, and the `shepr-server` executable's ready
-//! notice names the client to run. Command-building functions resolve their entry
-//! point itself ([`operator_entrypoint`], or the server's sibling client for
-//! [`server_ready_hint`]); the `_with` forms take the entry point or the
-//! executable as an argument so tests can pin it.
+//! notice names the client to run. They share one CLI lookup. Keep any
+//! installation diagnostic outside the quoted shell command.
 
 use std::path::Path;
 
@@ -20,7 +18,7 @@ use crate::invocation::{COMMAND_STOP, PROGRAM_NAME};
 /// [`operator_entrypoint`], prefixed with the socket override that selected
 /// the server, if one did.
 pub fn attach_command(address: &ServerAddress) -> String {
-    attach_command_with(address, &operator_entrypoint())
+    attach_command_with(address, &CLI.command)
 }
 
 /// What to tell an operator whose build met a running server of another build
@@ -29,14 +27,14 @@ pub fn attach_command(address: &ServerAddress) -> String {
 /// starting this build. A socket override only names an existing server; this
 /// client cannot start its replacement there.
 pub fn build_mismatch_guidance(address: &ServerAddress) -> String {
-    build_mismatch_guidance_with(address, &operator_entrypoint())
+    CLI.explain(build_mismatch_guidance_with(address, &CLI.command))
 }
 
 /// The one-line hint `shepr status` prints under a server of another build at
 /// `address`: stop it and start this build, or, at a socket override this
 /// client cannot start a server at, only how to stop it.
 pub fn status_build_mismatch_hint(address: &ServerAddress) -> String {
-    status_build_mismatch_hint_with(address, &operator_entrypoint())
+    CLI.explain(status_build_mismatch_hint_with(address, &CLI.command))
 }
 
 /// What the TUI tells the operator on the restored terminal after they
@@ -44,7 +42,7 @@ pub fn status_build_mismatch_hint(address: &ServerAddress) -> String {
 /// the server. `machines_configured` adds that the servers on configured
 /// machines were left running too.
 pub fn detach_guidance(address: &ServerAddress, machines_configured: bool) -> String {
-    detach_guidance_with(address, &operator_entrypoint(), machines_configured)
+    CLI.explain(detach_guidance_with(address, &CLI.command, machines_configured))
 }
 
 /// What to tell an operator whose command found no server at the selected
@@ -58,10 +56,10 @@ pub fn server_not_running(
     if !address.is_runtime_address() {
         return no_server_at_override(address, runtime_dir);
     }
-    format!(
+    CLI.explain(format!(
         "no shepr server is running at {}; run `{attach_command}` to start or attach it",
         address.socket().display()
-    )
+    ))
 }
 
 fn attach_command_with(address: &ServerAddress, entrypoint: &str) -> String {
@@ -112,71 +110,71 @@ fn status_build_mismatch_hint_with(address: &ServerAddress, entrypoint: &str) ->
     format!("run `{stop_command}`, then `{attach_command}`")
 }
 
-/// The command an operator runs to reach this build, for the attach and stop
-/// guidance above: `shepr` for a release build, which is the one installed on
-/// the path. A dev build is not, so its guidance names the running executable,
-/// or `brokkr run --` when that cannot be resolved.
-pub fn operator_entrypoint() -> String {
-    match BuildProfile::current() {
-        BuildProfile::Release => PROGRAM_NAME.to_owned(),
-        BuildProfile::Dev => shepr_platform::launch_executable().map_or_else(
-            |_| "brokkr run --".to_owned(),
-            |path| shepr_core::shell_quote::quote(&path.to_string_lossy()),
-        ),
-    }
+// All three executables live beside the CLI. PATH can select a different
+// installation or profile. A checkout and a build tool are optional.
+struct OperatorCli {
+    command: String,
+    diagnostic: Option<String>,
 }
 
-/// The line a foreground `shepr-server` ends its ready notice with, naming the
-/// client command that opens the TUI: `shepr` for a release build, which is
-/// the one installed on the path, and for a dev build the `shepr` client
-/// beside the running server executable, or `brokkr run --` when there is
-/// none.
-pub fn server_ready_hint() -> String {
-    let entrypoint = match BuildProfile::current() {
-        BuildProfile::Release => PROGRAM_NAME.to_owned(),
-        BuildProfile::Dev => {
-            let server_executable = shepr_platform::launch_executable().ok();
-            server_ready_entrypoint_with(
-                BuildProfile::Dev,
-                server_executable.as_deref(),
-                executable_file,
-            )
-        }
-    };
-    format!(
-        "did you mean to open the shepr TUI? run `{entrypoint}`, which starts the server itself."
-    )
-}
+static CLI: std::sync::LazyLock<OperatorCli> = std::sync::LazyLock::new(|| {
+    OperatorCli::resolve(BuildProfile::current(), shepr_platform::launch_executable())
+});
 
-fn server_ready_entrypoint_with(
-    profile: BuildProfile,
-    server_executable: Option<&Path>,
-    is_executable: impl FnOnce(&Path) -> bool,
-) -> String {
-    match profile {
-        BuildProfile::Release => PROGRAM_NAME.to_owned(),
-        BuildProfile::Dev => {
-            let Some(server_executable) = server_executable else {
-                return "brokkr run --".to_owned();
+impl OperatorCli {
+    fn resolve(profile: BuildProfile, running: std::io::Result<std::path::PathBuf>) -> Self {
+        let profile = profile.marker();
+        let path = running.map(|path| path.with_file_name(PROGRAM_NAME));
+        let Some(name) = path.as_ref().ok().and_then(|path| path.to_str()) else {
+            let reason = match path {
+                Ok(path) => format!("non-UTF-8 path {}", path.display()),
+                Err(error) => error.to_string(),
             };
-            let client_executable = server_executable.with_file_name(PROGRAM_NAME);
-            if is_executable(&client_executable) {
-                shepr_core::shell_quote::quote(&client_executable.to_string_lossy())
-            } else {
-                "brokkr run --".to_owned()
-            }
+            return Self {
+                command: format!("/path/to/{profile}/shepr"),
+                diagnostic: Some(format!(
+                    "Cannot locate the {profile} CLI ({reason}). Substitute its full path."
+                )),
+            };
+        };
+        let command = shepr_core::shell_quote::quote(name);
+        let path = Path::new(name);
+        let diagnostic = std::fs::metadata(path)
+            .and_then(|metadata| {
+                if !metadata.is_file() {
+                    return Err(std::io::Error::other("not a regular file"));
+                }
+                shepr_platform::check_execute_access(path)
+            })
+            .err()
+            .map(|error| format!("Restore the {profile} CLI at {command} first ({error})."));
+        Self { command, diagnostic }
+    }
+
+    fn explain(&self, guidance: String) -> String {
+        match &self.diagnostic {
+            Some(note) => format!("{note} {guidance}"),
+            None => guidance,
         }
     }
 }
 
-fn executable_file(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
-        && shepr_platform::has_execute_access(path)
+/// The shell word naming the CLI beside this executable.
+pub fn operator_entrypoint() -> String {
+    CLI.command.clone()
+}
+
+/// The line a foreground server ends its ready notice with.
+pub fn server_ready_hint() -> String {
+    CLI.explain(format!(
+        "did you mean to open the shepr TUI? run `{}`, which starts the server itself.",
+        CLI.command
+    ))
 }
 
 /// Usage guidance names this build's executable, including dev builds.
 pub fn usage_hint() -> String {
-    format!("run '{} --help' for usage", operator_entrypoint())
+    CLI.explain(format!("run `{} --help` for usage", CLI.command))
 }
 
 /// A TUI launch from one of its own profile's panes is refused.
@@ -192,14 +190,19 @@ pub const LOCAL_RECONNECT_HINT: &str = "the local server is unavailable; start i
 /// selects the entry, or restarts the client, whose startup prompts. The
 /// sidebar clips the line, so the retry comes first.
 pub fn machine_login_hint(entrypoint: &str, ssh: &str) -> String {
-    format!("select to retry, or run {entrypoint} again, or {ssh}")
+    let mut hint = format!("select to retry, or run {entrypoint} again, or {ssh}");
+    if let Some(note) = &CLI.diagnostic {
+        hint.push(' ');
+        hint.push_str(note);
+    }
+    hint
 }
 
 pub fn fleet_login_hint(message: &impl std::fmt::Display) -> String {
-    format!(
+    CLI.explain(format!(
         "needs an SSH login: run `{}` or ssh to it ({message})",
-        operator_entrypoint()
-    )
+        CLI.command
+    ))
 }
 
 pub fn local_startup_notice(error: &impl std::fmt::Display) -> String {
@@ -306,11 +309,11 @@ pub fn no_server_at_override(address: &ServerAddress, runtime_dir: &Path) -> Str
 
 pub fn stop_timeout(timeout: std::time::Duration, socket: &Path) -> String {
     format!(
-        "the server did not stop within {}ms; the socket at {} is still reachable. \
+        "could not confirm shutdown at {} within {}ms. \
          The server may still be finishing shutdown; wait for it to finish and inspect \
          the server log before retrying or forcing it to exit",
-        timeout.as_millis(),
-        socket.display()
+        socket.display(),
+        timeout.as_millis()
     )
 }
 
@@ -485,10 +488,10 @@ pub fn machine_preflight_notice(
         MachinePreflightNotice::AuthenticationFailed(error) => format!(
             "shepr: authentication for machine {label} failed: {error}. The client will not retry it automatically; after fixing SSH access, select its login entry to try again or restart shepr to authenticate again."
         ),
-        MachinePreflightNotice::NoTerminal => format!(
+        MachinePreflightNotice::NoTerminal => CLI.explain(format!(
             "shepr: machine {label} needs authentication, but there is no terminal to prompt on; run `{}` from an interactive terminal.",
-            operator_entrypoint()
-        ),
+            CLI.command
+        )),
         MachinePreflightNotice::AuthenticationRefused(failure) => format!(
             "shepr: machine {label} still refuses the client's connection after ssh authenticated: {failure}. After fixing SSH access, select its login entry to retry; the client will not retry it automatically."
         ),
@@ -717,45 +720,26 @@ mod tests {
     }
 
     #[test]
-    fn operator_entrypoint_matches_the_build_profile() {
-        match BuildProfile::current() {
-            BuildProfile::Release => assert_eq!(operator_entrypoint(), "shepr"),
-            BuildProfile::Dev => {
-                let executable = shepr_platform::launch_executable().expect("test executable path");
-                assert_eq!(
-                    operator_entrypoint(),
-                    shepr_core::shell_quote::quote(&executable.to_string_lossy())
-                );
+    fn every_launcher_names_the_cli_in_its_own_installation() {
+        let dir = shepr_test_support::ScratchDir::new("operator-cli");
+        let client = shepr_test_support::fixture::stand_in(dir.path(), PROGRAM_NAME, &[]);
+        for profile in [BuildProfile::Dev, BuildProfile::Release] {
+            for name in ["shepr", "shepr-gui", "shepr-server"] {
+                let cli = OperatorCli::resolve(profile, Ok(dir.join(name)));
+                assert_eq!(cli.command, shepr_core::shell_quote::quote(&client.to_string_lossy()));
+                assert_eq!(cli.diagnostic, None);
             }
         }
-    }
-
-    #[test]
-    fn a_server_ready_notice_uses_the_sibling_dev_client() {
-        assert_eq!(
-            server_ready_entrypoint_with(
-                BuildProfile::Dev,
-                Some(Path::new("/src/shepr/target/debug/shepr-server")),
-                |_| true,
-            ),
-            "/src/shepr/target/debug/shepr"
-        );
-        assert_eq!(
-            server_ready_entrypoint_with(
-                BuildProfile::Dev,
-                Some(Path::new("/src/shepr/target/debug/shepr-server")),
-                |_| false,
-            ),
-            "brokkr run --"
-        );
-        assert_eq!(
-            server_ready_entrypoint_with(BuildProfile::Dev, None, |_| false),
-            "brokkr run --"
-        );
-        assert_eq!(
-            server_ready_entrypoint_with(BuildProfile::Release, None, |_| false),
-            "shepr"
-        );
+        std::fs::remove_file(&client).expect("remove sibling");
+        let cli = OperatorCli::resolve(BuildProfile::Dev, Ok(dir.join("shepr-gui")));
+        let note = cli.diagnostic.expect("missing CLI");
+        assert!(note.contains("dev") && note.contains(&cli.command));
+        std::fs::create_dir(&client).expect("directory at the CLI path");
+        let cli = OperatorCli::resolve(BuildProfile::Release, Ok(dir.join("shepr-server")));
+        assert!(cli.diagnostic.expect("directory").contains("not a regular file"));
+        let cli = OperatorCli::resolve(BuildProfile::Release, Err(std::io::Error::other("lookup")));
+        assert!(cli.diagnostic.expect("no installation").contains("lookup"));
+        assert_eq!(cli.command, "/path/to/release/shepr");
     }
 
     #[test]
@@ -831,10 +815,10 @@ mod tests {
 
     #[test]
     fn a_missing_server_names_its_socket_and_the_attach_command() {
-        assert_eq!(
-            server_not_running(&runtime_address(), Path::new("/run/user/1/shepr"), "shepr"),
+        let message = server_not_running(&runtime_address(), Path::new("/run/user/1/shepr"), "shepr");
+        assert!(message.ends_with(
             "no shepr server is running at /run/user/1/shepr/shepr.sock; run `shepr` to start or attach it"
-        );
+        ));
     }
 
     #[test]
