@@ -647,7 +647,37 @@ pub struct WindowView<'a> {
     pub error: Option<&'a str>,
 }
 
+impl super::endpoints::ClientShellEndpoint {
+    fn live_target(&self) -> Option<WindowTarget> {
+        if !self.state.usable() {
+            return None;
+        }
+        Some(WindowTarget {
+            endpoint: self.endpoint_id.clone(),
+            boot: self.snapshot()?.boot_id.clone(),
+            generation: self.snapshot_generation()?,
+        })
+    }
+}
+
+pub(in crate::shell) fn live_hosts<'a>(
+    entries: &'a [super::endpoints::ClientShellEndpoint],
+    local: &'a shepr_config::MachineLabel,
+) -> impl Iterator<Item = (&'a str, &'a ClientShellSnapshot, WindowTarget)> {
+    entries.iter().filter_map(move |entry| {
+        let target = entry.live_target()?;
+        let label = entry.endpoint_id.display_label(local);
+        Some((label, entry.snapshot()?, target))
+    })
+}
+
 impl ClientShellState {
+    pub(crate) fn live_hosts(
+        &self,
+    ) -> impl Iterator<Item = (&str, &ClientShellSnapshot, WindowTarget)> {
+        live_hosts(&self.endpoints, &self.config.local_label)
+    }
+
     pub(crate) fn window_endpoints(&self) -> impl Iterator<Item = EndpointView<'_>> {
         self.endpoints.iter().map(|entry| {
             let id = &entry.endpoint_id;
@@ -671,14 +701,7 @@ impl ClientShellState {
                     .host_hues
                     .hue_for(id)
                     .and_then(|hue| self.host_pills.as_ref()?.colors(hue)),
-                target: snapshot
-                    .zip(entry.snapshot_generation())
-                    .filter(|_| entry.state.usable())
-                    .map(|(snapshot, generation)| WindowTarget {
-                        endpoint: id.clone(),
-                        boot: snapshot.boot_id.clone(),
-                        generation,
-                    }),
+                target: entry.live_target(),
             }
         })
     }

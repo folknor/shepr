@@ -3,14 +3,20 @@
 import argparse
 import concurrent.futures
 import re
+import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
 
 tool = Path(__file__).resolve().parents[1] / "web.py"
-base = tool.parents[1] / "target/dev-web"
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(tool.parent))
+import window
+
+base = window.harness_base(web=True)
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--bin")
 engine = parser.add_mutually_exclusive_group()
@@ -37,8 +43,28 @@ def run(*steps):
     return result
 
 
+def shared_target():
+    with tempfile.TemporaryDirectory(dir=base) as directory:
+        shared = Path(directory) / "build"
+        shared.mkdir()
+        for checkout in ("one", "two"):
+            root = Path(directory) / checkout
+            scripts = root / "scripts"
+            scripts.mkdir(parents=True)
+            (root / "target").symlink_to(shared)
+            for script in (tool, tool.with_name("window.py")):
+                shutil.copy(script, scripts)
+            for name in ("web", "window"):
+                local = root / ".local" / ("dev-" + name)
+                stale = local / "w-abcdefgh"
+                stale.mkdir(parents=True)
+                (stale / "lease").touch()
+                subprocess.run([sys.executable, scripts / (name + ".py"), "list"], check=True)
+                assert not stale.exists()
+        assert not list(shared.iterdir())
+
+
 def isolation():
-    base.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory(dir=base) as directory, socket.socket() as host:
         host.bind(("127.0.0.1", 0))
         host.listen()
@@ -148,6 +174,8 @@ def speech():
 
 
 if __name__ == "__main__":
+    base.mkdir(exist_ok=True, parents=True)
+    shared_target()
     isolation()
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
         futures = [pool.submit(test) for test in [idle, controls]]

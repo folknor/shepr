@@ -1,9 +1,10 @@
 use super::state::{ClientShellInput, ClientShellRequest, ClientShellState};
 use shepr_protocol::{
-    ClientKeyCode, ClientKeyKind, ClientMessage, ClientMouseButton, ClientMouseKind,
-    ClientMousePosition, ClientPaneInputEvent as Event, SurfaceRect, WireModifiers,
+    ClientKeyKind, ClientMessage, ClientMouseButton, ClientMouseKind, ClientMousePosition,
+    ClientPaneInputEvent as Event, WireModifiers,
     command::{EndpointCommand, PaneTarget},
 };
+use shepr_surface::restore::RestoreChoice;
 
 impl ClientShellState {
     /// Bind clicks to the card that was painted. No input for that card
@@ -62,43 +63,35 @@ impl ClientShellState {
                 }
                 let target = PaneTarget { pane_id: *pane_id };
                 for event in events {
-                    let command = match event {
+                    let choice = match event {
                         Event::Key {
-                            code: ClientKeyCode::Enter,
+                            code,
                             kind: ClientKeyKind::Press,
-                            modifiers: WireModifiers::NONE,
+                            modifiers,
                             ..
-                        } if pane.focused => EndpointCommand::PaneRestore(target),
-                        Event::Key {
-                            code: ClientKeyCode::Delete,
-                            kind: ClientKeyKind::Press,
-                            modifiers: WireModifiers::CONTROL,
-                            ..
-                        } if pane.focused => EndpointCommand::PaneDiscard(target),
+                        } if pane.focused => RestoreChoice::key(code, *modifiers),
                         Event::Mouse {
                             kind: ClientMouseKind::Down(ClientMouseButton::Left),
                             position: ClientMousePosition::Cell { column, row },
                             modifiers: WireModifiers::NONE,
                             ..
                         } => {
-                            let hit = |rect: SurfaceRect| {
-                                (rect.x..rect.x.saturating_add(rect.width)).contains(column)
-                                    && (rect.y..rect.y.saturating_add(rect.height)).contains(row)
-                            };
-                            if hit(buttons[0]) {
-                                EndpointCommand::PaneRestore(target)
-                            } else if hit(buttons[1]) {
-                                EndpointCommand::PaneDiscard(target)
-                            } else {
+                            let Some(choice) = RestoreChoice::click(buttons, *column, *row) else {
                                 continue;
-                            }
+                            };
+                            Some(choice)
                         }
                         Event::Mouse { .. }
                         | Event::Key {
                             kind: ClientKeyKind::Release,
                             ..
                         } => continue,
-                        _ => {
+                        _ => None,
+                    };
+                    let command = match choice {
+                        Some(RestoreChoice::Resume) => EndpointCommand::PaneRestore(target),
+                        Some(RestoreChoice::Close) => EndpointCommand::PaneDiscard(target),
+                        None => {
                             self.set_endpoint_error(
                                 "Input refused. This pane is waiting for a restore choice.",
                                 self.now,
@@ -125,15 +118,25 @@ mod tests {
         state::ClientShellAction,
         tests::{snapshot, surface},
     };
+    use ratatui::{buffer::Buffer, layout::Rect};
+    use shepr_protocol::{FrameData, SurfaceRect};
+    use shepr_surface::{ratatui_conversion::FrameDataExt as _, restore::RestoreRow};
 
-    fn card() -> ClientShellState {
+    fn card(width: u16, unknown: bool) -> ClientShellState {
         let mut state = ClientShellState::new(ClientShellConfig::from_config(
             &shepr_config::ClientConfig::default(),
         ));
         state.set_snapshot(Box::new(snapshot()));
         let mut frame = surface();
-        frame.panes[0].restore_buttons =
-            Some([SurfaceRect::new(0, 1, 1, 1), SurfaceRect::new(2, 1, 2, 1)]);
+        let area = Rect::new(0, 0, width, 2);
+        let mut buffer = Buffer::empty(area);
+        let buttons = RestoreRow::new(area, unknown);
+        buttons.draw(&mut buffer);
+        frame.frame = FrameData::from_ratatui_buffer_with_hyperlinks(&buffer, None, &[])
+            .expect("card frame");
+        frame.panes[0].rect = SurfaceRect::new(0, 0, width, 2);
+        frame.panes[0].content_rect = frame.panes[0].rect;
+        frame.panes[0].restore_buttons = Some(buttons.hits);
         frame.panes[0].mouse_reporting = true;
         state.receive_pane_surface_from(
             frame,
@@ -149,7 +152,7 @@ mod tests {
 
     #[test]
     fn uncommitted_replacements_cannot_redirect_input() {
-        let mut state = card();
+        let mut state = card(48, false);
         for waiting in [false, true] {
             let mut frame = surface();
             frame.surface_revision = state
@@ -159,7 +162,8 @@ mod tests {
                 .checked_next()
                 .expect("revision");
             if waiting {
-                frame.panes[0].restore_buttons = Some([SurfaceRect::new(0, 1, 1, 1); 2]);
+                frame.panes[0].restore_buttons =
+                    Some(RestoreRow::new(Rect::new(0, 0, 4, 2), true).hits);
             }
             state.receive_pane_surface_from(
                 frame,
@@ -181,20 +185,42 @@ mod tests {
 
     #[test]
     fn only_explicit_choices_become_commands_and_nothing_goes_to_the_pty() {
-        for (bytes, close) in [(b"\r".as_slice(), false), (b"\x1b[3;5~", true)] {
-            let mut state = card();
-            let mut input = state.handle_input_bytes(bytes);
-            state.route_restore_choices(&mut input);
-            assert!(input.requests.is_empty());
-            let [ClientShellAction::Endpoint { request, .. }] = &input.actions[..] else {
-                panic!("expected one choice")
-            };
-            assert_eq!(
-                matches!(request.command, EndpointCommand::PaneDiscard(_)),
-                close
-            );
+        for (width, unknown, resume, close) in [
+            (48, false, "Resume (Enter)", "Close pane (Ctrl+Del)"),
+            (48, true, "New shell (Enter)", "Close pane (Ctrl+Del)"),
+            (18, false, "Resume", "Close"),
+            (18, true, "Shell", "Close"),
+            (11, false, "Enter", "Close"),
+        ] {
+            for (label, key, discard) in [(resume, "\r", false), (close, "\x1b[3;5~", true)] {
+                for click in [false, true] {
+                    let mut state = card(width, unknown);
+                    let frame = &state.pane_surface().expect("card").frame;
+                    let line = &crate::shell::tests::frame_rows(frame)[1];
+                    let column = u16::try_from(line.find(label).expect("painted label"))
+                        .expect("short ASCII row");
+                    let pane = state.pane_hits()[0].content_rect;
+                    let mouse = format!("\x1b[<0;{};{}M", pane.x + column + 1, pane.y + 2);
+                    let bytes = if click {
+                        mouse.as_bytes()
+                    } else {
+                        key.as_bytes()
+                    };
+                    let mut input = state.handle_input_bytes(bytes);
+                    state.route_restore_choices(&mut input);
+                    assert!(input.requests.is_empty());
+                    let [ClientShellAction::Endpoint { request, .. }] = &input.actions[..] else {
+                        panic!("expected one choice for {label}")
+                    };
+                    assert!(matches!(
+                        (&request.command, discard),
+                        (EndpointCommand::PaneRestore(_), false)
+                            | (EndpointCommand::PaneDiscard(_), true)
+                    ));
+                }
+            }
         }
-        let mut state = card();
+        let mut state = card(48, false);
         for bytes in [b"x".as_slice(), b"\x1b[200~hello\r\x1b[201~"] {
             let mut input = state.handle_input_bytes(bytes);
             state.route_restore_choices(&mut input);

@@ -149,8 +149,7 @@ impl MachineProbe {
         let discovered = discover(&mut self.discovery).inspect_err(|error| {
             if self.discovery.has_progress() {
                 tracing::debug!(
-                    %error,
-                    path = %cache.path().display(),
+                    error_kind = ?error.kind(),
                     "SSH discovery stopped; the next attempt resumes it"
                 );
             }
@@ -160,8 +159,7 @@ impl MachineProbe {
         if let Err(error) = cache.store(&discovered) {
             shepr_platform::structured_log!(
                 WARN, event = remote.metadata_save, outcome = Error,
-                %error,
-                path = %cache.path().display(),
+                error_kind = ?error.kind(),
                 "could not cache SSH machine metadata; later connections rediscover the remote shepr"
             );
         }
@@ -361,9 +359,8 @@ impl MachineSshConnector {
             Err(error) => {
                 shepr_platform::structured_log!(
                     WARN, event = remote.ssh_setup, outcome = Retry,
-                    %error,
+                    error_kind = ?error.kind(),
                     machine = %machine.label,
-                    target = %machine.ssh,
                     "machine SSH setup failed transiently; it will be retried"
                 );
             }
@@ -636,7 +633,7 @@ impl MachineSshConnector {
         // hide ssh's diagnostic.
         let stdout = match stdout {
             Some(capture) => capture.finish(PIPE_DRAIN_GRACE).unwrap_or_else(|error| {
-                tracing::debug!(%error, "could not read the server wait's stdout");
+                tracing::debug!(error_kind = ?error.kind(), "could not read the server wait's stdout");
                 Vec::new()
             }),
             None => Vec::new(),
@@ -791,6 +788,40 @@ mod tests {
         EndpointFailure::from_error(error)
             .disposition()
             .needs_attention()
+    }
+
+    #[test]
+    fn debug_logs_omit_ssh_target_paths_and_setup_text() {
+        let env = shepr_test_support::IsolatedEnv::new();
+        env.set("SHEPR_LOG", "debug");
+        let scratch = shepr_test_support::ScratchDir::new("ssh-setup-log");
+        let log = scratch.join("client.log");
+        let logging = shepr_platform::logging::init_file_logging(&log).expect("file logger");
+        assert!(logging.unavailable.is_none());
+
+        let paths = shepr_paths::AppPaths::rooted_at(scratch.socket_root(), Some(&scratch), None)
+            .expect("scratch paths");
+        let machine = MachineConfig {
+            label: MachineLabel::parse("build").expect("label"),
+            ssh: SshTarget::parse("private-user@build.example").expect("target"),
+            palette: shepr_config::DEFAULT_LOCAL_HUE,
+        };
+        MachineSshConnector::prepare_for_launch(&paths, &machine, |_, _| {
+            Err(io::Error::other("PRIVATE_SETUP".repeat(1024)))
+        });
+        let cache = SshMetadataCache::new(&paths, &machine.ssh);
+        cache
+            .store(&executable("/home/private-bin/shepr"))
+            .expect("store");
+
+        let text = std::fs::read_to_string(log).expect("SSH log");
+        assert!(text.contains("remote.ssh_setup"));
+        assert!(text.contains("cached SSH machine metadata"));
+        assert!(!text.contains("private-user"));
+        assert!(!text.contains("private-bin"));
+        assert!(!text.contains("PRIVATE_SETUP"));
+        assert!(!text.contains(&paths.ssh_metadata_directory().display().to_string()));
+        assert!(text.lines().all(|row| row.len() < 512));
     }
 
     #[test]

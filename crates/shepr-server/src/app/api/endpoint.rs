@@ -6,7 +6,7 @@
 
 use crate::app::App;
 use shepr_core::layout::PaneId;
-use shepr_protocol::command::{EndpointError, EndpointReply};
+use shepr_protocol::command::{Done, EndpointError, EndpointReply, Responder};
 use shepr_protocol::{PublicPaneId, WorkspaceId};
 
 /// Which render paths a committed mutation invalidates. A shared change
@@ -163,8 +163,8 @@ impl From<crate::app::actions::PaneZoomOutcome> for EndpointEffects {
 /// A command's answer, the workspace it moves the requesting client to, and
 /// the changes it actually committed.
 #[derive(Debug, PartialEq)]
-pub(crate) struct Handled {
-    pub(crate) reply: EndpointReply,
+pub(crate) struct Handled<T> {
+    pub(crate) reply: T,
     /// The navigation effect: only the requesting client moves, and only to
     /// this workspace. `None` moves nobody.
     pub(crate) navigate: Option<WorkspaceId>,
@@ -197,16 +197,36 @@ impl From<EndpointError> for HandlerError {
     }
 }
 
-pub(crate) type HandlerResult = Result<Handled, HandlerError>;
+pub(crate) type HandlerResult<T = Done> = Result<Handled<T>, HandlerError>;
 
-impl Handled {
+impl Handled<Done> {
     /// An acknowledgement that moves nobody.
     pub(crate) fn done() -> HandlerResult {
-        Self::reply(EndpointReply::Done)
+        Self::reply(Done)
+    }
+
+    /// An acknowledgement that moves nobody, with the effects the handler
+    /// actually committed.
+    pub(crate) fn done_with_effects(effects: EndpointEffects) -> HandlerResult {
+        Self::reply_with_effects(Done, effects)
+    }
+}
+
+impl<T> Handled<T> {
+    /// Erase the payload only after matching the request's responder.
+    pub(super) fn respond(self, responder: Responder<T>) -> Handled<EndpointReply>
+    where
+        T: Into<EndpointReply>,
+    {
+        Handled {
+            reply: responder.respond(self.reply),
+            navigate: self.navigate,
+            effects: self.effects,
+        }
     }
 
     /// `reply`, moving nobody.
-    pub(crate) fn reply(reply: EndpointReply) -> HandlerResult {
+    pub(crate) fn reply(reply: T) -> HandlerResult<T> {
         Ok(Self {
             reply,
             navigate: None,
@@ -214,17 +234,11 @@ impl Handled {
         })
     }
 
-    /// An acknowledgement that moves nobody, with the effects the handler
-    /// actually committed.
-    pub(crate) fn done_with_effects(effects: EndpointEffects) -> HandlerResult {
-        Self::reply_with_effects(EndpointReply::Done, effects)
-    }
-
     /// `reply`, moving nobody, with the effects the handler actually committed.
     pub(crate) fn reply_with_effects(
-        reply: EndpointReply,
+        reply: T,
         effects: EndpointEffects,
-    ) -> HandlerResult {
+    ) -> HandlerResult<T> {
         Ok(Self {
             reply,
             navigate: None,
@@ -233,7 +247,7 @@ impl Handled {
     }
 
     /// `reply`, moving the requester to `workspace_id`.
-    pub(crate) fn navigating(reply: EndpointReply, workspace_id: WorkspaceId) -> HandlerResult {
+    pub(crate) fn navigating(reply: T, workspace_id: WorkspaceId) -> HandlerResult<T> {
         Ok(Self {
             reply,
             navigate: Some(workspace_id),
@@ -244,10 +258,10 @@ impl Handled {
     /// `reply`, moving the requester to `workspace_id`, with the effects the
     /// handler actually committed.
     pub(crate) fn navigating_with_effects(
-        reply: EndpointReply,
+        reply: T,
         workspace_id: WorkspaceId,
         effects: EndpointEffects,
-    ) -> HandlerResult {
+    ) -> HandlerResult<T> {
         Ok(Self {
             reply,
             navigate: Some(workspace_id),
@@ -260,10 +274,10 @@ pub(crate) fn invalid_argument<T>(message: impl Into<String>) -> Result<T, Endpo
     Err(EndpointError::InvalidArgument(message.into()))
 }
 
-pub(crate) fn internal_with_effects(
+pub(crate) fn internal_with_effects<T>(
     message: impl Into<String>,
     effects: EndpointEffects,
-) -> HandlerResult {
+) -> HandlerResult<T> {
     Err(HandlerError {
         error: EndpointError::Internal(message.into()),
         effects,

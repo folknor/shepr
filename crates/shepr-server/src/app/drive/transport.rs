@@ -19,7 +19,7 @@ pub(super) fn open(agent: Agent, session: &str, id: String, pane: String) -> Off
     let target = if agent == Agent::Codex {
         session.to_owned()
     } else {
-        format!("\0shepr-drive-{id}")
+        format!("{}{id}", shepr_integration::DRIVE_ADDRESS)
     };
     tokio::spawn(async move {
         let (stage, result) = if agent == Agent::Codex {

@@ -133,7 +133,7 @@ const MOUSE_SCROLLS: [(MouseEventKind, u8); 4] = [
 // The xterm mouse report control byte: button field, modifier bits, drag
 // (motion) bit and the scroll and extended-button high bits.
 pub const MOUSE_BUTTON_RELEASE: u8 = 3; // limits-exempt: xterm mouse report encoding
-pub const MOUSE_DRAG_OFFSET: u16 = 32; // limits-exempt: xterm mouse report encoding
+pub const MOUSE_DRAG_OFFSET: u16 = MOUSE_DRAG_BIT as u16;
 pub const MOUSE_DRAG_BIT: u8 = 0b0010_0000; // limits-exempt: xterm mouse report encoding
 pub const MOUSE_SCROLL_BASE: u8 = 0b0100_0000; // limits-exempt: xterm mouse report encoding
 pub const MOUSE_BUTTON_FIELD_MASK: u8 = 0b0000_0011; // limits-exempt: xterm mouse report encoding

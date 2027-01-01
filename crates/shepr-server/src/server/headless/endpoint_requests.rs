@@ -69,7 +69,7 @@ impl HeadlessServer {
         }
         let command = match command.into_app_command() {
             Ok(command) => command,
-            Err(EndpointLoopCommand::Interrupt(q)) => {
+            Err(EndpointLoopCommand::Interrupt(q, responder)) => {
                 let result = if surface_active {
                     self.interrupt_agent(client_id, &q)
                 } else {
@@ -81,12 +81,12 @@ impl HeadlessServer {
                     &crate::server::client_commands::response_message(
                         boot_id,
                         request_id,
-                        Ok(EndpointReply::Interrupt(answer)),
+                        Ok(responder.respond(answer)),
                     ),
                 );
                 return;
             }
-            Err(EndpointLoopCommand::Observe(q)) => {
+            Err(EndpointLoopCommand::Observe(q, responder)) => {
                 use shepr_protocol::command::ObserverAction;
                 let id = q.id;
                 let pane_id = q.pane_id;
@@ -106,20 +106,20 @@ impl HeadlessServer {
                     &crate::server::client_commands::response_message(
                         boot_id,
                         request_id,
-                        Ok(EndpointReply::Observed(reply)),
+                        Ok(responder.respond(reply)),
                     ),
                 );
                 return;
             }
-            Err(EndpointLoopCommand::Master(q)) => {
-                self.master_query(client_id, boot_id, request_id, &q);
+            Err(EndpointLoopCommand::Master(q, responder)) => {
+                self.master_query(client_id, boot_id, request_id, &q, responder);
                 return;
             }
-            Err(EndpointLoopCommand::Names(q)) => {
-                self.name_query(client_id, boot_id, request_id, q);
+            Err(EndpointLoopCommand::Names(q, responder)) => {
+                self.name_query(client_id, boot_id, request_id, q, responder);
                 return;
             }
-            Err(EndpointLoopCommand::ClientShellSurfaceSet(params)) => {
+            Err(EndpointLoopCommand::ClientShellSurfaceSet(params, responder)) => {
                 let Some(surface_interest::SurfaceActivation {
                     changed,
                     projection_revision,
@@ -132,10 +132,10 @@ impl HeadlessServer {
                     &crate::server::client_commands::response_message(
                         boot_id,
                         request_id,
-                        Ok(EndpointReply::ClientShellSurfaceSet {
+                        Ok(responder.respond(shepr_protocol::command::SurfaceSetReply {
                             active: params.active,
                             projection_revision,
-                        }),
+                        })),
                     ),
                 );
                 if changed && params.active {

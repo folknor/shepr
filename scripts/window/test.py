@@ -13,7 +13,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 command = Path(__file__).resolve().parents[1] / "window.py"
-base = command.parents[1] / "target/dev-window"
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(command.parent))
+import window
+
+base = window.BASE
 base.mkdir(parents=True, exist_ok=True)
 
 
@@ -22,9 +26,6 @@ def call(*args, **kwargs):
 
 
 def races():
-    sys.path.insert(0, str(command.parent))
-    import window
-
     output = b"".join(os.fsencode(Path("snapshots") / name) + b"\0" for name in window.BINS)
     env = {"RUSTFLAGS": "-Ctarget-cpu=x86-64-v3"}
     failure = subprocess.CalledProcessError(1, "brokkr")
@@ -132,7 +133,6 @@ def names(output):
 
 def scenes():
     import mocks
-    import window
 
     assert window.machines({"panes": []}) == {"speilegg": {"panes": []}}
     rows = [dict(name="one", agy={}), dict(name="two", state="offline"), dict(name="three", state="stopped")]

@@ -7,10 +7,10 @@ use ratatui::{
 };
 use shepr_mux::terminal::TerminalState;
 use shepr_protocol::FrameData;
+use shepr_surface::restore::RestoreRow;
 
 pub(crate) struct RestoreCard {
-    pub(crate) buttons: [Rect; 2],
-    labels: [&'static str; 2],
+    pub(crate) buttons: RestoreRow,
     agent: shepr_agent::Agent,
     unknown: bool,
 }
@@ -20,44 +20,16 @@ impl RestoreCard {
         let resume = terminal.agent_resume();
         let agent = resume.waiting_agent()?;
         let unknown = resume.plan().is_none();
-        let full = [
-            if unknown {
-                " New shell (Enter) "
-            } else {
-                " Resume (Enter) "
-            },
-            " Close pane (Ctrl+Del) ",
-        ];
-        let compact = [if unknown { " Shell " } else { " Resume " }, " Close "];
-        let labels = if fits(full, area.width) {
-            full
-        } else if fits(compact, area.width) {
-            compact
-        } else {
-            ["Enter", "Close"]
-        };
-        let [left, right] = labels.map(|label| u16::try_from(label.len()).unwrap_or_default());
-        let x = area.width.saturating_sub(left + right + 1) / 2;
-        let y = (area.height / 2 + 2).min(area.height.saturating_sub(1));
-        let button = |x: u16, width: u16| {
-            Rect::new(
-                x,
-                y,
-                width.min(area.width.saturating_sub(x)),
-                area.height.min(1),
-            )
-        };
         Some(Self {
             agent,
             unknown,
-            labels,
-            buttons: [button(x, left), button(x + left + 1, right)],
+            buttons: RestoreRow::new(area, unknown),
         })
     }
 
     pub(crate) fn draw(&self, frame: &mut FrameData, area: Rect, terminal: &TerminalState) {
         let mut buf = Buffer::empty(area);
-        let y = self.buttons[0].y;
+        let y = self.buttons.hits.resume.y;
         let heading = if self.unknown {
             format!("{} - session unknown", self.agent.label())
         } else {
@@ -77,23 +49,9 @@ impl RestoreCard {
                     .render(Rect::new(area.x, area.y + row, area.width, 1), &mut buf);
             }
         }
-        for (button, label) in self.buttons.into_iter().zip(self.labels) {
-            if !button.is_empty() {
-                buf.set_stringn(
-                    area.x + button.x,
-                    area.y + button.y,
-                    label,
-                    usize::from(button.width),
-                    Style::default().add_modifier(Modifier::REVERSED),
-                );
-            }
-        }
+        self.buttons.draw(&mut buf);
         super::chrome::overlay_buffer(frame, &buf, area);
     }
-}
-
-fn fits(labels: [&str; 2], width: u16) -> bool {
-    labels[0].len() + labels[1].len() < usize::from(width)
 }
 
 #[cfg(test)]
@@ -108,12 +66,13 @@ mod tests {
             for height in 1..10 {
                 let area = Rect::new(3, 4, width, height);
                 let card = RestoreCard::new(&terminal, area).expect("unknown session");
-                let [a, b] = card.buttons;
-                assert!(!a.intersects(b));
-                for button in card.buttons {
-                    assert!(
-                        button.is_empty() || (button.right() <= width && button.bottom() <= height)
-                    );
+                let hits = card.buttons.hits;
+                assert!(hits.resume.x + hits.resume.width <= hits.close.x);
+                for button in [hits.resume, hits.close] {
+                    if button.width > 0 {
+                        assert!(button.x + button.width <= width);
+                        assert!(button.y + button.height <= height);
+                    }
                 }
             }
         }

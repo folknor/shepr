@@ -123,7 +123,12 @@ sample once. Add `--window PID` to select one of several windows.
   card. DRM requires a single PCI device across the window process's
   DRM descriptors with client IDs. It reports the busiest
   engine class and resident video memory when exposed by the driver.
-  Missing figures show as unavailable or n/a.
+  GPUI does not expose the renderer's PCI address, so neither check
+  proves which physical device drew the window. A failed DRM scan
+  leaves a gap. The next rate spans the gap for matching counters.
+  Missing figures show as unavailable or n/a. The overlay reports
+  missing NVML symbols and oversized process or sample lists even
+  when fallback figures are available.
 - While enabled, one background thread samples about once a second.
   GPUI collects timing events and the overlay can add one draw per second
   to an idle window. The figures include this work. The overlay moves
@@ -420,8 +425,10 @@ you can drag, and leaves the rest to the agents.
 
 `rows` is an array of lines, and each line is an array of tokens. A token
 with nothing to show is left out (an unnamed pane, a workspace outside a Git
-checkout), and a line left with no tokens takes no space. `row_gap` is the
-number of blank lines between entries.
+checkout). Empty lines disappear. If every line disappears, the entry keeps
+one row so you can still select it. An agent shows its state icon and a
+workspace keeps a blank row. `row_gap` is the number of blank lines between
+entries.
 
 A layout may have at most 16 lines, a line at most 16 tokens, and a styled
 token at most 16 rules.
@@ -635,7 +642,7 @@ keys and must not include `prefix+`.
 |---|---|---|
 | `navigate_back` | `esc` | leave navigate mode |
 | `navigate_up` | `up` | move the selection up through the agents, then the workspaces above them |
-| `navigate_down` | `down` | move the selection down the workspaces, then the agents below them; a machine's Connect, Restart or Log in row is a stop in place of its workspaces |
+| `navigate_down` | `down` | move the selection down the workspaces, then the agents below them; a machine's actionable entry (see the machine table below) is a stop in place of its workspaces |
 | `navigate_open` | `enter` | open the selected workspace, focus the selected agent's pane, or choose the selected machine entry |
 
 Navigate keys may reuse keys that actions use, but not each other's keys or
@@ -714,6 +721,12 @@ need you to authenticate are prompted for at startup, one at a time, before
 the TUI takes the terminal; host keys are never accepted automatically. A
 machine that cannot be reached does not stop the client.
 
+For startup login and local restart prompts, run shepr in the foreground
+with stdin and stderr on the same controlling terminal. If shepr cannot
+verify this, it skips the prompts. To approve a local restart, type
+`y` or `yes` and press Enter. An incomplete answer, a line longer than
+64 bytes before Enter or a prompt error leaves the server running.
+
 The window tries without prompting. Choose Log in to open
 a dialog. Check an unfamiliar host key independently before accepting.
 A changed key requires attention outside shepr. After a refusal, retry
@@ -725,14 +738,33 @@ and leaves a machine with no server as it is. While a machine is not
 connected, its row in the sidebar says why at the right, and none of its
 workspaces or agents are listed:
 
-| Entry | What it means |
+| Entry | Action |
 |---|---|
-| Connect | No server runs there. Choosing it starts the machine's server and attaches. Until then the client waits, over its SSH connection, for a server to appear (say, from `shepr` run on that machine) and attaches when one does. |
-| Starting... / Stopping... | The machine's server is starting or stopping. |
-| Restart | The machine's server is another shepr build. Choosing it asks first: restarting ends every pane process on that machine, and the saved layout is restored with fresh shells and a choice for each agent. |
-| Offline | The machine did not answer. The badge before its name shows why; the client keeps trying. |
-| Log in | SSH refused the client. The client does not retry by itself, because repeated refused logins can get your address banned by the machine. Fix access (ssh to the machine yourself to check), then choose the entry to try again, or run `shepr` again to be prompted. |
-| Unavailable | The badge before the name shows what needs repair. If the connection worker stopped unexpectedly, relaunch the client to reconnect to this machine. |
+| Connecting... | None |
+| Connect | Connect |
+| Starting... | None |
+| Stopping... | None |
+| Restart (other build) | Restart |
+| Restarting... | None |
+| Offline | None |
+| Needs SSH login | Retry |
+| Verify host key | Retry |
+| Unavailable | None |
+
+Connect starts a missing server and attaches. Until then the client waits over
+SSH for a server to appear and attaches when one does. Restart asks first.
+Stopping the other build ends every pane process there. The saved layout is
+restored with fresh shells and a choice for each agent.
+
+For Needs SSH login, check access with ssh yourself. Repeated refused logins
+can get your address banned, so the client waits for you to select the entry
+to retry. You can also run `shepr` again to be prompted. For Verify host key,
+check the fingerprint with the operator before trusting the key, update
+known_hosts externally, then select the entry to retry.
+
+Offline means the machine did not answer. The client keeps trying. Check the
+badge before the name for details. For Unavailable, repair the reported cause.
+If the connection worker stopped unexpectedly, relaunch the client.
 
 Closing the client cancels pending steps of Connect and Restart. A command
 already being sent can still take effect. If you close during Restart after

@@ -118,6 +118,23 @@ pub enum ServerStopError {
 }
 
 impl ServerStopError {
+    // Display includes socket and lease paths and the server's own text.
+    fn log_class(&self) -> &'static str {
+        match self {
+            Self::NotRunning { .. } => "not_running",
+            Self::Unreachable { .. } => "unreachable",
+            Self::TimedOut { .. } => "timed_out",
+            Self::RequestBusy { .. } => "request_busy",
+            Self::LeaseHeld { .. } => "lease_held",
+            Self::Io { .. } => "io",
+            Self::Protocol(_) => "protocol",
+            Self::BootMismatch { .. } => "boot_mismatch",
+            Self::OccupantChanged { .. } => "occupant_changed",
+            Self::FinalSaveFailed { .. } => "final_save_failed",
+            Self::FinalSaveUnreported { .. } => "final_save_unreported",
+        }
+    }
+
     /// Whether a conditional stop found a different boot, either when the
     /// request arrived or while the requested boot was shutting down.
     ///
@@ -332,7 +349,7 @@ fn stop_active_server_with_timeout(
     let expected_boot_id = origin.boot();
     let address = paths.server_address();
     let socket_path = address.socket().to_path_buf();
-    shepr_platform::structured_log!(INFO, event = launch.server_stop, outcome = Started, socket = %socket_path.display(), ?origin, expected_boot_id = ?expected_boot_id, "server stop requested");
+    shepr_platform::structured_log!(INFO, event = launch.server_stop, outcome = Started, ?origin, expected_boot_id = ?expected_boot_id, "server stop requested");
     let result = stop_socket_with_timeout(
         &socket_path,
         // An override identifies a socket but says nothing about its data root.
@@ -345,10 +362,10 @@ fn stop_active_server_with_timeout(
     );
     match &result {
         Ok(()) => {
-            shepr_platform::structured_log!(INFO, event = launch.server_stop, outcome = Ok, socket = %socket_path.display(), ?origin, expected_boot_id = ?expected_boot_id, "server stop completed");
+            shepr_platform::structured_log!(INFO, event = launch.server_stop, outcome = Ok, ?origin, expected_boot_id = ?expected_boot_id, "server stop completed");
         }
         Err(error) => {
-            shepr_platform::structured_log!(WARN, event = launch.server_stop, outcome = Error, socket = %socket_path.display(), ?origin, expected_boot_id = ?expected_boot_id, %error, "server stop failed");
+            shepr_platform::structured_log!(WARN, event = launch.server_stop, outcome = Error, ?origin, expected_boot_id = ?expected_boot_id, error = error.log_class(), "server stop failed");
         }
     }
     result

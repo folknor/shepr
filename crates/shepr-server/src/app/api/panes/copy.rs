@@ -23,7 +23,10 @@ impl App {
         }
     }
 
-    pub(crate) fn handle_pane_scroll(&mut self, params: &PaneScrollParams) -> HandlerResult {
+    pub(crate) fn handle_pane_scroll(
+        &mut self,
+        params: &PaneScrollParams,
+    ) -> HandlerResult<PaneInfoReply> {
         let (_, pane_id) = self.endpoint_pane(&params.pane_id)?;
         let Some(runtime) = self.lookup_runtime(pane_id) else {
             return Err(pane_missing(&params.pane_id).into());
@@ -38,7 +41,7 @@ impl App {
             });
         };
         Handled::reply_with_effects(
-            EndpointReply::PaneInfo {
+            PaneInfoReply {
                 pane: Box::new(pane),
             },
             EndpointEffects::pane_viewers(pane_id, scroll_changed),
@@ -67,9 +70,9 @@ impl App {
     pub(crate) fn handle_pane_selection_read(
         &mut self,
         params: PaneSelectionReadParams,
-    ) -> HandlerResult {
+    ) -> HandlerResult<PaneSelectionReply> {
         let text = self.pane_selection_text(&params)?;
-        Handled::reply(EndpointReply::PaneSelection {
+        Handled::reply(PaneSelectionReply {
             pane_id: params.pane_id,
             screen_generation: params.screen_generation,
             text,
@@ -79,7 +82,7 @@ impl App {
     pub(crate) fn handle_pane_copy_motion(
         &mut self,
         params: PaneCopyMotionParams,
-    ) -> HandlerResult {
+    ) -> HandlerResult<PaneCopyMotionReply> {
         let (_, pane_id) = self.endpoint_pane(&params.pane_id)?;
         let Some(runtime) = self.lookup_runtime(pane_id) else {
             return Err(pane_missing(&params.pane_id).into());
@@ -88,7 +91,7 @@ impl App {
             .read()
             .copy_motion(params.screen_generation, params.cursor, params.motion)
             .map_err(EndpointError::CopyRead)?;
-        Handled::reply(EndpointReply::PaneCopyMotion {
+        Handled::reply(PaneCopyMotionReply {
             pane_id: params.pane_id,
             screen_generation: params.screen_generation,
             cursor: target,
@@ -98,7 +101,7 @@ impl App {
     pub(crate) fn handle_pane_copy_search(
         &mut self,
         params: &PaneCopySearchParams,
-    ) -> HandlerResult {
+    ) -> HandlerResult<PaneCopySearchReply> {
         let (_, pane_id) = self.endpoint_pane(&params.pane_id)?;
         let Some(runtime) = self.lookup_runtime(pane_id) else {
             return Err(pane_missing(&params.pane_id).into());
@@ -137,7 +140,7 @@ impl App {
                 end: text_match.end,
             })
             .collect();
-        Handled::reply(EndpointReply::PaneCopySearch {
+        Handled::reply(PaneCopySearchReply {
             pane_id: params.pane_id,
             screen_generation: params.screen_generation,
             search: shepr_protocol::command::PaneCopySearch {

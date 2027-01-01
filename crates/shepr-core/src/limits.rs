@@ -4,6 +4,15 @@
 /// defined unit, not a tunable.
 pub const KIBIBYTE_BYTES: usize = 1024;
 
+/// One pane input payload or initial API line, including hook observations.
+pub const MAX_CLIENT_REQUEST_BYTES: usize = 1024 * KIBIBYTE_BYTES;
+
+/// Leave room for Claude's notification framing around the UTF-8 prompt.
+pub const MAX_DRIVE_PROMPT_BYTES: usize = 4 * KIBIBYTE_BYTES;
+
+/// Claude offers have the same byte width as Codex turn UUIDs.
+pub const DRIVE_OFFER_BYTES: usize = 16;
+
 /// Longest UTF-8 encoding of one Unicode scalar value, in bytes: the stack
 /// buffer `char::encode_utf8` needs. Fixed by the encoding, not a tunable.
 pub const UTF8_MAX_BYTES_PER_CODEPOINT: usize = 4;

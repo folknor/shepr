@@ -65,11 +65,10 @@ mod cli;
 mod preflight;
 mod tui;
 
-fn random_nested_message() -> &'static str {
+fn nested_message(token: u64) -> &'static str {
     // Each process prints one quip, so the variety has to come from outside
     // it: the kernel random source, not a clock sample. Without one, the
     // first quip is as good as any.
-    let token = shepr_platform::unpredictable_token().unwrap_or(0);
     let count = u64::try_from(NESTED_SHEPR_MESSAGES.len()).unwrap_or(u64::MAX);
     let index = usize::try_from(token % count).unwrap_or(0);
     NESTED_SHEPR_MESSAGES[index]
@@ -155,7 +154,7 @@ fn launch_client() -> CliResult<ProcessExit> {
     let paths = shepr_paths::AppPaths::resolve_for_client()
         .map_err(CliError::from)?
         .ok_or_else(|| CliError::Nested {
-            quip: random_nested_message(),
+            quip: nested_message(shepr_platform::unpredictable_token().unwrap_or(0)),
         })?;
     let loaded_config = shepr_config::load_client_validated(&paths).map_err(CliError::Config)?;
     tui::launch(&loaded_config, loaded_config.paths())
@@ -338,6 +337,13 @@ mod tests {
                 .expect("resolve paths")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn nested_message_selection_wraps_and_defaults_to_the_first_quip() {
+        let count = u64::try_from(NESTED_SHEPR_MESSAGES.len()).expect("message count");
+        assert_eq!(nested_message(0), NESTED_SHEPR_MESSAGES[0]);
+        assert_eq!(nested_message(count + 1), NESTED_SHEPR_MESSAGES[1]);
     }
 
     #[test]

@@ -7,7 +7,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::writer::MakeWriter;
@@ -59,6 +60,112 @@ impl FileLoggingConfig {
 /// The caller supplies the complete path from its profile layout.
 pub fn init_file_logging(path: &Path) -> io::Result<FileLoggingOutcome> {
     init_file_logging_with_config(path, FileLoggingConfig::from_environment()?)
+}
+
+/// Install the fallback at file-open time. The ready callback runs on a
+/// detached thread that may never start, after restore and integration work.
+pub fn init_server_file_logging(path: &Path) -> io::Result<FileLoggingOutcome> {
+    let (outcome, fallback) = install_server_logging(path)?;
+    if let Some(lines) = fallback {
+        // A stalled boot log or foreground terminal must never stall the
+        // server loop. As with the ready notice, exit can beat the writer.
+        std::thread::Builder::new()
+            .name("server-log".into())
+            .spawn(move || {
+                for line in lines {
+                    // stderr-relay-ok: relay severe event summaries to the launcher.
+                    if io::stderr().write_all(line.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            })?;
+    }
+    Ok(outcome)
+}
+
+fn install_server_logging(
+    path: &Path,
+) -> io::Result<(FileLoggingOutcome, Option<mpsc::Receiver<String>>)> {
+    use tracing_subscriber::prelude::*;
+
+    let outcome = init_file_logging(path)?;
+    if outcome.unavailable.is_none() {
+        return Ok((outcome, None));
+    }
+    // Charge whole lines before enqueueing. Even if the writer never runs,
+    // all queued text combined fits the one lifetime byte allowance.
+    let (send, lines) = mpsc::channel();
+    tracing_subscriber::registry()
+        .with(ServerFallback {
+            remaining: AtomicUsize::new(super::limits::SERVER_FALLBACK_BYTES),
+            send,
+        })
+        .try_init()
+        .map_err(io::Error::other)?;
+    Ok((outcome, Some(lines)))
+}
+
+/// The launcher can quote stderr to a client. Keep only the structured
+/// operation and outcome and the call site, never messages or error values.
+struct ServerFallback {
+    remaining: AtomicUsize,
+    send: mpsc::Sender<String>,
+}
+
+#[derive(Default)]
+struct EventSummary {
+    event: String,
+    outcome: String,
+}
+
+impl tracing::field::Visit for EventSummary {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        match field.name() {
+            "event" => self.event = value.chars().take(96).collect(),
+            "outcome" => self.outcome = value.chars().take(32).collect(),
+            _ => {}
+        }
+    }
+
+    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ServerFallback {
+    fn enabled(
+        &self,
+        meta: &tracing::Metadata<'_>,
+        _: tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        *meta.level() <= tracing::Level::WARN && meta.target().starts_with("shepr")
+    }
+
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        let mut summary = EventSummary::default();
+        event.record(&mut summary);
+        // The panic hook already has a separate stderr budget, so a warning
+        // flood cannot displace the first panic or vice versa.
+        if summary.event == "server.panic" {
+            return;
+        }
+        let meta = event.metadata();
+        let line = format!(
+            "{} {:.160}:{} event={} outcome={}\n",
+            meta.level(),
+            meta.target(),
+            meta.line().unwrap_or_default(),
+            summary.event,
+            summary.outcome
+        );
+        if self
+            .remaining
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(line.len())
+            })
+            .is_ok()
+        {
+            self.send.send(line).ok();
+        }
+    }
 }
 
 /// Installs the file logger with a filter already validated for this process.
@@ -518,6 +625,54 @@ mod tests {
         let mut state = writer.state.lock().expect("test lock");
         if let Some(current) = state.current_file.as_mut() {
             current.writes_since_path_check = PATH_RECHECK_AFTER_WRITES;
+        }
+    }
+
+    #[test]
+    fn failed_server_log_keeps_only_bounded_severe_summaries() {
+        let output = shepr_test_support::command_in_scratch(
+            crate::launch_executable().expect("test executable"),
+            "server-fallback",
+        )
+        .args([
+            "--exact",
+            "logging::tests::fallback_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output()
+        .expect("run fallback child");
+        assert!(output.status.success());
+        assert!(output.stderr.len() <= crate::limits::SERVER_FALLBACK_BYTES);
+        let text = String::from_utf8(output.stderr).expect("diagnostics");
+        assert!(text.contains("event=logging.install outcome=error"));
+        assert!(text.contains("event=server.run outcome=error"));
+        assert!(!text.contains("private"));
+        assert!(!text.contains("server.panic"));
+        assert!(!text.contains("INFO"));
+    }
+
+    #[test]
+    #[ignore = "installs a global subscriber in a child"]
+    fn fallback_child() {
+        let _env = shepr_test_support::IsolatedEnv::new();
+        let dir = shepr_test_support::ScratchDir::new("server-log-is-directory");
+        let path = dir.join("server.log");
+        fs::create_dir(&path).expect("a directory cannot be opened for append");
+        let (outcome, lines) = install_server_logging(&path).expect("degraded startup");
+        assert!(outcome.unavailable.is_some());
+        let lines = lines.expect("fallback");
+        tracing::info!("private");
+        crate::structured_log!(ERROR, event = server.run, outcome = Error, "private");
+        for _ in 0..2048 {
+            crate::structured_log!(ERROR, event = server.panic, outcome = Panicked, "private");
+            crate::structured_log!(
+                WARN, event = logging.install, outcome = Error,
+                error = "private", "private"
+            );
+        }
+        for line in lines.try_iter() {
+            io::stderr().write_all(line.as_bytes()).expect("diagnostic");
         }
     }
 

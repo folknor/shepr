@@ -721,7 +721,7 @@ mod tests {
             ]
         );
         let stops = hook_commands(&parsed["hooks"]["Stop"]);
-        let drive = hook_commands(&crate::claude_drive_hook("release"));
+        let drive = hook_commands(&crate::claude_drive_hook(shepr_paths::BuildProfile::Release));
         assert_eq!(stops, [user_stop.to_owned(), drive[0].clone()]);
         assert_eq!(
             install_for_test(&updated, settings()).expect("repeat"),
@@ -904,7 +904,7 @@ mod tests {
             super::super::HOOK_TIMEOUT.as_secs(),
         )
         .expect("test precondition");
-        let stop = crate::claude_drive_hook("release");
+        let stop = crate::claude_drive_hook(shepr_paths::BuildProfile::Release);
         let cases = [
             (
                 "{\"zeta\":{\"escaped\":\"\\u0061\",\"n\":1e+02},\"alpha\":1}\r\n",
@@ -1005,7 +1005,7 @@ mod tests {
         let command = serde_json::to_string(&hook_command(Target::Claude, Some("session")))
             .expect("test precondition");
         let timeout = super::super::HOOK_TIMEOUT.as_secs();
-        let stop = crate::claude_drive_hook("release");
+        let stop = crate::claude_drive_hook(shepr_paths::BuildProfile::Release);
         let input = format!(
             "{{\"statusLine\":false,\"hooks\":{{\"Stop\":{stop},\"SessionStart\":[{{\"hooks\":[{{\"timeout\":{timeout},\"command\":{command},\"type\":\"command\"}}],\"matcher\":\"{matcher}\"}}]}},\"escaped\":\"\\u0061\"}}  \r\n\r\n"
         );
@@ -1022,7 +1022,7 @@ mod tests {
         let command = serde_json::to_string(&hook_command(Target::Claude, Some("session")))
             .expect("test precondition");
         let timeout = super::super::HOOK_TIMEOUT.as_secs();
-        let stop = crate::claude_drive_hook("release");
+        let stop = crate::claude_drive_hook(shepr_paths::BuildProfile::Release);
         let input = format!(
             "{{\"statusLine\":false,\"hooks\":{{\"Stop\":{stop},\"SessionStart\":[{{\"matcher\":\"{matcher}\",\"hooks\":[{{\"type\":\"command\",\"command\":{command},\"timeout\":{timeout},\"disabled\":true}}]}}]}}}}"
         );

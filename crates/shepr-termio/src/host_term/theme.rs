@@ -1,7 +1,7 @@
+use shepr_term::ColorQueryTarget;
 use shepr_term::host::{DefaultColorKind, RgbColor};
-use shepr_term::seq::parse_rgb_color;
+use shepr_term::seq::{ColorQuerySequence, ReplyForm, color_response_parts, parse_rgb_color};
 
-pub const HOST_COLOR_QUERY_SEQUENCE: &str = shepr_term::seq::HOST_COLOR_QUERY_SEQUENCE;
 pub const HOST_COLOR_SCHEME_QUERY_SEQUENCE: &str = shepr_term::seq::COLOR_SCHEME_QUERY;
 pub const HOST_COLOR_SCHEME_REPORT_ENABLE_SEQUENCE: shepr_term::seq::DecModeSequence =
     shepr_term::seq::HOST_COLOR_SCHEME_REPORT_ENABLE_SEQUENCE;
@@ -11,43 +11,31 @@ pub const HOST_COLOR_SCHEME_REPORT_DISABLE_SEQUENCE: shepr_term::seq::DecModeSeq
 pub fn host_terminal_theme_query_sequence() -> String {
     use std::fmt::Write as _;
 
-    let mut sequence = String::from(HOST_COLOR_QUERY_SEQUENCE);
-    for index in 0..=u8::MAX {
+    let mut sequence = String::new();
+    let defaults = [ColorQueryTarget::Foreground, ColorQueryTarget::Background];
+    let palette = (0..=u8::MAX).map(ColorQueryTarget::Palette);
+    for target in defaults.into_iter().chain(palette) {
         // fmt::Write for String never returns an error.
-        write!(
-            sequence,
-            "{}",
-            shepr_term::seq::ColorQuerySequence(
-                shepr_term::ColorQueryTarget::Palette(index),
-                shepr_term::seq::ReplyForm::St
-            )
-        )
-        .ok();
+        write!(sequence, "{}", ColorQuerySequence(target, ReplyForm::St)).ok();
     }
     sequence
 }
 
 pub fn parse_default_color_response(sequence: &str) -> Option<(DefaultColorKind, RgbColor)> {
-    let body = sequence.strip_prefix("\x1b]")?;
-    let body = body
-        .strip_suffix("\x1b\\")
-        .or_else(|| body.strip_suffix('\u{7}'))?;
-    let (command, value) = body.split_once(';')?;
-    let kind = match command {
-        "10" => DefaultColorKind::Foreground,
-        "11" => DefaultColorKind::Background,
+    let (target, value) = color_response_parts(sequence)?;
+    let kind = match target {
+        ColorQueryTarget::Foreground => DefaultColorKind::Foreground,
+        ColorQueryTarget::Background => DefaultColorKind::Background,
         _ => return None,
     };
     Some((kind, parse_rgb_color(value)?))
 }
 
 pub fn parse_palette_color_response(sequence: &str) -> Option<(u8, RgbColor)> {
-    let body = sequence.strip_prefix("\x1b]4;")?;
-    let body = body
-        .strip_suffix("\x1b\\")
-        .or_else(|| body.strip_suffix('\u{7}'))?;
-    let (index, value) = body.split_once(';')?;
-    Some((index.parse().ok()?, parse_rgb_color(value)?))
+    let (ColorQueryTarget::Palette(index), value) = color_response_parts(sequence)? else {
+        return None;
+    };
+    Some((index, parse_rgb_color(value)?))
 }
 
 #[cfg(test)]
@@ -103,7 +91,7 @@ mod tests {
         );
 
         let query = host_terminal_theme_query_sequence();
-        assert!(query.starts_with(HOST_COLOR_QUERY_SEQUENCE));
+        assert!(query.starts_with("\x1b]10;?\x1b\\\x1b]11;?\x1b\\"));
         assert!(query.contains("\x1b]4;0;?\x1b\\"));
         assert!(query.ends_with("\x1b]4;255;?\x1b\\"));
         assert_eq!(query.matches("\x1b]4;").count(), PALETTE_COLOR_COUNT);

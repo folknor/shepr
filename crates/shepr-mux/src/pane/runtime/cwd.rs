@@ -12,22 +12,19 @@ pub(super) struct PaneCwdState {
 }
 
 impl PaneCwdState {
-    pub(super) fn reported_cwd(&self) -> Option<std::path::PathBuf> {
+    pub(super) fn reported_cwd(&self) -> Option<AbsolutePath> {
         shepr_core::locks::lock_auxiliary(&self.reported)
             .as_ref()
-            .map(|reported| reported.path.clone())
+            .map(|reported| reported.logical.clone())
     }
 
-    pub(super) fn remembered_cwd(&self) -> Option<std::path::PathBuf> {
+    pub(super) fn remembered_cwd(&self) -> Option<AbsolutePath> {
         let reported = shepr_core::locks::lock_auxiliary(&self.reported);
         let remembered = shepr_core::locks::lock_auxiliary(&self.remembered);
         remembered_cwd_for_save(reported.clone(), remembered.clone())
     }
 
-    pub(super) fn resolve(
-        &self,
-        shell_cwd: Option<std::path::PathBuf>,
-    ) -> Option<std::path::PathBuf> {
+    pub(super) fn resolve(&self, shell_cwd: Option<AbsolutePath>) -> Option<AbsolutePath> {
         ReportedCwd::resolve(
             shepr_core::locks::lock_auxiliary(&self.reported).as_ref(),
             shell_cwd,
@@ -47,7 +44,7 @@ impl PaneCwdProbe {
     /// against OSC 7 exactly as it is for a live pane, then remembered. If the
     /// child is gone or its cwd cannot be used, retain the saved observation
     /// rather than replacing it with an unavailable process path.
-    pub fn read(&self) -> Option<std::path::PathBuf> {
+    pub fn read(&self) -> Option<AbsolutePath> {
         let Some(shell_cwd) = self
             .child_liveness
             .observe(super::process_probe::usable_process_cwd)
@@ -56,15 +53,15 @@ impl PaneCwdProbe {
             return self.remembered_cwd();
         };
         let reported = shepr_core::locks::lock_auxiliary(&self.cwd.reported).clone();
-        let cwd = ReportedCwd::resolve(reported.as_ref(), Some(shell_cwd.into_path_buf()))?;
+        let shell_cwd = shell_cwd.into_absolute();
         *shepr_core::locks::lock_auxiliary(&self.cwd.remembered) = Some(PersistedCwd {
-            path: cwd.clone(),
-            report_generation: reported.map(|reported| reported.generation),
+            shell_cwd: shell_cwd.clone(),
+            report_generation: reported.as_ref().map(|reported| reported.generation),
         });
-        Some(cwd)
+        ReportedCwd::resolve(reported.as_ref(), Some(shell_cwd))
     }
 
-    pub(super) fn remembered_cwd(&self) -> Option<std::path::PathBuf> {
+    pub(super) fn remembered_cwd(&self) -> Option<AbsolutePath> {
         self.cwd.remembered_cwd()
     }
 }
@@ -80,17 +77,19 @@ impl PaneCwdProbe {
 /// is newer than the report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ReportedCwd {
-    pub(super) path: std::path::PathBuf,
-    pub(super) shell_cwd_at_report: Option<std::path::PathBuf>,
+    pub(super) logical: AbsolutePath,
+    pub(super) shell_cwd_at_report: Option<AbsolutePath>,
     pub(super) generation: u64,
 }
 
-/// A save's last cwd observation and the OSC 7 report current when it read
+/// Keep the shell sample here even if a logical path won. Fallback compares
+/// this sample with the one at report time, just like a live probe.
+/// A save records the generation of the OSC 7 report current when it read
 /// /proc. The generation lets a report that arrived later replace this older
 /// fallback even when the next /proc read is unavailable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PersistedCwd {
-    pub(super) path: std::path::PathBuf,
+    pub(super) shell_cwd: AbsolutePath,
     pub(super) report_generation: Option<u64>,
 }
 
@@ -99,16 +98,16 @@ impl ReportedCwd {
     /// shell has not moved since it arrived, otherwise the shell's own cwd.
     pub(super) fn resolve(
         reported: Option<&Self>,
-        shell_cwd: Option<std::path::PathBuf>,
-    ) -> Option<std::path::PathBuf> {
+        shell_cwd: Option<AbsolutePath>,
+    ) -> Option<AbsolutePath> {
         match (shell_cwd, reported) {
             (Some(shell_cwd), Some(reported))
                 if reported.shell_cwd_at_report.as_ref() == Some(&shell_cwd) =>
             {
-                Some(reported.path.clone())
+                Some(reported.logical.clone())
             }
             (Some(shell_cwd), _) => Some(shell_cwd),
-            (None, reported) => reported.map(|reported| reported.path.clone()),
+            (None, reported) => reported.map(|reported| reported.logical.clone()),
         }
     }
 }
@@ -116,20 +115,20 @@ impl ReportedCwd {
 pub(super) fn remembered_cwd_for_save(
     reported: Option<ReportedCwd>,
     persisted: Option<PersistedCwd>,
-) -> Option<std::path::PathBuf> {
+) -> Option<AbsolutePath> {
     match (reported, persisted) {
         (Some(reported), Some(persisted)) => {
             let report_is_newer = persisted
                 .report_generation
                 .is_none_or(|generation| reported.generation > generation);
             if report_is_newer {
-                Some(reported.path)
+                Some(reported.logical)
             } else {
-                ReportedCwd::resolve(Some(&reported), Some(persisted.path))
+                ReportedCwd::resolve(Some(&reported), Some(persisted.shell_cwd))
             }
         }
-        (Some(reported), None) => Some(reported.path),
-        (None, Some(persisted)) => Some(persisted.path),
+        (Some(reported), None) => Some(reported.logical),
+        (None, Some(persisted)) => Some(persisted.shell_cwd),
         (None, None) => None,
     }
 }
@@ -137,9 +136,9 @@ pub(super) fn remembered_cwd_for_save(
 pub(super) fn follow_cwd_from_groups(
     shell_group: Option<shepr_platform::Pgid>,
     foreground_pgid: Option<shepr_platform::Pgid>,
-    pane_cwd: impl FnOnce() -> Option<std::path::PathBuf>,
-    foreground_group_cwd: impl FnOnce(shepr_platform::Pgid) -> Option<std::path::PathBuf>,
-) -> Option<std::path::PathBuf> {
+    pane_cwd: impl FnOnce() -> Option<AbsolutePath>,
+    foreground_group_cwd: impl FnOnce(shepr_platform::Pgid) -> Option<AbsolutePath>,
+) -> Option<AbsolutePath> {
     match (shell_group, foreground_pgid) {
         (Some(shell_group), Some(foreground_pgid)) if shell_group != foreground_pgid => {
             foreground_group_cwd(foreground_pgid).or_else(pane_cwd)
@@ -150,7 +149,7 @@ pub(super) fn follow_cwd_from_groups(
 
 struct CwdObservation {
     path: std::path::PathBuf,
-    shell: Option<std::path::PathBuf>,
+    shell: Option<AbsolutePath>,
 }
 
 /// One validation in flight and one replaceable successor. Ticket order
@@ -224,18 +223,18 @@ impl PaneCwdState {
         &self,
         pane_id: PaneId,
         cwd: UsableCwd,
-        shell_cwd_at_report: Option<std::path::PathBuf>,
+        shell_cwd_at_report: Option<AbsolutePath>,
         events: &crate::events::EventSender,
     ) {
         let mut reported = shepr_core::locks::lock_auxiliary(&self.reported);
         let repeated = reported
             .as_ref()
-            .is_some_and(|last| last.path == cwd.as_path());
+            .is_some_and(|last| &last.logical == cwd.as_absolute());
         let generation = reported
             .as_ref()
             .map_or(0, |last| last.generation.saturating_add(1));
         *reported = Some(ReportedCwd {
-            path: cwd.as_path().to_path_buf(),
+            logical: cwd.as_absolute().clone(),
             shell_cwd_at_report,
             generation,
         });
@@ -264,9 +263,9 @@ impl PaneRuntime {
     ///
     /// The latest OSC 7 report wins while the shell's /proc cwd is unchanged
     /// since that report arrived; once the shell has moved without reporting,
-    /// its /proc cwd wins. One /proc readlink per call and no stat
-    /// (`readlink_process_cwd`): this runs on the event loop.
-    pub fn cwd(&self) -> Option<std::path::PathBuf> {
+    /// its /proc cwd wins. See `readlink_process_cwd` for the platform
+    /// exception when the kernel's deleted suffix is ambiguous.
+    pub fn cwd(&self) -> Option<AbsolutePath> {
         let shell_cwd = self.child_liveness.observe(readlink_process_cwd).flatten();
         self.cwd.resolve(shell_cwd)
     }
@@ -274,14 +273,14 @@ impl PaneRuntime {
     /// The cwd a save can use without a /proc read, using the same OSC 7
     /// arbitration as [`Self::cwd`]. A save's capture takes this on the event
     /// loop and lets [`PaneCwdProbe::read`] refresh it where the save runs.
-    pub fn remembered_cwd(&self) -> Option<std::path::PathBuf> {
+    pub fn remembered_cwd(&self) -> Option<AbsolutePath> {
         self.cwd.remembered_cwd()
     }
 
     /// The last accepted OSC 7 cwd, excluding cwd observations made by saves.
     /// Launch settlement uses this to preserve shell reports without letting
     /// a save that raced the child's initial chdir block the launch cwd seed.
-    pub fn reported_cwd(&self) -> Option<std::path::PathBuf> {
+    pub fn reported_cwd(&self) -> Option<AbsolutePath> {
         self.cwd.reported_cwd()
     }
 
@@ -305,7 +304,7 @@ impl PaneRuntime {
     /// with `a` gone) and the pid was reused within the same instant, the
     /// cwd of an unrelated process is inherited. Pinning the leader would not
     /// prove it still leads the group, so the window is left open.
-    pub fn follow_cwd(&self) -> Option<std::path::PathBuf> {
+    pub fn follow_cwd(&self) -> Option<AbsolutePath> {
         if self.child_liveness.live_process_id().is_none() {
             return self.cwd.resolve(None);
         }
@@ -327,7 +326,7 @@ impl PaneRuntime {
     }
 
     /// Get the current working directory of the process group controlling the pane PTY.
-    pub fn foreground_cwd(&self) -> Option<std::path::PathBuf> {
+    pub fn foreground_cwd(&self) -> Option<AbsolutePath> {
         self.child_liveness
             .observe(|pid| {
                 let foreground_pgid = shepr_platform::foreground_process_group_id(pid);
@@ -353,7 +352,7 @@ mod tests {
         let mut queue = CwdValidation::default();
         let report = |index| CwdObservation {
             path: format!("/report/{index}").into(),
-            shell: Some(format!("/shell/{index}").into()),
+            shell: Some(AbsolutePath::new(format!("/shell/{index}")).expect("absolute")),
         };
         let blocked = queue.submit(report(0)).expect("first worker");
         for index in 1..=100 {

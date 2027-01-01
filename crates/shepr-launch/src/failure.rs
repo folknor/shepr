@@ -287,6 +287,8 @@ impl EndpointFailure {
         self.restart_boot
     }
 
+    /// Log this fixed vocabulary. Display and Debug of the whole failure
+    /// can include private paths and command output meant for the operator.
     pub fn cause(&self) -> FailureCause {
         self.cause
     }

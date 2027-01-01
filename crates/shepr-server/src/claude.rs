@@ -9,7 +9,7 @@ use std::time::Instant;
 use shepr_core::absolute_path::AbsolutePath;
 use shepr_core::env::{ConfigRoot, EnvVar, read_os, read_path};
 use shepr_platform::supervised::{
-    ChildBudget, ChildEnd, ChildStream, Overflow, PreparedChild, StreamSpec, SupervisedRun,
+    ChildBudget, ChildEnd, Overflow, PreparedChild, StreamSpec, Streams, SupervisedRun,
     run_supervised,
 };
 use shepr_usage::{ClaudeLogin, SavedLogin};
@@ -84,13 +84,11 @@ fn helper(command: String, home: PathBuf, deadline: Instant) -> ClaudeLogin {
     static BUDGET: ChildBudget = ChildBudget::new("claude-login", 1);
     let run = SupervisedRun {
         budget: &BUDGET,
-        extra_pipes: 0,
         deadline,
-        streams: vec![StreamSpec {
-            stream: ChildStream::Stdout,
+        streams: Streams::stdout(StreamSpec {
             cap: CLAUDE_TOKEN_BYTES,
             overflow: Overflow::Terminate,
-        }],
+        }),
     };
     let report = run_supervised(run, move |_| {
         // host-program-ok: hrafnar runs the configured command through this shell.
@@ -102,12 +100,9 @@ fn helper(command: String, home: PathBuf, deadline: Instant) -> ClaudeLogin {
         }
     });
     if matches!(report.end, ChildEnd::Exited(status) if status.success())
-        && let Some(output) = report.streams.first()
-        && output.eof
-        && !output.overflowed
-        && output.error.is_none()
+        && let Some(output) = report.streams.complete_stdout()
     {
-        let token = output.bytes.trim_ascii();
+        let token = output.trim_ascii();
         if token.len() >= CLAUDE_TOKEN_MIN && token.iter().all(u8::is_ascii_graphic) {
             return ClaudeLogin::Token(token.to_vec());
         }

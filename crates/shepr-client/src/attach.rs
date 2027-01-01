@@ -47,7 +47,7 @@ impl Prepared {
     ) -> Result<(Self, T), ClientRunError> {
         let address = paths.server_address();
         crate::logging::startup();
-        shepr_platform::structured_log!(INFO, event = endpoint.connection, outcome = Started, path = %address.socket().display(), "connecting to server");
+        shepr_platform::structured_log!(INFO, event = endpoint.connection, outcome = Started, endpoint = "local", "connecting to server");
 
         let machines: Vec<_> = connectors
             .iter()
@@ -89,13 +89,13 @@ impl Prepared {
                 Err(failure) if reconnect_local => {
                     match &failure {
                         AttachFailure::Connection(error) => {
-                            shepr_platform::structured_log!(WARN, event = client.local_probe, outcome = Unavailable, %error, "the local server is unavailable; keeping configured machines available");
+                            shepr_platform::structured_log!(WARN, event = client.local_probe, outcome = Unavailable, error_kind = ?error.kind(), "the local server is unavailable; keeping configured machines available");
                         }
                         AttachFailure::Handshake(error) => {
-                            shepr_platform::structured_log!(WARN, event = client.local_handshake, outcome = Error, %error, "the local server handshake failed; keeping configured machines available");
+                            shepr_platform::structured_log!(WARN, event = client.local_handshake, outcome = Error, error_kind = ?error.kind(), "the local server handshake failed; keeping configured machines available");
                         }
                         AttachFailure::Setup(error) => {
-                            shepr_platform::structured_log!(WARN, event = client.local_transport, outcome = Error, %error, "the local server transport setup failed; keeping configured machines available");
+                            shepr_platform::structured_log!(WARN, event = client.local_transport, outcome = Error, error_kind = ?error.kind(), "the local server transport setup failed; keeping configured machines available");
                         }
                     }
                     // The Local endpoint's first status comes from this real
@@ -233,7 +233,7 @@ impl Prepared {
         match &local_launch_state {
             LocalLaunchState::Failed(failure) => {
                 if failure.disposition().needs_attention() {
-                    shepr_platform::structured_log!(WARN, event = endpoint.attempt, outcome = NeedsAttention, endpoint = "local", error = %failure, "endpoint needs attention");
+                    shepr_platform::structured_log!(WARN, event = endpoint.attempt, outcome = NeedsAttention, endpoint = "local", generation = %local_generation, error = ?failure.cause(), "endpoint needs attention");
                 }
                 state.present_notice(&shell::EndpointNotice::new(
                     endpoint::ClientEndpointId::Local,

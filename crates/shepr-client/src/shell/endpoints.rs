@@ -1317,6 +1317,33 @@ mod tests {
         assert!(state.usable());
     }
 
+    #[test]
+    fn documented_machine_actions_match_the_entries() {
+        use MachineState::*;
+        let docs = include_str!("../../../../docs/config.md");
+        for state in [
+            Connecting,
+            NotRunning,
+            Starting,
+            Stopping,
+            Foreign(shepr_launch::RestartBoot::fixture()),
+            Restarting,
+            Offline,
+            NeedsLogin,
+            HostKey,
+            Unavailable,
+        ] {
+            let action = match state.action() {
+                Some(MachineAction::Connect) => "Connect",
+                Some(MachineAction::Restart(_)) => "Restart",
+                Some(MachineAction::Retry) => "Retry",
+                None => "None",
+            };
+            let row = format!("| {} | {action} |", state.label());
+            assert!(docs.lines().any(|line| line == row), "{row}");
+        }
+    }
+
     /// Each state a probe of a machine can find maps to its own entry: what it says, and
     /// whether activating it connects or restarts.
     #[test]
@@ -1350,7 +1377,7 @@ mod tests {
             (
                 EndpointFailure::different_build("the server is another build")
                     .with_restart_boot(&"17-23".parse().expect("boot")),
-                MachineState::DifferentBuild,
+                MachineState::Foreign(shepr_launch::RestartBoot::fixture()),
                 "Restart (other build)",
                 Some(MachineAction::Restart(shepr_launch::RestartBoot::fixture())),
             ),

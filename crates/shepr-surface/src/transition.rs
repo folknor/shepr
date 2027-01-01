@@ -167,7 +167,7 @@ fn valid_hits(pane: &PaneSurfacePane) -> bool {
             && track.height == content.height
             && content.x.checked_add(content.width) == Some(track.x)
     }) && pane.restore_buttons.is_none_or(|buttons| {
-        buttons
+        [buttons.resume, buttons.close]
             .into_iter()
             .all(|button| button.width == 0 || button.height == 0 || contains(local, button))
     })

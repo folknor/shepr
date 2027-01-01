@@ -129,13 +129,7 @@ impl PaneRuntime {
         let payload = if bracketed {
             // Clipboard controls must not change how a child interprets the
             // bracketed wrapper. Preserve ordinary pasted whitespace only.
-            let safe: String = text
-                .replace("\x1b[201~", "")
-                .replace("\x1b[200~", "")
-                .chars()
-                .filter(|ch| !ch.is_control() || matches!(*ch, '\t' | '\r' | '\n'))
-                .collect();
-            format!("\x1b[200~{safe}\x1b[201~")
+            shepr_term::seq::bracketed_paste(&text)
         } else {
             text
         };

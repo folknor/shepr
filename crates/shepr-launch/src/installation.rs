@@ -205,7 +205,7 @@ fn read_server_version_line(server: &Path, timeout: Duration) -> io::Result<Stri
             if let Ok(mut child) = receive.recv()
                 && let Err(error) = child.wait()
             {
-                shepr_platform::structured_log!(WARN, event = launch.probe_reap, outcome = Error, %error, "could not reap server version probe");
+                shepr_platform::structured_log!(WARN, event = launch.probe_reap, outcome = Error, error_kind = ?error.kind(), "could not reap server version probe");
             }
         })?;
     let mut command = shepr_platform::child_command(server, Path::new("/"));
@@ -231,7 +231,7 @@ fn read_server_version_line(server: &Path, timeout: Duration) -> io::Result<Stri
     if result.is_err() {
         // Child::kill leaves a child already reaped by try_wait alone.
         if let Err(error) = child.kill() {
-            shepr_platform::structured_log!(WARN, event = launch.probe_kill, outcome = Error, %error, server = %server.display(), "could not kill server version probe");
+            shepr_platform::structured_log!(WARN, event = launch.probe_kill, outcome = Error, error_kind = ?error.kind(), "could not kill server version probe");
         }
         send.send(child).ok();
     }
@@ -242,7 +242,7 @@ fn read_server_version_line(server: &Path, timeout: Duration) -> io::Result<Stri
 mod tests {
     use super::*;
     use shepr_test_support::ScratchDir;
-    use shepr_test_support::fixture::{self, Held, Step};
+    use shepr_test_support::fixture::{self, Step};
     use std::cell::Cell;
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -308,24 +308,25 @@ mod tests {
 
     #[test]
     fn an_inherited_version_writer_does_not_delay_the_answer() {
-        let dir = ScratchDir::new("version-open-pipe");
-        let server = fixture::stand_in(
-            dir.path(),
-            SERVER_BINARY_NAME,
-            &[
-                Step::Print("version\n".into()),
-                Step::Spawn {
-                    argv0: "version-helper".into(),
-                    sleep: Duration::from_secs(3),
-                    held: Held::All,
-                },
-                Step::Exit(0),
-            ],
-        );
+        // Keep the writer in the command itself. This gives the reader the
+        // same open pipe after exit without orphaning a sleeping grandchild.
+        let (reader, writer) = std::io::pipe().expect("version pipe");
+        let mut command = fixture::command(&[Step::Print("version\n".into())]);
+        command.stdout(writer).stderr(Stdio::piped());
+        let mut child = command.spawn().expect("spawn sibling");
+        child.stdout = Some(std::os::fd::OwnedFd::from(reader).into());
+        assert!(child.wait().expect("reap sibling").success());
         let start = Instant::now();
-        let line = read_server_version_line(&server, Duration::from_secs(1)).expect("version");
+        let line = version_output(
+            &mut child,
+            start + Duration::from_secs(1),
+            Path::new(SERVER_BINARY_NAME),
+            || start,
+            |_| panic!("the sibling already exited"),
+        )
+        .expect("version");
         assert_eq!(line, "version");
-        assert!(start.elapsed() < Duration::from_secs(2));
+        drop(command);
     }
 
     #[test]

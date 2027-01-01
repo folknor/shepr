@@ -60,7 +60,7 @@ impl ClientShellState {
 
         // The chat counts reviewed rows and wraps its draft in its own coordinates.
         let mut local = Buffer::empty(Rect::new(0, 0, area.width, area.height));
-        let (painted, cursor) = chat.draw(&mut local, &self.palette);
+        let (painted, cursor) = chat.draw(&mut local, &self.palette, self.master_status());
         let mut buffer = Buffer::empty(screen);
         let (sidebar, link) = if beside {
             self.draw_sidebar_beside_master(&mut buffer, layout.sidebar)
@@ -147,8 +147,11 @@ impl Chat {
         })
     }
 
-    fn status(&self, p: &Palette) -> (&'static str, ratatui::style::Color) {
-        if self.target.is_none() {
+    fn status(&self, p: &Palette, route: MasterStatus) -> (&'static str, ratatui::style::Color) {
+        if route == MasterStatus::Unconfigured {
+            return ("Unconfigured", p.red);
+        }
+        if route == MasterStatus::Offline {
             return ("Offline", p.red);
         }
         if self.writing() {
@@ -194,7 +197,12 @@ impl Chat {
         }
     }
 
-    fn draw(&self, b: &mut Buffer, p: &Palette) -> (Painted, Option<CursorState>) {
+    fn draw(
+        &self,
+        b: &mut Buffer,
+        p: &Palette,
+        route: MasterStatus,
+    ) -> (Painted, Option<CursorState>) {
         let area = b.area;
         let (cols, rows) = (area.width, area.height);
         let base = Style::default().bg(p.panel_bg).fg(p.text);
@@ -207,7 +215,7 @@ impl Chat {
         }
 
         let width = cols - 4;
-        let (status, color) = self.status(p);
+        let (status, color) = self.status(p, route);
         let mut heading = format!("Master  {HOST}  {status}");
         if display_width(&heading) > width {
             heading = format!(
@@ -226,10 +234,15 @@ impl Chat {
             put_right_text(b, Rect::new(2, 0, width, 1), 0, help, muted.bg(p.surface0));
         }
 
+        let advice;
         let warning = if self.unknown {
             "Delivery unknown. Do not resend. Check the transcript."
-        } else if self.target.is_none() {
-            "Master unavailable. Connect to speilegg from the machine list."
+        } else if matches!(route, MasterStatus::Unconfigured | MasterStatus::Offline) {
+            advice = match route {
+                MasterStatus::Unconfigured => format!("Configure {HOST} in client.toml for Master."),
+                _ => format!("Master offline. Check {HOST} in the machine list."),
+            };
+            advice.as_str()
         } else if self.unreachable {
             "No reply from Master. Reconnecting..."
         } else {

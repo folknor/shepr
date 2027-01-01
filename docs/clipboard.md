@@ -35,7 +35,8 @@ The TUI stores copies in the background, one at a time. Your own copies are
 stored in the order you made them. Of the copies programs make, only the newest
 one waits, and a copy of your own replaces it. If you quit while copies wait,
 the TUI takes a few seconds at most to store the newest one you made and drops
-the rest.
+the rest. If the background writer cannot start, your own copies still work
+but can pause the TUI, and the TUI skips copies from programs.
 
 `copy_on_select` lives under `[ui]` in `client.toml`.
 
@@ -56,10 +57,14 @@ The TUI decides once, at launch, from its own environment:
   - On X11 (`DISPLAY` set) it uses `xclip` or `xsel`, once for the clipboard
     and once for the primary selection.
 
-  The copy counts as done once the clipboard helper takes the text. Setting the
-  primary selection is best effort after that. If no helper is installed, or
-  every one fails, shepr falls back to OSC 52. For a copy you made yourself, a
-  notice then says so and names the package to check.
+  After writing the text, shepr watches for an early failure from `wl-copy`
+  for up to 100 ms. If it is still running, it may be serving the selection.
+  shepr cannot confirm ownership and does not repeat the copy. Setting the
+  primary selection is best effort. Each client can track up to eight such
+  Wayland helpers at once, including both selections. At that limit shepr
+  skips Wayland until a helper exits. If no clipboard helper is available or
+  all fail, shepr falls back to OSC 52. For a copy you made yourself, a notice
+  then says so and names the package to check.
 - **SSH or VS Code remote.** When any of those variables is set, shepr writes
   OSC 52 to the host terminal, which sets the clipboard on the machine you are
   sitting at. It writes two sequences, one for the clipboard (`c`) and one for
@@ -90,10 +95,10 @@ and ignore the primary one. shepr cannot observe either.
   before the window reads them, only the latest reaches the desktop.
   Configured pane shortcuts take priority. In Master use Ctrl+V.
   Dictation Copy writes only the clipboard. Successful pane dictation
-  pastes without changing either selection. The server can press Enter
-  immediately at an empty, ready Claude or Codex prompt. Soon after other
-  input to that pane it only pastes. Master dictation can also send immediately
-  (see `shepr man drive`).
+  pastes without changing either selection. The rules for automatically
+  sending dictation in a pane or Master are in `shepr man drive`.
+- **Master drafts.** Both editors turn each tab into one space, treat CRLF
+  and CR as line breaks and discard other controls except LF.
 - **Into shepr's own prompts.** In Master, copy-mode search and overlay prompts,
   `ctrl+v` reads through the same clipboard route selected when shepr starts.
   A local helper route reads with `wl-paste`, `xclip` or `xsel`. An SSH or VS

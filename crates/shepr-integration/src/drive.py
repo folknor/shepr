@@ -1,7 +1,6 @@
 # Claude Stop hook. The only nonzero exit is a deliberate async wake.
 import secrets
 import struct
-import time
 
 
 TRANSCRIPT_BYTES = 1048576
@@ -45,7 +44,7 @@ def receipt(event):
 
 def main():
     env = os.environ
-    if (env.get("SHEPR_BUILD_PROFILE") != sys.argv[1] or env.get("SHEPR_ENV") != "1"
+    if (env.get(DRIVE["profile"]) != sys.argv[1] or env.get(DRIVE["env"]) != DRIVE["inside"]
             or env.get("CLAUDE_JOB_DIR") or "CURSOR_VERSION" in env
             or env.get("CLAUDE_CODE_SESSION_KIND") in ("bg", "daemon", "daemon-worker")):
         return
@@ -56,25 +55,25 @@ def main():
     if ("cursor_version" in event or event.get("agent_id") or event.get("hook_event_name") != "Stop"
             or not isinstance(event.get("session_id"), str) or not event["session_id"].strip()):
         return
-    offer = secrets.token_hex(16)
-    params = dict(pane_id=env["SHEPR_PANE_ID"], source="shepr:claude",
+    offer = secrets.token_hex(DRIVE["offer_bytes"])
+    params = dict(pane_id=env[DRIVE["pane"]], source=DRIVE["source"],
                   session=event["session_id"], offer=offer, seq=time.monotonic_ns(),
                   reply=event.get("last_assistant_message"), receipt=receipt(event))
     with socket.socket(socket.AF_UNIX) as listener:
-        listener.bind("\0shepr-drive-" + offer)
+        listener.bind(DRIVE["address"] + offer)
         listener.listen(1)
-        listener.settimeout(5)
         observe("claude-stop", params)
+        wait(listener, min(DEADLINE, time.monotonic() + DRIVE["accept_wait"]))
         with listener.accept()[0] as client:
             if struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1] != os.getuid():
                 return
+            wait(client, DEADLINE)
             client.sendall(b"R")
-            client.settimeout(86390)
-            line = client.makefile("rb").readline(65536)
+            line = read_line(client, 65536, DEADLINE)
             if line.endswith(b"\n"):
                 message = submission(json.loads(line))
                 if message is not None:
-                    print(message, file=sys.stderr)
+                    sys.stderr.buffer.write((message + "\n").encode("utf-8"))
                     sys.exit(2)
 
 

@@ -59,7 +59,7 @@ pub(crate) const HANDSHAKE_FRAME_SIZE: usize = 64 * 1024;
 ///
 /// Keeping the request cap below the frame cap leaves room for the positional
 /// wire envelope while limiting client-controlled request buffers.
-const MAX_CLIENT_REQUEST_BYTES: usize = 1024 * 1024;
+use shepr_core::limits::MAX_CLIENT_REQUEST_BYTES;
 /// Maximum text payload (bytes) the server accepts in one input message: the
 /// summed paste, committed text and generated key text of one
 /// `ClientShellPaneInput` batch.

@@ -19,7 +19,7 @@ impl App {
         };
         let effects = self.state.focus_pane(target_pane_id).into();
         Handled::navigating_with_effects(
-            EndpointReply::Done,
+            Done,
             *params.pane_id.workspace_id(),
             effects,
         )
@@ -78,7 +78,7 @@ impl App {
         if !outcome.changed() {
             return Handled::done();
         }
-        Handled::navigating_with_effects(EndpointReply::Done, workspace_id, outcome.into())
+        Handled::navigating_with_effects(Done, workspace_id, outcome.into())
     }
 
     /// Toggles the pane's workspace zoom through the state reducer, then moves
@@ -95,13 +95,16 @@ impl App {
             return Handled::done();
         }
         Handled::navigating_with_effects(
-            EndpointReply::Done,
+            Done,
             *params.pane_id.workspace_id(),
             outcome.into(),
         )
     }
 
-    pub(crate) fn handle_pane_show(&mut self, target: &PaneTarget) -> HandlerResult {
+    pub(crate) fn handle_pane_show(
+        &mut self,
+        target: &PaneTarget,
+    ) -> HandlerResult<PaneInfoReply> {
         let (_, pane_id) = self.endpoint_pane(&target.pane_id)?;
         let Some(outcome) = self.state.show_pane(pane_id) else {
             return Err(pane_missing(&target.pane_id).into());
@@ -114,7 +117,7 @@ impl App {
             });
         };
         Handled::navigating_with_effects(
-            EndpointReply::PaneInfo {
+            PaneInfoReply {
                 pane: Box::new(pane),
             },
             *target.pane_id.workspace_id(),

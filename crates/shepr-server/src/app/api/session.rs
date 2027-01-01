@@ -82,7 +82,7 @@ impl App {
             // the PTY actor thread.
             foreground_cwd: ws
                 .foreground_cwd_for_pane(pane_id, &self.terminal_runtimes)
-                .map(shepr_protocol::RemotePath::from),
+                .map(|cwd| shepr_protocol::RemotePath::from(cwd.into_path_buf())),
         }
     }
 }

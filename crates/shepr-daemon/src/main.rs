@@ -82,16 +82,13 @@ fn usage_error(message: &str) -> ExitCode {
 /// stops. The working directory a client handed over travels in
 /// `SHEPR_STARTUP_CWD`, which `resolve_for_server` reads.
 ///
-/// A client-spawned server has the client's boot log as its stderr. Once the
-/// server log is running (the ready callback), stderr goes to `/dev/null` so
-/// the boot log holds only pre-logging failures; a panic from then on reaches
-/// the server log through the panic hook `main` installs. A
-/// client-spawned server whose log file could not be opened has no other
-/// record, so it keeps the boot log as stderr and bounds it instead: after
-/// readiness the only writes to stderr are panic reports and the exit error,
-/// and only the first [`BOOT_LOG_PANIC_REPORTS`] panics are reported. A
-/// foreground server keeps its stderr.
+/// The launcher's boot log stays on stderr until the server log opens
+/// and redirection succeeds. Bound panic reports before starting any worker,
+/// including the detached readiness reporter, which can itself fail to start.
 fn serve(client_spawned: bool) -> ExitCode {
+    if client_spawned {
+        cap_panic_reports();
+    }
     let paths = match shepr_paths::AppPaths::resolve_for_server() {
         Ok(paths) => paths,
         Err(errors) => return config_error(errors.messages()),
@@ -101,17 +98,7 @@ fn serve(client_spawned: bool) -> ExitCode {
         Err(diagnostics) => return config_error(&diagnostics),
     };
     let on_ready = move |ready: &ServerReady| {
-        if !client_spawned {
-            eprintln!("{ready}\n{}", server_ready_hint());
-        } else if ready.log_file_unavailable.is_some() {
-            // Without a server log the boot log is the only place a later
-            // panic is recorded, so it stays the stderr, bounded by the cap.
-            eprintln!("{ready}\n{}", server_ready_hint());
-            cap_panic_reports();
-        } else if let Err(error) = shepr_platform::redirect_stderr_to_null() {
-            // Stderr is still the boot log; one line there is bounded.
-            eprintln!("{SERVER_BINARY_NAME}: could not detach stderr from the boot log: {error}");
-        }
+        report_ready(client_spawned, ready, shepr_platform::redirect_stderr_to_null);
     };
     match run_server(&config, on_ready) {
         Ok(()) => ExitCode::SUCCESS,
@@ -119,14 +106,46 @@ fn serve(client_spawned: bool) -> ExitCode {
     }
 }
 
-/// Wraps the panic hook so only the first [`BOOT_LOG_PANIC_REPORTS`] panics
-/// reach it; later ones are not reported.
+fn report_ready(
+    client_spawned: bool,
+    ready: &ServerReady,
+    redirect: impl FnOnce() -> std::io::Result<()>,
+) {
+    if !client_spawned || ready.log_file_unavailable.is_some() {
+        eprintln!("{ready}\n{}", server_ready_hint());
+    } else if let Err(error) = redirect() {
+        // The file subscriber remains active. The boot log gets this
+        // one failure and whatever remains of its panic allowance.
+        eprintln!("{SERVER_BINARY_NAME}: could not detach stderr from the boot log: {error}");
+        shepr_platform::structured_log!(
+            WARN, event = logging.redirect, outcome = Error, %error,
+            "could not detach stderr from the boot log"
+        );
+    }
+}
+
+/// The startup hook already excludes payloads and thread names and limits
+/// the path to 160 characters (at most 640 UTF-8 bytes). Its entire stderr
+/// line fits in 1 KiB. After eight reports, keep logging to the rotating
+/// file without reaching stderr, even if detachment failed.
 fn cap_panic_reports() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let previous = std::panic::take_hook();
-    let reported = std::sync::atomic::AtomicUsize::new(0);
+    let remaining = AtomicUsize::new(BOOT_LOG_PANIC_REPORTS);
     std::panic::set_hook(Box::new(move |info| {
-        if reported.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < BOOT_LOG_PANIC_REPORTS {
+        if remaining
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok()
+        {
             previous(info);
+        } else {
+            shepr_platform::structured_log!(
+                ERROR, event = server.panic, outcome = Panicked,
+                thread = ?std::thread::current().id(),
+                location = ?info.location(),
+                "server panic"
+            );
         }
     }));
 }
@@ -187,4 +206,99 @@ fn report_server_error(error: &RunServerError) -> ExitCode {
         }
     };
     exit_with(class)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shepr_platform::tracing_backend as tracing;
+    use std::sync::{Arc, Mutex};
+    use tracing::span::{Attributes, Id, Record};
+
+    // Count delivery independently of the stderr copies. In particular a
+    // failed redirect must leave the file subscriber receiving every panic.
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<tracing::Level>>>);
+
+    impl tracing::Subscriber for Capture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            self.0.lock().expect("events").push(*event.metadata().level());
+        }
+    }
+
+    #[test]
+    fn attached_boot_log_bounds_panics_on_both_failures() {
+        let executable = shepr_platform::launch_executable().expect("test executable");
+        for (test, notice) in [
+            ("tests::open_failure", "logs: unavailable"),
+            ("tests::redirect_failure", "could not detach stderr"),
+        ] {
+            let output = shepr_platform::child_command(&executable, std::path::Path::new("/"))
+                .args(["--exact", test, "--ignored", "--nocapture"])
+                .output()
+                .expect("run hook in isolation");
+            assert!(output.status.success());
+            let text = String::from_utf8(output.stderr).expect("diagnostics");
+            assert!(text.contains(notice));
+            assert!(!text.contains("private"));
+            assert_eq!(text.matches("server panic on").count(), BOOT_LOG_PANIC_REPORTS);
+            assert!(text.len() <= (BOOT_LOG_PANIC_REPORTS + 1) * 1024);
+        }
+    }
+
+    #[test]
+    #[ignore = "installs a process-wide hook"]
+    fn open_failure() {
+        exercise_hook(true);
+    }
+
+    #[test]
+    #[ignore = "installs a process-wide hook"]
+    fn redirect_failure() {
+        exercise_hook(false);
+    }
+
+    fn exercise_hook(unavailable: bool) {
+        shepr_server::log_panics();
+        cap_panic_reports();
+        let capture = Capture::default();
+        let _subscriber = tracing::subscriber::set_default(capture.clone());
+        let ready = ServerReady {
+            socket: "socket".into(),
+            log_file: "server.log".into(),
+            log_file_unavailable: unavailable.then(|| {
+                shepr_platform::logging::FileLoggingUnavailable {
+                    path: "server.log".into(),
+                    reason: std::io::Error::other("open failed").into(),
+                }
+            }),
+        };
+        report_ready(true, &ready, || {
+            assert!(!unavailable);
+            Err(std::io::Error::other("redirect failed"))
+        });
+        for _ in 0..32 {
+            shepr_platform::structured_log!(
+                WARN, event = logging.install, outcome = Error, "private"
+            );
+            assert!(std::panic::catch_unwind(|| panic!("{}", "private".repeat(4096))).is_err());
+        }
+        let events = capture.0.lock().expect("events").clone();
+        let count = |level| events.iter().filter(|&&seen| seen == level).count();
+        assert_eq!(count(tracing::Level::ERROR), 32);
+        assert_eq!(count(tracing::Level::WARN), 32 + usize::from(!unavailable));
+    }
 }

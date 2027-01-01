@@ -236,6 +236,7 @@ impl HeadlessServer {
         boot: shepr_protocol::BootId,
         request: shepr_protocol::RequestId,
         q: Query,
+        responder: shepr_protocol::command::Responder<Box<Answer>>,
     ) {
         let Some(slot) = self.admit_completion(
             BackgroundWork::Names,
@@ -315,9 +316,7 @@ impl HeadlessServer {
                     let message = crate::server::client_commands::response_message(
                         boot,
                         request,
-                        Ok(shepr_protocol::command::EndpointReply::Names(Box::new(
-                            answer,
-                        ))),
+                        Ok(responder.respond(Box::new(answer))),
                     );
                     server.queue_endpoint_reply(client, &message);
                 }))

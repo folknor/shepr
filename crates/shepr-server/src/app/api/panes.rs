@@ -4,10 +4,10 @@ use crate::app::{App, EndpointContext};
 use shepr_api::schema::{PaneReportAgentParams, PaneReportAgentSessionParams, ResponseResult};
 use shepr_core::layout::{PaneId, find_in_direction};
 use shepr_protocol::command::{
-    EndpointReply, PaneCopyMotionParams, PaneCopySearchParams, PaneDirection,
-    PaneFocusDirectionParams, PaneInputSetParams, PaneRenameParams, PaneResizeParams,
-    PaneScrollParams, PaneSelectionReadParams, PaneSplitParams, PaneSwapParams, PaneTarget,
-    PaneTextRange, PaneZoomParams,
+    Done, PaneCopyMotionParams, PaneCopyMotionReply, PaneCopySearchParams, PaneCopySearchReply,
+    PaneDirection, PaneFocusDirectionParams, PaneInfoReply, PaneInputSetParams, PaneRenameParams,
+    PaneResizeParams, PaneScrollParams, PaneSelectionReadParams, PaneSelectionReply, PaneSplitParams,
+    PaneSwapParams, PaneTarget, PaneTextRange, PaneZoomParams,
 };
 
 use super::super::api_helpers::{detect_state_from_api, normalized_user_label};
@@ -29,7 +29,7 @@ impl App {
         &mut self,
         params: &PaneSplitParams,
         ctx: &EndpointContext,
-    ) -> HandlerResult {
+    ) -> HandlerResult<PaneInfoReply> {
         let (workspace_id, target_pane_id) = self.endpoint_pane(&params.pane_id)?;
         let Some(ws) = self.state.workspace(&workspace_id) else {
             return Err(pane_missing(&params.pane_id).into());
@@ -98,7 +98,7 @@ impl App {
         };
 
         Handled::navigating_with_effects(
-            EndpointReply::PaneInfo {
+            PaneInfoReply {
                 pane: Box::new(pane),
             },
             outcome.workspace_id,
@@ -108,7 +108,10 @@ impl App {
 
     /// Focuses the pane and moves the requester onto its workspace, even when
     /// the pane already holds focus.
-    pub(super) fn handle_pane_focus(&mut self, target: &PaneTarget) -> HandlerResult {
+    pub(super) fn handle_pane_focus(
+        &mut self,
+        target: &PaneTarget,
+    ) -> HandlerResult<PaneInfoReply> {
         let (_, pane_id) = self.endpoint_pane(&target.pane_id)?;
         let effects = self.state.focus_pane(pane_id).into();
 
@@ -119,7 +122,7 @@ impl App {
             });
         };
         Handled::navigating_with_effects(
-            EndpointReply::PaneInfo {
+            PaneInfoReply {
                 pane: Box::new(pane),
             },
             *target.pane_id.workspace_id(),
@@ -140,7 +143,10 @@ impl App {
         Handled::done_with_effects(outcome.into())
     }
 
-    pub(super) fn handle_pane_rename(&mut self, params: PaneRenameParams) -> HandlerResult {
+    pub(super) fn handle_pane_rename(
+        &mut self,
+        params: PaneRenameParams,
+    ) -> HandlerResult<PaneInfoReply> {
         let (_, pane_id) = self.endpoint_pane(&params.pane_id)?;
         let outcome = self
             .state
@@ -155,7 +161,7 @@ impl App {
         };
 
         Handled::reply_with_effects(
-            EndpointReply::PaneInfo {
+            PaneInfoReply {
                 pane: Box::new(pane),
             },
             effects,

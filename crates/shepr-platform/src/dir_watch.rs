@@ -20,13 +20,15 @@ pub enum DirectoryWake {
     Invalidated,
     /// The input descriptor is readable or closed.
     Input,
-    /// The wait ran out, or a signal interrupted it.
+    /// The wait ran out.
     TimedOut,
 }
 
 /// An inotify watch on one directory for entries created, moved in, or whose
-/// attributes changed. A socket bound in the directory counts as created. The
-/// directory's own removal or move retires the watch, which a wait reports as
+/// attributes changed. A socket bound in the directory counts as created.
+/// The bridge waits for socket appearance. Content writes, deletion and
+/// moves out of the directory do not signal appearance.
+/// The directory's own removal or move retires the watch, which a wait reports as
 /// [`DirectoryWake::Invalidated`]; a retired watch never wakes again.
 pub struct DirectoryWatch {
     fd: OwnedFd,
@@ -64,14 +66,13 @@ impl DirectoryWatch {
         Ok(Self { fd })
     }
 
-    /// Blocks until any entry in the directory changes, `input` is readable or
-    /// closed, or `wait` passes. Pending directory events are drained before
-    /// returning, so the next wait blocks until a later change.
+    /// Waits for a watched event, readable or closed input, or timeout.
+    /// Each poll consumes at most one batch. More events can remain queued.
     pub fn wait(&self, input: RawFd, wait: impl Into<Wait>) -> io::Result<DirectoryWake> {
         self.wait_inner(input, wait.into(), None)
     }
 
-    /// Blocks until `entry_name` changes in the directory, `input` is readable
+    /// Waits until `entry_name` appears or changes attributes, `input` is readable
     /// or closed, or `wait` passes. Events for other names are drained without
     /// ending the wait. An inotify queue overflow ends the wait because the
     /// named event may have been lost.
@@ -90,13 +91,17 @@ impl DirectoryWatch {
         wait: Wait,
         entry_name: Option<&OsStr>,
     ) -> io::Result<DirectoryWake> {
-        // Events for other names restart the poll, so the caller's wait is
-        // kept as one deadline across those restarts.
-        let deadline = match wait {
-            Wait::Forever => None,
-            Wait::Now => Some(poll_clock()),
-            Wait::After(duration) => poll_clock().checked_add(duration),
-        };
+        wait_with(wait, poll_clock, |remaining| {
+            self.poll_once(input, entry_name, remaining)
+        })
+    }
+
+    fn poll_once(
+        &self,
+        input: RawFd,
+        entry_name: Option<&OsStr>,
+        wait: Wait,
+    ) -> io::Result<Option<DirectoryWake>> {
         let mut descriptors = [
             libc::pollfd {
                 fd: self.fd.as_raw_fd(),
@@ -109,63 +114,77 @@ impl DirectoryWatch {
                 revents: 0,
             },
         ];
-        loop {
-            descriptors[0].revents = 0;
-            descriptors[1].revents = 0;
-            let poll_wait = deadline.map_or(Wait::Forever, |deadline| {
-                Wait::After(deadline.saturating_duration_since(poll_clock()))
-            });
-            // SAFETY: both descriptors live on this stack frame for the call,
-            // and the array has the two entries the count names.
-            let ready = unsafe { libc::poll(descriptors.as_mut_ptr(), 2, poll_wait.poll_millis()) };
-            if ready < 0 {
-                let error = io::Error::last_os_error();
-                if error.kind() == io::ErrorKind::Interrupted {
-                    return Ok(DirectoryWake::TimedOut);
-                }
-                return Err(error);
-            }
-            if ready == 0 {
+        // SAFETY: both descriptors live on this stack frame for the call,
+        // and the array has the two entries the count names.
+        let ready = unsafe { libc::poll(descriptors.as_mut_ptr(), 2, wait.poll_millis()) };
+        if ready < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if ready == 0 {
+            // poll_millis may have rounded down or capped a long timeout.
+            return Ok(None);
+        }
+        if descriptors[1].revents != 0 {
+            return Ok(Some(DirectoryWake::Input));
+        }
+        read_batch(entry_name, |buffer| read_fd(self.fd.as_raw_fd(), buffer))
+    }
+}
+
+fn read_batch(
+    entry_name: Option<&OsStr>,
+    read: impl FnOnce(&mut [u8]) -> io::Result<usize>,
+) -> io::Result<Option<DirectoryWake>> {
+    let mut buffer = [0_u8; crate::limits::DIRECTORY_WATCH_READ_BYTES];
+    let len = read(&mut buffer)?;
+    if len == 0 {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    let (changed, invalidated) = directory_events(&buffer[..len], entry_name)?;
+    Ok(if invalidated {
+        Some(DirectoryWake::Invalidated)
+    } else if changed || entry_name.is_none() {
+        Some(DirectoryWake::Changed)
+    } else {
+        None
+    })
+}
+
+/// One poll and at most one nonblocking read per turn, even under constant
+/// unrelated traffic. Retry both syscalls through poll so input gets priority.
+fn wait_with(
+    wait: Wait,
+    now: impl Fn() -> Instant,
+    mut poll_and_read: impl FnMut(Wait) -> io::Result<Option<DirectoryWake>>,
+) -> io::Result<DirectoryWake> {
+    let deadline = match wait {
+        Wait::Forever => None,
+        Wait::Now => Some(now()),
+        Wait::After(duration) => Some(now().checked_add(duration).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "directory wait deadline overflow",
+            )
+        })?),
+    };
+    let mut remaining = wait;
+    loop {
+        match poll_and_read(remaining) {
+            Ok(Some(wake)) => return Ok(wake),
+            Ok(None) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) => {}
+            Err(error) => return Err(error),
+        }
+        if let Some(deadline) = deadline {
+            let left = deadline.saturating_duration_since(now());
+            if left.is_zero() {
                 return Ok(DirectoryWake::TimedOut);
             }
-            if descriptors[1].revents != 0 {
-                return Ok(DirectoryWake::Input);
-            }
-            if descriptors[0].revents != 0 {
-                let (changed, invalidated) = self.drain(entry_name)?;
-                if invalidated {
-                    return Ok(DirectoryWake::Invalidated);
-                }
-                if entry_name.is_none() || changed {
-                    return Ok(DirectoryWake::Changed);
-                }
-                if deadline.is_some_and(|deadline| poll_clock() >= deadline) {
-                    return Ok(DirectoryWake::TimedOut);
-                }
-            }
-        }
-    }
-
-    /// Drains queued records and says whether one named the requested entry.
-    /// With no requested name, any record counts as a change.
-    fn drain(&self, entry_name: Option<&OsStr>) -> io::Result<(bool, bool)> {
-        let mut buffer = [0_u8; crate::limits::DIRECTORY_WATCH_READ_BYTES];
-        let mut matched = false;
-        let mut invalidated = false;
-        loop {
-            match read_fd(self.fd.as_raw_fd(), &mut buffer) {
-                Ok(0) => return Ok((matched, invalidated)),
-                Ok(read) => {
-                    let (changed, retired) = directory_events(&buffer[..read], entry_name)?;
-                    matched |= changed;
-                    invalidated |= retired;
-                }
-                Err(error) => match error.kind() {
-                    io::ErrorKind::Interrupted => {}
-                    io::ErrorKind::WouldBlock => return Ok((matched, invalidated)),
-                    _ => return Err(error),
-                },
-            }
+            remaining = Wait::After(left);
         }
     }
 }
@@ -337,6 +356,69 @@ mod tests {
             directory_events(&events, Some(OsStr::new("server.sock"))).expect("parse whole batch"),
             (true, true)
         );
+    }
+
+    #[test]
+    fn deleting_an_entry_is_not_an_appearance() {
+        let scratch = shepr_test_support::ScratchDir::new("watch-delete");
+        let file = scratch.join("entry");
+        std::fs::write(&file, b"").expect("create entry");
+        let watch = DirectoryWatch::new(scratch.path()).expect("watch");
+        let (input, _peer) = std::os::unix::net::UnixStream::pair().expect("open input");
+        std::fs::remove_file(file).expect("delete entry");
+        assert_eq!(
+            watch.wait(raw(&input), Wait::Now).expect("poll"),
+            DirectoryWake::TimedOut
+        );
+    }
+
+    #[test]
+    fn interrupts_and_unrelated_batches_share_one_deadline() {
+        let start = Instant::now();
+        let now = std::cell::Cell::new(start);
+        let tick = Duration::from_secs(1);
+        let unrelated = inotify_event(libc::IN_CREATE, b"other");
+        let mut polls = Vec::new();
+        let wake = wait_with(
+            Wait::After(tick * 3),
+            || now.get(),
+            |remaining| {
+                polls.push(remaining);
+                now.set(now.get() + tick);
+                if polls.len() == 1 {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                assert!(polls.len() <= 3);
+                read_batch(Some(OsStr::new("server.sock")), |buffer| {
+                    buffer[..unrelated.len()].copy_from_slice(&unrelated);
+                    Ok(unrelated.len())
+                })
+            },
+        );
+        assert_eq!(wake.expect("wait"), DirectoryWake::TimedOut);
+        assert_eq!(polls, [3, 2, 1].map(|n| Wait::After(tick * n)));
+        assert_eq!(
+            wait_with(Wait::After(Duration::MAX), || start, |_| unreachable!())
+                .expect_err("overflow")
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn forever_repolls_for_input_after_interrupt_and_unrelated_batch() {
+        let mut turns = [
+            Err(io::ErrorKind::Interrupted.into()),
+            read_batch(None, |_| Err(io::ErrorKind::Interrupted.into())),
+            Ok(None),
+            Ok(Some(DirectoryWake::Input)),
+        ]
+        .into_iter();
+        let wake = wait_with(Wait::Forever, poll_clock, |wait| {
+            assert_eq!(wait, Wait::Forever);
+            turns.next().expect("no extra poll")
+        });
+        assert_eq!(wake.expect("wait"), DirectoryWake::Input);
     }
 
     #[test]

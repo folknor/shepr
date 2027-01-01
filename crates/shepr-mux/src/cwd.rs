@@ -15,7 +15,11 @@ impl UsableCwd {
     /// debug level with its error, so an unreadable directory is not mistaken
     /// for a missing one when a pane's cwd is not picked up.
     pub fn new(path: PathBuf) -> Option<Self> {
-        let path = AbsolutePath::new(path).ok()?;
+        Self::check_directory(AbsolutePath::new(path).ok()?)
+    }
+
+    /// Only on a worker. A lexical observation alone cannot vouch for a directory.
+    pub(crate) fn check_directory(path: AbsolutePath) -> Option<Self> {
         match std::fs::metadata(&path) {
             Ok(metadata) => metadata.is_dir().then_some(Self(path)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,

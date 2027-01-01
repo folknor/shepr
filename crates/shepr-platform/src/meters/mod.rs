@@ -15,6 +15,8 @@ pub struct Gpu {
     pub process_bytes: Option<u64>,
     pub card_percent: Option<u32>,
     pub card_bytes: Option<u64>,
+    pub nvml_missing_symbol: bool,
+    pub nvml_too_many_rows: bool,
 }
 
 #[derive(Default)]
@@ -104,18 +106,19 @@ pub struct Sampler {
     server_previous: Option<Stat>,
     drm: drm::Clients,
     nvidia: Option<nvml::Nvml>,
+    missing_symbol: bool,
 }
 
 impl Sampler {
+    // The renderer supplies a model name only. NVML can match a unique
+    // model and DRM can count one device's clients, but neither can prove
+    // the renderer's PCI address from the process's open descriptors.
     pub fn new(adapter: &str) -> Self {
-        Self {
-            nvidia: adapter
-                .to_ascii_lowercase()
-                .contains("nvidia")
-                .then(|| nvml::Nvml::open(adapter))
-                .flatten(),
-            ..Self::default()
+        let mut sampler = Self::default();
+        if adapter.to_ascii_lowercase().contains("nvidia") {
+            sampler.nvidia = nvml::Nvml::open(adapter, &mut sampler.missing_symbol);
         }
+        sampler
     }
     pub fn sample(&mut self, socket: Option<&Path>, now: Instant) -> (Process, Process, Gpu) {
         let seconds = self
@@ -133,6 +136,7 @@ impl Sampler {
             .nvidia
             .as_mut()
             .map_or_else(Gpu::default, nvml::Nvml::sample);
+        gpu.nvml_missing_symbol |= self.missing_symbol;
         if gpu.process_percent.is_none() || gpu.process_bytes.is_none() {
             let drm = self.drm.sample(now);
             gpu.process_percent = gpu.process_percent.or(drm.process_percent);

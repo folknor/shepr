@@ -2,7 +2,7 @@
 //! Never wait on the conversation worker in the headless loop.
 use super::{BackgroundWork, ClientId, Completion, HeadlessServer, PendingReply};
 use shepr_api::error::{ApiError, ApiErrorCode, encode_result};
-use shepr_protocol::command::{EndpointReply, MasterMessage};
+use shepr_protocol::command::{MasterMessage, Responder};
 use shepr_protocol::{BootId, RequestId};
 
 impl HeadlessServer {
@@ -12,6 +12,7 @@ impl HeadlessServer {
         boot: BootId,
         request: RequestId,
         query: &MasterMessage,
+        responder: Responder<MasterMessage>,
     ) {
         let Some(slot) = self.admit_completion(
             BackgroundWork::Master,
@@ -42,7 +43,7 @@ impl HeadlessServer {
             let message = crate::server::client_commands::response_message(
                 boot,
                 request,
-                Ok(EndpointReply::Master(MasterMessage { id, body })),
+                Ok(responder.respond(MasterMessage { id, body })),
             );
             let _sent = tx
                 .send(Completion::new(slot, move |server, _| {

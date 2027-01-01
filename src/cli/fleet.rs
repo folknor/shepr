@@ -26,8 +26,17 @@ pub(super) fn load(paths: &shepr_paths::AppPaths) -> super::CliResult<Fleet> {
 /// Why a machine gave no answer, in a few words and then what SSH said.
 pub(super) fn failure_label(error: &std::io::Error) -> String {
     let failure = EndpointFailure::from_error(error);
-    let message = failure.message();
-    match failure.disposition() {
+    compact_failure(failure.disposition(), failure.message())
+}
+
+/// Fleet rows and drive discovery have no request body in flight. Interactive
+/// preflight has a configured target for hints, and a sent drive request
+/// cannot safely include the transport diagnostic.
+pub(super) fn compact_failure(
+    disposition: FailureDisposition,
+    message: &impl std::fmt::Display,
+) -> String {
+    match disposition {
         FailureDisposition::Authentication | FailureDisposition::PossibleAuthentication => {
             shepr_launch::guidance::fleet_login_hint(message)
         }

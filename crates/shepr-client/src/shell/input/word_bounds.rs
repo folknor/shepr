@@ -1,7 +1,7 @@
 //! Double-click word selection: which terminal columns make up the token under
 //! the pointer. Pure text logic over one row of plain text.
 
-use unicode_segmentation::UnicodeSegmentation;
+use shepr_term::width::unicode_display_units;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TextCell {
@@ -67,26 +67,16 @@ fn token_span_at_column(cells: &[TextCell], clicked_idx: usize) -> Option<CellSp
 fn text_cells(row: &str) -> Vec<TextCell> {
     let mut next_col = 0u16;
     let mut cells = Vec::new();
-    for grapheme in row.graphemes(true) {
-        let width = u16::try_from(shepr_term::width::text_width(grapheme)).unwrap_or(u16::MAX);
-        let start_col = if width == 0 {
-            next_col.saturating_sub(1)
-        } else {
-            next_col
-        };
-        let end_col = if width == 0 {
-            start_col
-        } else {
-            next_col.saturating_add(width).saturating_sub(1)
-        };
-        cells.extend(grapheme.chars().map(|ch| TextCell {
+    // The VT appends marks to their base cell and advances separately for
+    // each wide lead, even when the window shapes several as one glyph.
+    for (unit, width) in unicode_display_units(row) {
+        let start_col = next_col;
+        next_col = next_col.saturating_add(u16::from(width));
+        cells.extend(unit.chars().map(|ch| TextCell {
             ch,
             start_col,
-            end_col,
+            end_col: next_col.saturating_sub(1),
         }));
-        if width > 0 {
-            next_col = next_col.saturating_add(width);
-        }
     }
     cells
 }
@@ -245,7 +235,6 @@ fn is_trailing_token_wrapper(ch: char) -> bool {
 mod tests {
     use super::text_cells;
     use crate::shell::input::word_bounds::word_bounds_at_column;
-    use unicode_segmentation::UnicodeSegmentation;
 
     fn selected_word(row: &str, col: u16) -> Option<String> {
         let (start, end) = word_bounds_at_column(row, col)?;
@@ -264,13 +253,8 @@ mod tests {
         let byte_idx = row
             .find(needle)
             .unwrap_or_else(|| panic!("{needle:?} not found in {row:?}"));
-        let prefix = &row[..byte_idx];
-        prefix
-            .graphemes(true)
-            .map(|grapheme| {
-                u16::try_from(shepr_term::width::text_width(grapheme)).unwrap_or(u16::MAX)
-            })
-            .fold(0u16, u16::saturating_add)
+        u16::try_from(shepr_term::width::unicode_text_width(&row[..byte_idx]))
+            .expect("short test row")
     }
 
     fn assert_selects(row: &str, click: &str, expected: &str) {
@@ -300,10 +284,19 @@ mod tests {
     }
 
     #[test]
-    fn double_click_word_bounds_follow_grapheme_columns() {
-        let row = "\u{2764}\u{fe0f} agent";
-        assert_eq!(word_bounds_at_column(row, 3), Some((3, 7)));
-        assert_selects(row, "agent", "agent");
+    fn double_click_word_bounds_follow_vt_columns() {
+        // Fixed grid positions, independent of the text measurement helpers.
+        for (row, start) in [
+            ("\u{2764}\u{fe0f} agent", 2),
+            ("\u{1f469}\u{200d}\u{1f4bb} agent", 5),
+            ("e\u{301} agent", 2),
+            ("\u{754c} agent", 3),
+        ] {
+            assert_eq!(word_bounds_at_column(row, start - 1), None);
+            for col in start..start + 5 {
+                assert_eq!(word_bounds_at_column(row, col), Some((start, start + 4)));
+            }
+        }
     }
 
     #[test]

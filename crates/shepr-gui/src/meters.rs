@@ -81,7 +81,13 @@ fn graphics(g: &Gpu) -> String {
         (_, Some(n)) => format!("card {}", memory(Some(n))),
         _ => "n/a".into(),
     };
-    format!("GPU {usage}  VRAM {bytes}")
+    let note = match (g.nvml_missing_symbol, g.nvml_too_many_rows) {
+        (true, true) => "\nNVML missing symbol, too many rows",
+        (true, false) => "\nNVML missing symbol",
+        (false, true) => "\nNVML too many rows",
+        (false, false) => "",
+    };
+    format!("GPU {usage}  VRAM {bytes}{note}")
 }
 
 fn observe(
@@ -145,6 +151,9 @@ fn observe(
 
 impl Meters {
     fn start(&mut self, window: &Window, cx: &Context<'_, Desktop>) {
+        // GPUI exposes the renderer name, driver strings and software flag,
+        // but no PCI address. Only GPUI can identify which identical card it
+        // chose. An open DRM fd can also belong to a different device.
         let adapter = window
             .gpu_specs()
             .map_or_else(|| "Unknown adapter".into(), |g| g.device_name);
@@ -262,5 +271,9 @@ mod tests {
         assert_eq!(graphics(&g), "GPU card 45%  VRAM window 9 MiB");
         g.process_percent = Some(0.);
         assert_eq!(graphics(&g), "GPU window 0%  VRAM window 9 MiB");
+        g.nvml_missing_symbol = true;
+        assert!(graphics(&g).ends_with("NVML missing symbol"));
+        g.nvml_too_many_rows = true;
+        assert!(graphics(&g).ends_with("NVML missing symbol, too many rows"));
     }
 }

@@ -5,20 +5,20 @@
 
 use crate::worker::RefreshProgress;
 use shepr_platform::mounts::{MountTable, PathWalkFailure};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[derive(Clone)]
 struct Context {
     progress: RefreshProgress,
     mounts: MountTable,
-    git_program: Option<std::ffi::OsString>,
+    git_program: Option<PathBuf>,
+    denied: Cell<bool>,
 }
 
 thread_local! {
     static CONTEXT: RefCell<Option<Context>> = const { RefCell::new(None) };
-    static DENIED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
 /// Whether the last mount table read failed, so an outage is logged when it
@@ -80,22 +80,21 @@ pub(crate) fn scoped_with_mounts<R>(
     mounts: MountTable,
     work: impl FnOnce() -> R,
 ) -> R {
-    struct Restore(Option<Context>, Option<PathBuf>);
+    struct Restore(Option<Context>);
     impl Drop for Restore {
         fn drop(&mut self) {
             CONTEXT.with(|slot| *slot.borrow_mut() = self.0.take());
-            DENIED.with(|slot| *slot.borrow_mut() = self.1.take());
         }
     }
-    let previous_denied = DENIED.with(std::cell::RefCell::take);
     let previous = CONTEXT.with(|slot| {
         slot.replace(Some(Context {
             progress: progress.clone(),
             mounts,
             git_program: None,
+            denied: Cell::new(false),
         }))
     });
-    let _restore = Restore(previous, previous_denied);
+    let _restore = Restore(previous);
     work()
 }
 
@@ -122,27 +121,37 @@ pub(crate) fn mount_table() -> MountTable {
 /// Git probe announces its executable and is held to its own deadline, far
 /// below the stall bound.
 pub(crate) fn announce(path: &Path) -> std::io::Result<()> {
-    CONTEXT.with(|slot| {
-        if let Some(context) = slot.borrow().as_ref() {
-            let (stall_paths, mount_known) = context.mounts.stall_paths_with_coverage(path);
-            if !context
-                .progress
-                .announce(&context.mounts, path, stall_paths, mount_known)
-            {
-                DENIED.with(|denied| *denied.borrow_mut() = Some(path.to_path_buf()));
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    "Git dependency is on a quarantined filesystem",
-                ));
-            }
+    CONTEXT.with(|slot| match slot.borrow().as_ref() {
+        Some(context) => context.announce(path),
+        None => Ok(()),
+    })
+}
+
+impl Context {
+    fn announce(&self, path: &Path) -> std::io::Result<()> {
+        let (stall_paths, mount_known) = self.mounts.stall_paths_with_coverage(path);
+        if !self.progress.announce(&self.mounts, path, stall_paths, mount_known) {
+            self.denied.set(true);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "Git dependency is on a quarantined filesystem",
+            ));
         }
         Ok(())
-    })
+    }
 }
 
 // Resolve one component at a time: a single canonicalize/metadata call on a
 // logical path could follow a symlink into a hung mount without naming it.
 fn resolve(path: &Path, follow_final: bool) -> std::io::Result<PathBuf> {
+    resolve_with(path, follow_final, announce)
+}
+
+fn resolve_with(
+    path: &Path,
+    follow_final: bool,
+    announce: impl Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<PathBuf> {
     let path = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -222,18 +231,31 @@ pub(crate) fn open(path: impl AsRef<Path>) -> std::io::Result<std::fs::File> {
     shepr_platform::open_regular_file(&physical)?.map_err(std::io::Error::other)
 }
 
-pub(crate) fn start_job() {
-    DENIED.with(|denied| *denied.borrow_mut() = None);
+/// A refused dependency vetoes subsequent probes only in this job. Nested
+/// jobs restore their caller's veto, including when the job unwinds.
+pub(crate) fn job<R>(work: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            replace_denied(self.0);
+        }
+    }
+    fn replace_denied(value: bool) -> bool {
+        CONTEXT.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|context| context.denied.replace(value))
+        })
+    }
+    let _restore = Restore(replace_denied(false));
+    work()
 }
 
 pub(crate) fn check_command() -> std::io::Result<()> {
-    let cancelled = CONTEXT.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .is_some_and(|context| context.progress.is_cancelled())
-    });
-    DENIED.with(|denied| {
-        if cancelled || denied.borrow().is_some() {
+    CONTEXT.with(|slot| {
+        if slot.borrow().as_ref().is_some_and(|context| {
+            context.progress.is_cancelled() || context.denied.get()
+        }) {
             Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 "Git dependency is on a quarantined filesystem",
@@ -244,43 +266,62 @@ pub(crate) fn check_command() -> std::io::Result<()> {
     })
 }
 
-/// Pin synchronous exec to the mount of the executable, too. PATH search
-/// and symlink resolution can block before Git's subprocess deadline exists.
-pub(crate) fn git_program() -> std::io::Result<std::ffi::OsString> {
-    if CONTEXT.with(|slot| slot.borrow().is_none()) {
-        return Ok(std::ffi::OsString::from("git"));
+#[derive(Debug)]
+pub(crate) enum GitProgram {
+    Ready(PathBuf),
+    Search(OsString),
+}
+
+impl GitProgram {
+    pub(crate) fn resolve(self) -> std::io::Result<PathBuf> {
+        match self {
+            Self::Ready(path) => Ok(path),
+            Self::Search(search) => find_git(&search, |_| Ok(())),
+        }
     }
-    // Cache only successful resolution within this refresh, not across PATH
-    // changes or refreshes. Still announce before every exec so a newly
-    // quarantined executable mount is refused and a stalled spawn names it.
-    let cached = CONTEXT.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .and_then(|context| context.git_program.clone())
-    });
-    if let Some(program) = cached {
-        announce(Path::new(&program))?;
-        return Ok(program);
-    }
-    let search = shepr_core::env::read_os(shepr_core::env::EnvVar::Path)
+}
+
+// The environment registry treats an empty PATH as unset. Empty components
+// in a nonempty PATH, like other relative entries, start at the exec cwd (/).
+fn search_path() -> std::io::Result<OsString> {
+    Ok(shepr_core::env::read_os(shepr_core::env::EnvVar::Path)
         .map_err(std::io::Error::other)?
-        .unwrap_or_else(|| std::ffi::OsString::from("/bin:/usr/bin"));
-    for directory in std::env::split_paths(&search) {
+        .unwrap_or_else(|| OsString::from("/bin:/usr/bin")))
+}
+
+/// A refresh walks on its worker so a stalled lookup can be quarantined.
+/// Outside a refresh the same walk belongs inside the child supervisor's
+/// deadline. Never let a late supervisor update a worker's next step.
+pub(crate) fn git_program() -> std::io::Result<GitProgram> {
+    CONTEXT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(context) = slot.as_mut() else {
+            return search_path().map(GitProgram::Search);
+        };
+        if let Some(path) = &context.git_program {
+            // Even a cached executable may now be quarantined.
+            context.announce(path)?;
+            return Ok(GitProgram::Ready(path.clone()));
+        }
+        let path = find_git(&search_path()?, |path| context.announce(path))?;
+        context.git_program = Some(path.clone());
+        Ok(GitProgram::Ready(path))
+    })
+}
+
+fn find_git(
+    search: &OsStr,
+    announce: impl Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<PathBuf> {
+    for directory in std::env::split_paths(search) {
         // The runner always execs from /, including relative PATH entries.
         let candidate = Path::new("/").join(directory).join("git");
-        match resolve(&candidate, true) {
+        match resolve_with(&candidate, true, &announce) {
             Ok(physical) => {
-                announce(&physical)?;
                 if std::fs::metadata(&physical)?.is_file()
                     && shepr_platform::has_execute_access(&physical)
                 {
-                    let program = physical.into_os_string();
-                    CONTEXT.with(|slot| {
-                        if let Some(context) = slot.borrow_mut().as_mut() {
-                            context.git_program = Some(program.clone());
-                        }
-                    });
-                    return Ok(program);
+                    return Ok(physical);
                 }
             }
             Err(error)
@@ -312,14 +353,16 @@ mod tests {
         let progress = RefreshProgress::default();
         progress.set_excluded(vec![PathBuf::from("/net")], false);
         scoped_with_mounts(&progress, MountTable::default(), || {
-            start_job();
-            assert_eq!(
-                metadata("/net/a")
-                    .expect_err("a stuck root is refused without mount data")
-                    .kind(),
-                std::io::ErrorKind::WouldBlock
-            );
-            start_job();
+            job(|| {
+                assert_eq!(
+                    metadata("/net/a")
+                        .expect_err("a stuck root is refused without mount data")
+                        .kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+                job(|| check_command().expect("nested job starts clear"));
+                assert!(check_command().is_err(), "outer refusal survives nesting");
+            });
             announce(Path::new("/srv/b")).expect("other paths stay available");
         });
         assert_eq!(
@@ -333,6 +376,25 @@ mod tests {
     }
 
     #[test]
+    fn empty_path_uses_the_same_default_inside_and_outside_a_refresh() {
+        let env = shepr_test_support::IsolatedEnv::new();
+        env.set(shepr_core::env::EnvVar::Path, "");
+        let GitProgram::Search(search) = git_program().expect("deferred lookup") else {
+            panic!("unscoped lookup must run under supervision");
+        };
+        assert_eq!(search, "/bin:/usr/bin");
+        let progress = RefreshProgress::default();
+        // Stop the walk before any host file is inspected.
+        progress.set_excluded(vec![PathBuf::from("/bin")], false);
+        scoped_with_mounts(&progress, MountTable::default(), || {
+            assert_eq!(
+                git_program().expect_err("first candidate is under /bin").kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        });
+    }
+
+    #[test]
     fn executable_resolution_is_cached_only_inside_the_refresh() {
         let env = shepr_test_support::IsolatedEnv::new();
         let scratch = shepr_test_support::ScratchDir::new("git-program-cache");
@@ -343,9 +405,10 @@ mod tests {
         // whether the scratch directory sits on a separate host mount.
         let mounts = MountTable::from_mountinfo("1 0 8:1 / / rw - ext4 root rw\n");
         scoped_with_mounts(&progress, mounts.clone(), || {
-            let first = git_program().expect("resolve executable");
+            let resolve_git = || git_program().and_then(GitProgram::resolve);
+            let first = resolve_git().expect("resolve executable");
             std::fs::remove_file(&program).expect("remove fixture");
-            assert_eq!(git_program().expect("cached executable"), first);
+            assert_eq!(resolve_git().expect("cached executable"), first);
             progress.set_excluded(vec![PathBuf::from("/")], false);
             assert_eq!(
                 git_program().err().map(|error| error.kind()),
@@ -376,19 +439,19 @@ mod tests {
                 "/net/includes/git",
                 "/net/common/config",
             ] {
-                start_job();
-                assert_eq!(
-                    metadata(path)
-                        .expect_err("no access to quarantined mount")
-                        .kind(),
-                    std::io::ErrorKind::WouldBlock
-                );
-                assert!(
-                    check_command().is_err(),
-                    "do not invoke Git after refusing a dependency"
-                );
+                job(|| {
+                    assert_eq!(
+                        metadata(path)
+                            .expect_err("no access to quarantined mount")
+                            .kind(),
+                        std::io::ErrorKind::WouldBlock
+                    );
+                    assert!(
+                        check_command().is_err(),
+                        "do not invoke Git after refusing a dependency"
+                    );
+                });
             }
-            start_job();
             assert!(
                 metadata("/").is_ok(),
                 "healthy filesystem remains available"

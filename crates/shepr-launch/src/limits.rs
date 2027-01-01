@@ -40,10 +40,8 @@ pub const STATUS_REQUEST_TIMEOUT: Duration = shepr_api::client::STATUS_REQUEST_T
 /// later panic reports from a daemon without its own log.
 pub(crate) const BOOT_LOG_MAX_BYTES: u64 = 1024 * 1024;
 
-/// How many panics a launched server whose own log could not be opened
-/// reports to its boot log after readiness, its only record then. The first
-/// reports are the ones that explain a failure; the cap keeps a panic that
-/// repeats for the server's life from growing the file without limit.
+/// A launched server writes at most this many sanitized panic lines
+/// (under 1 KiB each) to stderr even if the boot log stays attached.
 pub const BOOT_LOG_PANIC_REPORTS: usize = 8;
 
 /// Time allowed for the sibling `shepr-server --version` that `status client`
@@ -99,6 +97,10 @@ pub(crate) const STOP_WAIT_POLL: Duration = Duration::from_millis(25);
 /// occupant and is offered once more; beyond that something keeps restarting
 /// it.
 pub const MAX_RESTART_OFFERS: usize = 2;
+
+/// Bytes before the newline in a TUI restart answer. Leave room for
+/// whitespace around "yes" without retaining an arbitrary paste.
+pub const RESTART_ANSWER_BYTES: usize = 64;
 
 /// Status counts are optional; a stalled application loop must not hold up a probe.
 pub const STATUS_SUMMARY_TIMEOUT: Duration = STATUS_REQUEST_TIMEOUT;

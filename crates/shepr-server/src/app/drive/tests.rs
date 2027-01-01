@@ -27,6 +27,78 @@ fn drive_list_includes_shells_and_uses_the_sidebar_state() {
     assert_eq!(workspaces[1].panes[0].state, None);
 }
 
+/// The Python fixture owns the sockets and provider events. Relay successful
+/// exchanges through the real API decoder and encoder, including both agents'
+/// independent receipt checks and Claude's reverse delivery.
+#[test]
+fn drive_hooks_validate_observation_replies_and_tagged_submissions() {
+    use shepr_api::schema::{Method, Request, SuccessResponse};
+    use shepr_integration::{DRIVE_ADDRESS, claude_drive_hook, codex_drive_notify, tagged_prompt};
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    let _env = IsolatedEnv::new();
+    let id = uuid(u64::MAX, u64::MAX);
+    let task = Prompt::allocate("one\n\ttwo", || Ok(id.clone())).expect("task");
+    let full = "\u{f8}".repeat(shepr_api::MAX_DRIVE_PROMPT_BYTES / 2);
+    let mut cases = Vec::new();
+    for text in [
+        "", " \t", "one\n\ttwo", "a\r", "a\0", "a\u{1b}", "a\u{7f}", "a\u{80}", "a\u{9f}",
+        &full, &format!("{full}a"),
+    ] {
+        let valid = Prompt::allocate(text, || Ok(id.clone())).is_ok();
+        cases.push((tagged_prompt(&id, text), valid));
+    }
+    for invalid in [
+        id.to_uppercase(),
+        id.replace('-', ""),
+        id.replace("-bfff-", "-ffff-"),
+        FIRST.into(),
+        "draft".into(),
+    ] {
+        cases.push((tagged_prompt(&invalid, "test"), false));
+    }
+    let hook = claude_drive_hook(BuildProfile::Release);
+    let notify = codex_drive_notify();
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../shepr-integration/src/drive_test.py");
+    // host-program-ok: run the embedded Python hooks against a local socket.
+    let mut child = shepr_test_support::command_in_scratch("python3", "drive-hooks")
+        .arg("-I")
+        .arg(script)
+        .arg(hook[0]["hooks"][0]["command"].as_str().expect("command"))
+        .arg(notify.strip_prefix("notify=").expect("notify command"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("run drive hooks");
+    let mut input = child.stdin.take().expect("fixture input");
+    let fixture = serde_json::json!({
+        "task": task.message(), "cases": cases, "address": DRIVE_ADDRESS,
+        "request_bytes": shepr_protocol::MAX_INITIAL_REQUEST_BYTES,
+    });
+    writeln!(input, "{fixture}").expect("send corpus");
+    for line in BufReader::new(child.stdout.take().expect("requests")).lines() {
+        let request: Request = serde_json::from_str(&line.expect("line")).expect("hook request");
+        let Method::DriveObserve(report) = request.method else {
+            panic!("expected observation")
+        };
+        let expected = match request.id.as_str() {
+            "claude-stop" => Agent::Claude,
+            "codex-turn" => Agent::Codex,
+            _ => panic!("unknown hook"),
+        };
+        assert_eq!(report.reporter(), Some(expected));
+        let response = SuccessResponse {
+            id: request.id,
+            result: ResponseResult::Ok {},
+        };
+        let body = shepr_api::serialize_response_or_error(&response.id, &response);
+        writeln!(input, "{body}").expect("acknowledge");
+    }
+    assert!(child.wait().expect("fixture exit").success());
+}
+
 #[tokio::test]
 async fn embedded_notify_binds_the_attributed_launch() {
     let _env = IsolatedEnv::new();
@@ -109,6 +181,10 @@ fn proof(runtime: RuntimeGeneration, peer: AgentProcess, tenure: u64) -> ReportE
     }
 }
 
+fn fixture_prompt(text: &str, sequence: u64) -> Prompt {
+    Prompt::allocate(text, || Ok(uuid(0, sequence))).expect("prompt")
+}
+
 fn launch(agent: Agent) -> (Record, ReportEvidence, View) {
     let runtime = RuntimeGeneration::alloc();
     let peer = process(agent, 42);
@@ -124,7 +200,7 @@ fn launch(agent: Agent) -> (Record, ReportEvidence, View) {
         agent,
         (agent == Agent::Claude).then(|| FIRST.into()),
         None,
-        Prompt::new("first").expect("first"),
+        fixture_prompt("first", 1),
     );
     (record, evidence, view)
 }
@@ -222,7 +298,7 @@ async fn codex_binds_only_on_exact_launch_from_original_process_and_thread() {
     assert!(r.launch.as_ref().expect("launch").visible(&view));
 
     let mut rx = channel(&mut r);
-    r.send(Prompt::new("next").expect("prompt"), || view.owner)
+    r.send(fixture_prompt("next", 2), || view.owner)
         .expect("followup");
     assert_eq!(rx.try_recv().ok(), pending(&r));
     r.latest
@@ -313,10 +389,7 @@ async fn a_return_does_not_revive_an_offer_or_admit_a_delayed_older_turn() {
     let back = proof(r.runtime, process(Agent::Claude, 42), 3);
     view.owner = Some(back.observation);
     assert!(r.current(&view).is_none());
-    assert!(
-        r.send(Prompt::new("stale").expect("prompt"), || view.owner)
-            .is_err()
-    );
+    assert!(r.send(fixture_prompt("stale", 2), || view.owner).is_err());
     r.reconcile(back.observation);
     assert!(matches!(
         rx.try_recv(),
@@ -346,7 +419,7 @@ async fn a_background_receipt_cannot_replace_the_manual_owners_reply_or_offer() 
     r.observe(turn(Agent::Claude, 1, None), &a, &view)
         .expect("Stop without SessionStart");
     let mut rx = channel(&mut r);
-    let prompt = || Prompt::new("two\nlines").expect("prompt");
+    let prompt = || fixture_prompt("two\nlines", 2);
     r.send(prompt(), || view.owner).expect("followup");
     assert_eq!(rx.try_recv().ok(), pending(&r));
     assert!(r.send(prompt(), || view.owner).is_err());
@@ -533,7 +606,7 @@ async fn a_stale_owner_event_does_not_close_the_current_hook() {
 async fn an_older_completion_can_prove_exact_delivery_without_replacing_a_newer_one() {
     let (mut record, evidence, view) = launch(Agent::Claude);
     let first = pending(&record).expect("pending");
-    let other = Prompt::new("first").expect("other").message();
+    let other = fixture_prompt("first", 2).message();
     record
         .observe(turn(Agent::Claude, 10, Some(other)), &evidence, &view)
         .expect("latest");
@@ -616,7 +689,7 @@ async fn late_write_cannot_settle_a_new_stop_submission() {
             .expect("new Stop without receipt");
         let mut rx = channel(record);
         record
-            .send(Prompt::new("next").expect("prompt"), || view.owner)
+            .send(fixture_prompt("next", seq + 1), || view.owner)
             .expect("handoff");
         assert_eq!(rx.try_recv().ok(), pending(record));
         record

@@ -399,7 +399,10 @@ mod tests {
                 assert!(super::is_own_command(target, &command), "{command}");
             }
         }
-        for profile in ["release", "dev"] {
+        for profile in [
+            shepr_paths::BuildProfile::Release,
+            shepr_paths::BuildProfile::Dev,
+        ] {
             let drive = crate::claude_drive_hook(profile);
             let command = drive[0]["hooks"][0]["command"].as_str().expect("command");
             assert!(super::is_own_command(IntegrationTarget::Claude, command));

@@ -394,7 +394,10 @@ fn capture_contract_tracks_public_id_counters() {
 #[tokio::test]
 async fn capture_follows_live_cwd_arbitration_and_keeps_it_after_exit() {
     let old_scratch = crate::test_support::ScratchDir::new("persist-cwd-old");
-    let old = std::fs::canonicalize(old_scratch.path()).expect("test precondition");
+    let old = shepr_core::absolute_path::AbsolutePath::new(
+        std::fs::canonicalize(old_scratch.path()).expect("test precondition"),
+    )
+    .expect("absolute");
     let scratch = crate::test_support::ScratchDir::new("persist-cwd");
     let new = std::fs::canonicalize(scratch.path()).expect("test precondition");
     let mut state = AppState::test_new();
@@ -439,8 +442,7 @@ async fn capture_follows_live_cwd_arbitration_and_keeps_it_after_exit() {
                 shepr_protocol::PanePublicNumber::new(1).expect("nonzero literal"),
             ),
             geometry: shepr_core::geometry::PaneGeometry::cells_only(80, 24),
-            cwd: &shepr_core::absolute_path::AbsolutePath::new(old.clone())
-                .expect("a scratch path is absolute"),
+            cwd: &old,
             kind: shepr_mux::pane::LaunchKind::Fresh,
             presentation: shepr_mux::pane::LaunchPresentation::Live {
                 theme: Default::default(),

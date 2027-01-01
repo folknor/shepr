@@ -30,6 +30,7 @@
 //! | `print <text>` | [`Step::Print`] |
 //! | `print-file <path>` | [`Step::PrintFile`] |
 //! | `print-err <text>` | [`Step::PrintErr`] |
+//! | `print-argv0` | [`Step::PrintArgv0`] |
 //! | `print-args` | [`Step::PrintArgs`] |
 //! | `print-arg <n>` | [`Step::PrintArg`] |
 //! | `print-pid` | [`Step::PrintPid`] |
@@ -65,9 +66,9 @@
 //! program into a directory under the wanted name and writes the script beside
 //! it, at `<name>.fixture`. A process whose own executable has such a file
 //! beside it runs that script, and its whole argv after the program name is
-//! the operands. The link is a hard link, so the process's name, its
-//! `/proc/<pid>/exe` and its `argv[0]` are all the stand-in's name, and the
-//! script is found however the stand-in was reached, `PATH` included.
+//! the operands. The hard link gives the executable its own path, so the
+//! script is found even through PATH or a symlink. The caller can set
+//! `argv[0]` independently, which [`Step::PrintArgv0`] observes.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
@@ -102,6 +103,8 @@ pub enum Step {
     PrintFile(PathBuf),
     /// Write the text to stderr, with no newline added.
     PrintErr(String),
+    /// Write argv[0] unchanged, including when the executable is a symlink.
+    PrintArgv0,
     /// Write each operand to stdout followed by a newline.
     PrintArgs,
     /// Write operand `n`, counted from 1, to stdout with no newline; nothing
@@ -235,6 +238,7 @@ fn encode(steps: &[Step], out: &mut Vec<OsString>) {
             Step::Print(text) => out.extend(["print".into(), text.into()]),
             Step::PrintFile(path) => out.extend(["print-file".into(), path.as_os_str().to_owned()]),
             Step::PrintErr(text) => out.extend(["print-err".into(), text.into()]),
+            Step::PrintArgv0 => out.push("print-argv0".into()),
             Step::PrintArgs => out.push("print-args".into()),
             Step::PrintArg(index) => out.extend(["print-arg".into(), index.to_string().into()]),
             Step::PrintPid => out.push("print-pid".into()),
@@ -361,6 +365,7 @@ fn parse_steps(cursor: &mut Tokens<'_>, in_when: bool) -> Result<Vec<Step>, Stri
             "print" => Step::Print(cursor.text("the text to print")?),
             "print-file" => Step::PrintFile(cursor.take("a file to print")?.into()),
             "print-err" => Step::PrintErr(cursor.text("the text to print")?),
+            "print-argv0" => Step::PrintArgv0,
             "print-args" => Step::PrintArgs,
             "print-arg" => Step::PrintArg(cursor.number("an operand number")?),
             "print-pid" => Step::PrintPid,
@@ -426,6 +431,7 @@ struct Run {
     /// The fixture program itself, never a stand-in link: what a spawned child
     /// runs, so the child takes its script from argv.
     fixture: PathBuf,
+    argv0: OsString,
     operands: Vec<OsString>,
     children: Vec<Child>,
 }
@@ -486,6 +492,7 @@ fn run_invocation() -> Result<i32, String> {
     let steps = parse(&script)?;
     let mut run = Run {
         fixture,
+        argv0: argv.into_iter().next().unwrap_or_default(),
         operands,
         children: Vec::new(),
     };
@@ -589,6 +596,7 @@ impl Run {
             Step::PrintErr(text) => io::stderr()
                 .write_all(text.as_bytes())
                 .map_err(|error| format!("writing stderr: {error}"))?,
+            Step::PrintArgv0 => write_stdout(self.argv0.as_bytes())?,
             Step::PrintArgs => {
                 let mut bytes = Vec::new();
                 for operand in &self.operands {
@@ -961,6 +969,7 @@ mod tests {
             Step::Print("two words\nand a line".into()),
             Step::PrintErr(String::new()),
             Step::PrintFile("/nonexistent/binary".into()),
+            Step::PrintArgv0,
             Step::PrintArgs,
             Step::PrintArg(2),
             Step::PrintPid,

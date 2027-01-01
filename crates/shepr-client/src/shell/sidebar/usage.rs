@@ -13,8 +13,8 @@ use ratatui::{
 };
 
 use crate::usage::{
-    Account, CODEX_RESETS_URL, Figure, RESET_SOURCE as SOURCE, Standing, fleet_reset,
-    login_problem, merge, reset_text, reset_visible,
+    Account, CODEX_RESETS_URL, Figure, RESET_SOURCE as SOURCE, Standing,
+    login_problem, reset_text, reset_visible,
 };
 
 pub(super) struct Panel {
@@ -179,18 +179,10 @@ fn plan(accounts: &[Account], width: u16, budget: usize) -> Vec<Line> {
 }
 
 pub(super) fn reserve(area: &mut Rect, inputs: &SidebarInputs<'_>) -> Panel {
-    let accounts = merge(
-        inputs
-            .endpoints
-            .iter()
-            .filter(|e| e.state.usable())
-            .filter_map(|e| {
-                Some((
-                    inputs.endpoint_label(&e.endpoint_id),
-                    e.snapshot()?.usage.as_slice(),
-                ))
-            }),
-    );
+    let (accounts, report) = crate::usage::fleet_usage(crate::shell::window::live_hosts(
+        inputs.endpoints,
+        &inputs.config.local_label,
+    ));
     // Leave the agent header and an agent reachable.
     let available = area
         .height
@@ -200,15 +192,9 @@ pub(super) fn reserve(area: &mut Rect, inputs: &SidebarInputs<'_>) -> Panel {
     let mut height = u16::try_from(lines.len()).unwrap_or(available);
     // Preserve the space for real account readings, even in a short terminal.
     let reset = if available - height >= 2 && area.width > display_width(SOURCE) {
-        fleet_reset(
-            inputs
-                .endpoints
-                .iter()
-                .filter(|e| e.state.usable())
-                .filter_map(|e| e.snapshot()?.codex_reset),
-        )
-        .filter(|r| reset_visible(*r))
-        .map(|r| reset_text(r, Some(width)).1)
+        report
+            .filter(|r| reset_visible(*r))
+            .map(|r| reset_text(r, Some(width)).1)
     } else {
         None
     };
@@ -288,6 +274,7 @@ impl Panel {
 
 #[cfg(test)]
 mod tests {
+    use crate::usage::merge;
     use super::*;
     use crate::endpoint::ClientEndpointId;
     use crate::shell::tests::{frame_rows, state_with_remote};
@@ -595,7 +582,9 @@ mod tests {
         state.edit_endpoint_snapshot(&remote, |s| s.codex_reset = Some(reset));
         state.mark_endpoint_disconnected(&remote);
         let frame = state.compose(120, 40).expect("disconnected");
-        assert!(!frame_rows(&frame).join("\n").contains(SOURCE));
+        let rows = frame_rows(&frame);
+        assert!(!rows.join("\n").contains(SOURCE));
+        assert!(!figure(&rows));
     }
 
     #[test]

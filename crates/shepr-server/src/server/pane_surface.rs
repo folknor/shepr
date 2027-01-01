@@ -170,7 +170,7 @@ pub(super) fn render_pane_surface(
             metadata.apply(&mut surface_pane);
             if let Some(card) = crate::ui::RestoreCard::new(record.terminal(), pane.content_rect) {
                 surface_pane.mouse_reporting = true;
-                surface_pane.restore_buttons = Some(card.buttons.map(surface_rect));
+                surface_pane.restore_buttons = Some(card.buttons.hits);
             }
             panes.push(surface_pane);
             pane_identities.push(ClientPaneIdentity {
@@ -224,4 +224,43 @@ pub(super) fn render_pane_surface(
         splits,
         pane_identities,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use shepr_core::{geometry::PaneGeometry, scrollback::ScrollbackBudget};
+    use shepr_vt::{Point, ScreenRow, Terminal};
+
+    // The client receives plain selection text. Check its grid units against
+    // the emulator's actual cells before the surface renderer shapes them.
+    #[test]
+    fn word_selection_rows_preserve_grid_columns() {
+        for (prefix, start) in [
+            ("\u{2764}\u{fe0f} ", 2),
+            ("\u{1f469}\u{200d}\u{1f4bb} ", 5),
+            ("e\u{301} ", 2),
+            ("\u{754c} ", 3),
+        ] {
+            let mut terminal = Terminal::new(
+                PaneGeometry::cells_only(32, 4),
+                ScrollbackBudget::new(0),
+            );
+            terminal.write(format!("{prefix}agent").as_bytes());
+            let point = |col| Point::new(ScreenRow(0), col);
+            let row = terminal
+                .selection_text(point(0), point(u16::MAX))
+                .expect("retained row");
+            let before = row.strip_suffix("agent").expect("following word");
+            assert_eq!(
+                shepr_term::width::unicode_text_width(before),
+                usize::from(start)
+            );
+            assert_eq!(
+                terminal
+                    .selection_text(point(start), point(start + 4))
+                    .as_deref(),
+                Ok("agent")
+            );
+        }
+    }
 }

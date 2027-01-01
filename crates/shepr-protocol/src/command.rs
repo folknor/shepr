@@ -260,7 +260,7 @@ macro_rules! define_endpoint_commands {
     (
         loop_commands {
             $(
-                $loop_variant:ident($loop_params:ty) => $loop_name:literal {
+                $loop_variant:ident($loop_params:ty) -> $loop_reply:ty => $loop_name:literal {
                     clears_workspace_highlight: $loop_focus:literal,
                     changes_topology: $loop_topology:literal,
                     claims_shell_geometry: $loop_geometry:literal,
@@ -269,7 +269,7 @@ macro_rules! define_endpoint_commands {
         }
         app_commands {
             $(
-                $app_variant:ident($app_params:ty) => $app_name:literal {
+                $app_variant:ident($app_params:ty) -> $app_reply:ty => $app_name:literal {
                     clears_workspace_highlight: $app_focus:literal,
                     changes_topology: $app_topology:literal,
                     claims_shell_geometry: $app_geometry:literal,
@@ -298,10 +298,16 @@ macro_rules! define_endpoint_commands {
             $($app_variant($app_params),)+
         }
 
+        /// Server dispatch pairs each request with its only success payload.
+        /// Client-side constructors of EndpointAppCommand need no responder.
+        pub enum EndpointAppRequest {
+            $($app_variant($app_params, Responder<$app_reply>),)+
+        }
+
         /// Commands answered or delegated by the server loop itself.
         #[derive(Debug, Clone, PartialEq)]
         pub enum EndpointLoopCommand {
-            $($loop_variant($loop_params),)+
+            $($loop_variant($loop_params, Responder<$loop_reply>),)+
         }
 
         impl From<EndpointAppCommand> for EndpointCommand {
@@ -351,7 +357,9 @@ macro_rules! define_endpoint_commands {
                 match self {
                     $(
                         Self::$loop_variant(params) => {
-                            Err(EndpointLoopCommand::$loop_variant(params))
+                            Err(EndpointLoopCommand::$loop_variant(
+                                params, Responder(std::marker::PhantomData),
+                            ))
                         }
                     )+
                     $(
@@ -364,6 +372,17 @@ macro_rules! define_endpoint_commands {
         }
 
         impl CommandKind {
+            /// Check the wire envelope against the request that owns it.
+            pub fn accepts_reply(self, reply: &EndpointReply) -> bool {
+                match self {
+                    $(Self::$loop_variant => Responder::<$loop_reply>::accepts(reply),)+
+                    $(Self::$app_variant => Responder::<$app_reply>::accepts(reply),)+
+                }
+            }
+
+            #[cfg(test)]
+            const ALL: &[Self] = &[$(Self::$loop_variant,)+ $(Self::$app_variant,)+];
+
             pub fn name(self) -> &'static str {
                 match self {
                     $(Self::$loop_variant => $loop_name,)+
@@ -373,6 +392,14 @@ macro_rules! define_endpoint_commands {
         }
 
         impl EndpointAppCommand {
+            pub fn with_responder(self) -> EndpointAppRequest {
+                match self {
+                    $(Self::$app_variant(params) => EndpointAppRequest::$app_variant(
+                        params, Responder(std::marker::PhantomData),
+                    ),)+
+                }
+            }
+
             pub fn traits(&self) -> EndpointCommandTraits {
                 match self {
                     $(
@@ -391,7 +418,7 @@ macro_rules! define_endpoint_commands {
             /// The loop-owned command's dotted name, for a rejected test-only app call.
             pub fn name(&self) -> &'static str {
                 match self {
-                    $(Self::$loop_variant(_) => $loop_name,)+
+                    $(Self::$loop_variant(..) => $loop_name,)+
                 }
             }
         }
@@ -616,159 +643,159 @@ impl std::fmt::Debug for MasterMessage {
 
 define_endpoint_commands! {
     loop_commands {
-        Interrupt(InterruptParams) => "pane.interrupt" {
+        Interrupt(InterruptParams) -> InterruptReply => "pane.interrupt" {
             clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: false,
         };
-        Observe(ObserverRequest) => "pane.observe" {
+        Observe(ObserverRequest) -> ObserverReply => "pane.observe" {
             clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: false,
         };
-        Master(MasterMessage) => "master" {
+        Master(MasterMessage) -> MasterMessage => "master" {
             clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: false,
         };
-        Names(crate::names::Query) => "names" {
+        Names(crate::names::Query) -> Box<crate::names::Answer> => "names" {
             clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: false,
         };
-        ClientShellSurfaceSet(ClientShellSurfaceSetParams) => "client_shell.surface.set" {
+        ClientShellSurfaceSet(ClientShellSurfaceSetParams) -> SurfaceSetReply => "client_shell.surface.set" {
             clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: false,
         };
     }
     app_commands {
-        WorkspaceCreate(WorkspaceCreateParams) => "workspace.create" {
+        WorkspaceCreate(WorkspaceCreateParams) -> Done => "workspace.create" {
             clears_workspace_highlight: true,
             changes_topology: true,
             claims_shell_geometry: true,
         };
-        WorkspaceFocus(WorkspaceTarget) => "workspace.focus" {
+        WorkspaceFocus(WorkspaceTarget) -> WorkspaceInfoReply => "workspace.focus" {
             clears_workspace_highlight: true,
             changes_topology: false,
             claims_shell_geometry: true,
         };
         // Focuses the workspace and unzooms it, so it shows its whole layout.
-        WorkspaceShow(WorkspaceTarget) => "workspace.show" {
+        WorkspaceShow(WorkspaceTarget) -> WorkspaceInfoReply => "workspace.show" {
             clears_workspace_highlight: true,
             changes_topology: false,
             claims_shell_geometry: true,
         };
-        WorkspaceRename(WorkspaceRenameParams) => "workspace.rename" {
+        WorkspaceRename(WorkspaceRenameParams) -> WorkspaceInfoReply => "workspace.rename" {
             clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: true,
         };
-        WorkspaceMove(WorkspaceMoveParams) => "workspace.move" {
+        WorkspaceMove(WorkspaceMoveParams) -> Done => "workspace.move" {
             clears_workspace_highlight: false,
             changes_topology: true,
             claims_shell_geometry: true,
         };
-        WorkspaceClose(WorkspaceCloseParams) => "workspace.close" {
+        WorkspaceClose(WorkspaceCloseParams) -> Done => "workspace.close" {
             clears_workspace_highlight: true,
             changes_topology: true,
             claims_shell_geometry: true,
         };
-        PaneSplit(PaneSplitParams) => "pane.split" {
+        PaneSplit(PaneSplitParams) -> PaneInfoReply => "pane.split" {
             clears_workspace_highlight: true,
             changes_topology: true,
             claims_shell_geometry: true,
         };
         // The swap focuses its source pane and navigates to its workspace.
-        PaneSwap(PaneSwapParams) => "pane.swap" {
+        PaneSwap(PaneSwapParams) -> Done => "pane.swap" {
             clears_workspace_highlight: true,
             changes_topology: false,
             claims_shell_geometry: true,
         };
-        PaneZoom(PaneZoomParams) => "pane.zoom" {
+        PaneZoom(PaneZoomParams) -> Done => "pane.zoom" {
             clears_workspace_highlight: true,
             changes_topology: false,
             claims_shell_geometry: true,
         };
-        LayoutSetSplitRatio(LayoutSetSplitRatioParams) => "layout.set_split_ratio" {
+        LayoutSetSplitRatio(LayoutSetSplitRatioParams) -> Done => "layout.set_split_ratio" {
             clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: true,
         };
         // Evens out every split of the workspace's tiled layout in one edit.
-        LayoutEqualize(WorkspaceTarget) => "layout.equalize" {
+        LayoutEqualize(WorkspaceTarget) -> Done => "layout.equalize" {
             clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: true,
         };
-        PaneFocusDirection(PaneFocusDirectionParams) => "pane.focus_direction" {
+        PaneFocusDirection(PaneFocusDirectionParams) -> Done => "pane.focus_direction" {
             clears_workspace_highlight: true,
             changes_topology: false,
             claims_shell_geometry: true,
         };
-        PaneResize(PaneResizeParams) => "pane.resize" {
+        PaneResize(PaneResizeParams) -> Done => "pane.resize" {
             clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: true,
         };
-        PaneScroll(PaneScrollParams) => "pane.scroll" {
+        PaneScroll(PaneScrollParams) -> PaneInfoReply => "pane.scroll" {
             clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: true,
         };
-        PaneClear(PaneTarget) => "pane.clear" {
+        PaneClear(PaneTarget) -> Done => "pane.clear" {
             clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: true,
         };
-        PaneSelectionRead(PaneSelectionReadParams) => "pane.selection.read" {
+        PaneSelectionRead(PaneSelectionReadParams) -> PaneSelectionReply => "pane.selection.read" {
             clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: false,
         };
-        PaneCopyMotion(PaneCopyMotionParams) => "pane.copy_motion" {
+        PaneCopyMotion(PaneCopyMotionParams) -> PaneCopyMotionReply => "pane.copy_motion" {
             clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: false,
         };
-        PaneCopySearch(PaneCopySearchParams) => "pane.copy_search" {
+        PaneCopySearch(PaneCopySearchParams) -> PaneCopySearchReply => "pane.copy_search" {
             clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: false,
         };
-        PaneFocus(PaneTarget) => "pane.focus" {
+        PaneFocus(PaneTarget) -> PaneInfoReply => "pane.focus" {
             clears_workspace_highlight: true,
             changes_topology: false,
             claims_shell_geometry: true,
         };
         // Focuses the pane and zooms its workspace on it, never toggling an
         // existing zoom off.
-        PaneShow(PaneTarget) => "pane.show" {
+        PaneShow(PaneTarget) -> PaneInfoReply => "pane.show" {
             clears_workspace_highlight: true,
             changes_topology: false,
             claims_shell_geometry: true,
         };
-        PaneInputSet(PaneInputSetParams) => "pane.input.set" {
+        PaneInputSet(PaneInputSetParams) -> Done => "pane.input.set" {
             clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: true,
         };
-        PaneRename(PaneRenameParams) => "pane.rename" {
+        PaneRename(PaneRenameParams) -> PaneInfoReply => "pane.rename" {
             clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: true,
         };
-        PaneRestore(PaneTarget) => "pane.restore" {
+        PaneRestore(PaneTarget) -> Done => "pane.restore" {
             clears_workspace_highlight: false,
             changes_topology: false,
             claims_shell_geometry: true,
         };
-        PaneDiscard(PaneTarget) => "pane.discard" {
+        PaneDiscard(PaneTarget) -> Done => "pane.discard" {
             clears_workspace_highlight: true,
             changes_topology: true,
             claims_shell_geometry: true,
         };
-        PaneClose(PaneTarget) => "pane.close" {
+        PaneClose(PaneTarget) -> Done => "pane.close" {
             clears_workspace_highlight: true,
             changes_topology: true,
             claims_shell_geometry: true,
@@ -776,43 +803,122 @@ define_endpoint_commands! {
     }
 }
 
-/// The successful result of an [`EndpointCommand`], carrying what the client
-/// shell reads. A command the client shell only acknowledges (a moved workspace, a
-/// swapped pane, a new split ratio) answers `Done`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum EndpointReply {
+/// Only routing constructs a responder. Its payload type stays attached
+/// to the request even if the answer is produced by a background worker.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Responder<T>(std::marker::PhantomData<T>);
+
+impl<T: Into<EndpointReply>> Responder<T> {
+    pub fn respond(self, payload: T) -> EndpointReply {
+        payload.into()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Done;
+
+// Keep the positional wire variants and their payload conversions together.
+// Tuple variants already have a payload type. Named fields also define the
+// struct consumed by the handler and the client continuation.
+macro_rules! endpoint_replies {
+    (
+        $($tuple:ident($payload:ty),)+
+        @done
+        $($(#[$doc:meta])* $variant:ident => $name:ident { $($field:ident: $ty:ty),+ $(,)? };)+
+    ) => {
+        /// The successful result of an EndpointCommand.
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        pub enum EndpointReply {
+            $($tuple($payload),)+
+            Done,
+            $($(#[$doc])* $variant { $($field: $ty,)+ },)+
+        }
+
+        impl From<Done> for EndpointReply {
+            fn from(_: Done) -> Self {
+                Self::Done
+            }
+        }
+
+        impl Responder<Done> {
+            fn accepts(reply: &EndpointReply) -> bool {
+                matches!(reply, EndpointReply::Done)
+            }
+        }
+
+        $(
+            impl From<$payload> for EndpointReply {
+                fn from(payload: $payload) -> Self {
+                    Self::$tuple(payload)
+                }
+            }
+
+            impl Responder<$payload> {
+                fn accepts(reply: &EndpointReply) -> bool {
+                    matches!(reply, EndpointReply::$tuple(_))
+                }
+            }
+        )+
+
+        $(
+            #[derive(Debug, Clone, PartialEq, Eq)]
+            pub struct $name { $(pub $field: $ty,)+ }
+
+            impl From<$name> for EndpointReply {
+                fn from(payload: $name) -> Self {
+                    Self::$variant { $($field: payload.$field,)+ }
+                }
+            }
+
+            impl Responder<$name> {
+                fn accepts(reply: &EndpointReply) -> bool {
+                    matches!(reply, EndpointReply::$variant { .. })
+                }
+            }
+
+            impl TryFrom<EndpointReply> for $name {
+                type Error = EndpointError;
+                fn try_from(reply: EndpointReply) -> Result<Self, Self::Error> {
+                    match reply {
+                        EndpointReply::$variant { $($field,)+ } => Ok(Self { $($field,)+ }),
+                        _ => Err(EndpointError::Internal(concat!(
+                            "endpoint returned an unexpected ", stringify!($variant), " result"
+                        ).into())),
+                    }
+                }
+            }
+        )+
+    };
+}
+
+endpoint_replies! {
     Interrupt(InterruptReply),
     Observed(ObserverReply),
     Master(MasterMessage),
     Names(Box<crate::names::Answer>),
-    Done,
-    PaneInfo {
-        pane: Box<PaneInfo>,
-    },
-    WorkspaceInfo {
-        workspace: WorkspaceInfo,
-    },
-    PaneSelection {
+    @done
+    PaneInfo => PaneInfoReply { pane: Box<PaneInfo> };
+    WorkspaceInfo => WorkspaceInfoReply { workspace: WorkspaceInfo };
+    PaneSelection => PaneSelectionReply {
         screen_generation: u64,
         pane_id: PublicPaneId,
         text: String,
-    },
-    PaneCopyMotion {
+    };
+    PaneCopyMotion => PaneCopyMotionReply {
         screen_generation: u64,
         pane_id: PublicPaneId,
         cursor: PaneTextPoint,
-    },
-    PaneCopySearch {
+    };
+    PaneCopySearch => PaneCopySearchReply {
         screen_generation: u64,
         pane_id: PublicPaneId,
         search: PaneCopySearch,
-    },
-    /// Acknowledgement for the client-shell surface interest lease. Its
-    /// revision-bearing result can establish an activation floor.
-    ClientShellSurfaceSet {
+    };
+    /// The surface interest lease revision can establish an activation floor.
+    ClientShellSurfaceSet => SurfaceSetReply {
         active: bool,
         projection_revision: crate::ProjectionRevision,
-    },
+    };
 }
 
 /// Why an [`EndpointCommand`] failed.
@@ -860,74 +966,6 @@ impl std::fmt::Display for EndpointError {
 }
 
 impl std::error::Error for EndpointError {}
-
-/// Reply payloads consumed by shell continuations. Decode the wire sum at the
-/// request boundary, before calling a continuation with its specific payload.
-macro_rules! endpoint_reply_payloads {
-    ($($name:ident => $variant:ident { $($field:ident: $ty:ty),+ } ;)+) => {
-        $(#[derive(Debug, Clone, PartialEq, Eq)]
-        pub struct $name { $(pub $field: $ty,)+ }
-        impl TryFrom<EndpointReply> for $name {
-            type Error = EndpointError;
-            fn try_from(reply: EndpointReply) -> Result<Self, Self::Error> {
-                match reply {
-                    EndpointReply::$variant { $($field,)+ } => Ok(Self { $($field,)+ }),
-                    _ => Err(EndpointError::Internal(concat!(
-                        "endpoint returned an unexpected ", stringify!($variant), " result"
-                    ).into())),
-                }
-            }
-        })+
-    };
-}
-endpoint_reply_payloads! {
-    PaneInfoReply => PaneInfo { pane: Box<PaneInfo> };
-    PaneSelectionReply => PaneSelection { screen_generation: u64, pane_id: PublicPaneId, text: String };
-    PaneCopyMotionReply => PaneCopyMotion { screen_generation: u64, pane_id: PublicPaneId, cursor: PaneTextPoint };
-    PaneCopySearchReply => PaneCopySearch { screen_generation: u64, pane_id: PublicPaneId, search: PaneCopySearch };
-}
-
-impl CommandKind {
-    /// Checks the dynamic wire envelope against the request that owns it.
-    pub fn accepts_reply(self, reply: &EndpointReply) -> bool {
-        match self {
-            Self::Interrupt => matches!(reply, EndpointReply::Interrupt(_)),
-            Self::Observe => matches!(reply, EndpointReply::Observed(_)),
-            Self::Master => matches!(reply, EndpointReply::Master(_)),
-            Self::Names => matches!(reply, EndpointReply::Names(_)),
-            Self::ClientShellSurfaceSet => {
-                matches!(reply, EndpointReply::ClientShellSurfaceSet { .. })
-            }
-            Self::WorkspaceFocus | Self::WorkspaceShow | Self::WorkspaceRename => {
-                matches!(reply, EndpointReply::WorkspaceInfo { .. })
-            }
-            Self::PaneSplit
-            | Self::PaneFocus
-            | Self::PaneShow
-            | Self::PaneRename
-            | Self::PaneScroll => {
-                matches!(reply, EndpointReply::PaneInfo { .. })
-            }
-            Self::PaneSelectionRead => matches!(reply, EndpointReply::PaneSelection { .. }),
-            Self::PaneCopyMotion => matches!(reply, EndpointReply::PaneCopyMotion { .. }),
-            Self::PaneCopySearch => matches!(reply, EndpointReply::PaneCopySearch { .. }),
-            Self::WorkspaceCreate
-            | Self::WorkspaceMove
-            | Self::WorkspaceClose
-            | Self::PaneSwap
-            | Self::PaneZoom
-            | Self::LayoutSetSplitRatio
-            | Self::LayoutEqualize
-            | Self::PaneFocusDirection
-            | Self::PaneResize
-            | Self::PaneClear
-            | Self::PaneInputSet
-            | Self::PaneRestore
-            | Self::PaneDiscard
-            | Self::PaneClose => matches!(reply, EndpointReply::Done),
-        }
-    }
-}
 
 #[cfg(test)]
 mod reply_contract_tests {
@@ -1030,16 +1068,125 @@ mod reply_contract_tests {
     }
 
     #[test]
-    fn command_contract_checks_even_acknowledgement_only_work() {
-        let selection = EndpointReply::PaneSelection {
-            screen_generation: 7,
-            pane_id: "w1:p1".parse().expect("pane id"),
-            text: String::new(),
-        };
-        assert!(CommandKind::PaneSelectionRead.accepts_reply(&selection));
-        assert!(!CommandKind::PaneSelectionRead.accepts_reply(&EndpointReply::Done));
-        assert!(CommandKind::WorkspaceClose.accepts_reply(&EndpointReply::Done));
-        assert!(!CommandKind::WorkspaceClose.accepts_reply(&selection));
+    fn every_command_accepts_only_its_success_payload() {
+        use CommandKind as K;
+        use EndpointReply as R;
+
+        let pane_id = "w1:p1".parse().expect("pane id");
+        let contracts: &[(R, &[K])] = &[
+            (
+                R::Interrupt(InterruptReply::new(1, Ok::<(), &str>(()))),
+                &[K::Interrupt],
+            ),
+            (
+                R::Observed(ObserverReply {
+                    id: 1,
+                    result: Ok(Observation::Unchanged),
+                }),
+                &[K::Observe],
+            ),
+            (
+                R::Master(MasterMessage {
+                    id: 1,
+                    body: String::new(),
+                }),
+                &[K::Master],
+            ),
+            (
+                R::Names(Box::new(crate::names::Answer {
+                    id: 1,
+                    result: crate::names::ResultData::Unavailable,
+                })),
+                &[K::Names],
+            ),
+            (
+                R::ClientShellSurfaceSet {
+                    active: true,
+                    projection_revision: crate::ProjectionRevision::ZERO,
+                },
+                &[K::ClientShellSurfaceSet],
+            ),
+            (
+                R::WorkspaceInfo {
+                    workspace: WorkspaceInfo {
+                        workspace_id: WorkspaceId::from_number(1).expect("workspace"),
+                        label: String::new(),
+                        pane_count: 1,
+                        agent_status: AgentStatus::Idle,
+                    },
+                },
+                &[K::WorkspaceFocus, K::WorkspaceShow, K::WorkspaceRename],
+            ),
+            (
+                R::PaneInfo {
+                    pane: Box::new(PaneInfo {
+                        pane_id,
+                        scroll: None,
+                    }),
+                },
+                &[K::PaneSplit, K::PaneFocus, K::PaneShow, K::PaneRename, K::PaneScroll],
+            ),
+            (
+                R::PaneSelection {
+                    screen_generation: 7,
+                    pane_id,
+                    text: String::new(),
+                },
+                &[K::PaneSelectionRead],
+            ),
+            (
+                R::PaneCopyMotion {
+                    screen_generation: 7,
+                    pane_id,
+                    cursor: PaneTextPoint {
+                        row: shepr_term::AbsRow(0),
+                        col: 0,
+                    },
+                },
+                &[K::PaneCopyMotion],
+            ),
+            (
+                R::PaneCopySearch {
+                    screen_generation: 7,
+                    pane_id,
+                    search: PaneCopySearch {
+                        history_origin: None,
+                        matches: Vec::new(),
+                        total: 0,
+                        current: None,
+                    },
+                },
+                &[K::PaneCopySearch],
+            ),
+            (
+                R::Done,
+                &[
+                    K::WorkspaceCreate,
+                    K::WorkspaceMove,
+                    K::WorkspaceClose,
+                    K::PaneSwap,
+                    K::PaneZoom,
+                    K::LayoutSetSplitRatio,
+                    K::LayoutEqualize,
+                    K::PaneFocusDirection,
+                    K::PaneResize,
+                    K::PaneClear,
+                    K::PaneInputSet,
+                    K::PaneRestore,
+                    K::PaneDiscard,
+                    K::PaneClose,
+                ],
+            ),
+        ];
+        for kind in K::ALL {
+            let mut accepted = 0;
+            for (reply, kinds) in contracts {
+                let accepts = kind.accepts_reply(reply);
+                assert_eq!(accepts, kinds.contains(kind), "{kind:?} with {reply:?}");
+                accepted += usize::from(accepts);
+            }
+            assert_eq!(accepted, 1, "{kind:?}");
+        }
     }
 
     #[test]

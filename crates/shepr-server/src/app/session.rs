@@ -1377,7 +1377,8 @@ mod tests {
             .expect("capture")
             .into_job_with_layout();
         // The worker sees a newer directory than the event loop captured.
-        let published = app.paths.data_dir().to_path_buf();
+        let published = shepr_core::absolute_path::AbsolutePath::new(app.paths.data_dir())
+            .expect("absolute");
         app.terminal_runtimes
             .get(&staying)
             .expect("second runtime")
@@ -1406,8 +1407,7 @@ mod tests {
         };
         let checkpoint = read_layout(&app);
         assert_eq!(checkpoint.len(), 2);
-        let expected = shepr_core::absolute_path::AbsolutePath::new(published).expect("absolute");
-        assert!(checkpoint.contains(&expected));
+        assert!(checkpoint.contains(&published));
         let death = interrupted_death(&app, staying);
         let second = app.prepare_pane_exit(death).prepared;
         assert!(second.is_settled());

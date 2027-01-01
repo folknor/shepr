@@ -1,4 +1,5 @@
 use std::ffi::OsStr;
+use std::path::Path;
 
 use shepr_agent::IntegrationTarget;
 use shepr_platform::{ExecutableStatus, classify_executable};
@@ -103,15 +104,19 @@ fn python3_available_on_server_path() -> bool {
     let path = shepr_core::env::read_os(shepr_core::env::EnvVar::Path)
         .ok()
         .flatten();
-    python3_available_on_path(path.as_deref())
+    // Report only the server's actual PATH. Unset has no entries here,
+    // unlike Git's exec fallback. An empty component means the server's
+    // current directory, even when a pane would launch elsewhere.
+    path.is_some_and(|path| python3_available_on_path(&path, Path::new("."), classify_executable))
 }
 
-fn python3_available_on_path(path: Option<&OsStr>) -> bool {
-    let Some(path) = path else {
-        return false;
-    };
+fn python3_available_on_path(
+    path: &OsStr,
+    cwd: &Path,
+    mut classify: impl FnMut(&Path) -> ExecutableStatus,
+) -> bool {
     std::env::split_paths(path).any(|directory| {
-        classify_executable(&directory.join("python3")) == ExecutableStatus::Executable
+        classify(&cwd.join(directory).join("python3")) == ExecutableStatus::Executable
     })
 }
 
@@ -175,18 +180,46 @@ mod tests {
         let empty = scratch.path().join("empty");
         fs::create_dir_all(&bin).expect("test precondition");
         fs::create_dir_all(&empty).expect("test precondition");
+        let available = |directory: &std::path::Path| {
+            python3_available_on_path(
+                directory.as_os_str(),
+                scratch.path(),
+                super::classify_executable,
+            )
+        };
         let python3 = bin.join("python3");
         fs::create_dir(&python3).expect("directory candidate");
-        assert!(!python3_available_on_path(Some(bin.as_os_str())));
+        assert!(!available(&bin));
         fs::remove_dir(&python3).expect("remove directory candidate");
         fs::write(&python3, "").expect("test precondition");
-        assert!(!python3_available_on_path(Some(bin.as_os_str())));
+        assert!(!available(&bin));
         fs::set_permissions(&python3, fs::Permissions::from_mode(0o755))
             .expect("test precondition");
 
-        assert!(python3_available_on_path(Some(bin.as_os_str())));
-        assert!(!python3_available_on_path(Some(empty.as_os_str())));
+        assert!(available(&bin));
+        assert!(!available(&empty));
+        let relative = std::ffi::OsStr::new("bin");
+        assert!(python3_available_on_path(
+            relative,
+            scratch.path(),
+            super::classify_executable
+        ));
+        assert!(!python3_available_on_path(
+            relative,
+            &empty,
+            super::classify_executable
+        ));
+        // Simulate execute access denied by the mount despite the mode.
+        assert!(!python3_available_on_path(
+            relative,
+            scratch.path(),
+            |candidate| {
+                assert_eq!(candidate, python3.as_path());
+                super::ExecutableStatus::NotExecutable
+            }
+        ));
     }
+
     #[test]
     fn current_integrations_skip_launch_installation_for_every_target() {
         use super::{install_if_present, install_target};

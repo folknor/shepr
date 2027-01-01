@@ -11,6 +11,23 @@ use shepr_api::{
 };
 use shepr_termio::input::raw_input::RawInputEvent;
 
+#[test]
+fn master_route_tracks_configuration_and_connection() {
+    use crate::endpoint::EndpointFailureStatus;
+    let (absent, _) = state_with_remote();
+    assert_eq!(absent.master_status(), MasterStatus::Unconfigured);
+    let (mut state, id) = state_with_machines(&[machine_named("Speilegg", "test.invalid")]);
+    let guide = include_str!("../../../../../docs/drive.md");
+    assert!(guide.contains(&format!("Master lives on {HOST}.")));
+    assert_eq!(state.master_status(), MasterStatus::Unknown);
+    assert!(state.handle_input_bytes(b"\x01m").requests.is_empty());
+    assert!(state.master_open());
+    assert!(!draw(&mut state).contains("Master offline"));
+    state.set_endpoint_status(&id, EndpointFailureStatus::Reconnecting);
+    assert_eq!(state.master_status(), MasterStatus::Offline);
+    assert!(draw(&mut state).contains(&format!("Master offline. Check {HOST}")));
+}
+
 fn shell() -> ClientShellState {
     let (mut state, _) = state_with_machines(&[machine_named("Speilegg", "test.invalid")]);
     let opened = state.handle_input_bytes(b"\x01m");
@@ -299,7 +316,8 @@ fn offline_master_keeps_draft_and_never_uses_the_selected_machine() {
     key(&mut state, KeyCode::Enter);
     assert!(step(&mut state).is_none());
     let frame = draw(&mut state);
-    assert!(frame.contains("Master unavailable") && frame.contains("keep"));
+    assert!(frame.contains(&format!("Configure {HOST} in client.toml")));
+    assert!(frame.contains("keep"));
     assert!(!frame.contains("LIVE"));
     assert!(state.master_deadline().is_none());
     key(&mut state, KeyCode::Esc);

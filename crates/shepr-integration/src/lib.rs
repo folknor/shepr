@@ -38,17 +38,51 @@ mod types;
 
 pub use actions::install_present_integrations;
 pub use env::AgentIntegrationPaths;
+pub use limits::DRIVE_IO;
 pub use registry::{Reporter, bundled_reporters};
 pub(crate) use types::{IntegrationStatus, IntegrationStatusKind};
 
 const PI_EXTENSION_INSTALL_NAME: &str = "shepr-agent-state.ts";
 const OMP_EXTENSION_INSTALL_NAME: &str = "shepr-omp-agent-state.ts";
 
+/// Linux abstract socket name before the single-use offer.
+pub const DRIVE_ADDRESS: &str = "\0shepr-drive-";
+const TAG_START: &str = "[shepr ";
+const TAG_END: &str = "] ";
+
+/// The server retains this exact string until receipt. A hook can only
+/// recognise the envelope and must never forward an arbitrary draft.
+pub fn tagged_prompt(id: &str, text: &str) -> String {
+    format!("{TAG_START}{id}{TAG_END}{text}")
+}
+
+/// JSON strings and integers are also Python literals. Keep both commands
+/// standalone, including when the installer and agent have different homes.
+fn drive_code(target: shepr_agent::IntegrationTarget, script: &str) -> String {
+    use shepr_core::env::{ChildEnv, EnvVar, SHEPR_ENV_IN_PANE};
+    use shepr_core::limits::{DRIVE_OFFER_BYTES, MAX_CLIENT_REQUEST_BYTES, MAX_DRIVE_PROMPT_BYTES};
+
+    let contract = serde_json::json!({
+        "tag": TAG_START, "separator": TAG_END, "prompt_bytes": MAX_DRIVE_PROMPT_BYTES,
+        "address": DRIVE_ADDRESS, "offer_bytes": DRIVE_OFFER_BYTES,
+        "request_bytes": MAX_CLIENT_REQUEST_BYTES, "source": target.source(),
+        "socket": EnvVar::SheprSocketPath.name(), "pane": ChildEnv::SheprPaneId.name(),
+        "profile": EnvVar::SheprBuildProfile.name(), "env": EnvVar::SheprEnv.name(),
+        "inside": SHEPR_ENV_IN_PANE, "worker": ChildEnv::HrafnarWorkerRun.name(),
+        "api_wait": DRIVE_IO.as_secs() + 1, "accept_wait": DRIVE_IO.as_secs() + 2,
+        "lifetime": limits::DRIVE_WAIT_SECONDS,
+    });
+    format!(
+        "DRIVE = {contract}\n{}\n{script}",
+        include_str!("drive_common.py")
+    )
+}
+
 /// Only this interactive invocation gets the completion reporter.
 pub fn codex_drive_notify() -> String {
-    let code = concat!(
-        include_str!("drive_common.py"),
-        include_str!("codex_notify.py")
+    let code = drive_code(
+        shepr_agent::IntegrationTarget::Codex,
+        include_str!("codex_notify.py"),
     );
     let command = serde_json::json!(["/usr/bin/python3", "-I", "-c", code]);
     format!("notify={command}")
@@ -58,13 +92,16 @@ const CLAUDE_DRIVE_MARKER: &str = "# shepr:claude-drive\n";
 
 /// Claude executes this hook without terminal input. Dev launches carry it
 /// in process-local settings, leaving the user's config untouched.
-pub fn claude_drive_hook(profile: &str) -> serde_json::Value {
-    let code = concat!(include_str!("drive_common.py"), include_str!("drive.py"));
+pub fn claude_drive_hook(profile: shepr_paths::BuildProfile) -> serde_json::Value {
+    let code = drive_code(
+        shepr_agent::IntegrationTarget::Claude,
+        include_str!("drive.py"),
+    );
     serde_json::json!([{"hooks":[{
         "type":"command",
-        "command": format!("{CLAUDE_DRIVE_MARKER}exec /usr/bin/python3 -I -c {} {}", shepr_core::shell_quote::quote(code), shepr_core::shell_quote::quote(profile)),
+        "command": format!("{CLAUDE_DRIVE_MARKER}exec /usr/bin/python3 -I -c {} {}", shepr_core::shell_quote::quote(&code), profile.marker()),
         "asyncRewake":true,
-        "timeout":86400
+        "timeout":limits::DRIVE_STOP_SECONDS
     }]}])
 }
 

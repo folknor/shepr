@@ -75,11 +75,16 @@ impl Clients {
             }
             Some(clients)
         });
-        self.update(clients.unwrap_or_default(), now)
+        self.update(clients, now)
     }
 
-    // NVML can skip DRM ticks. Only the interval between these counters counts.
-    fn update(&mut self, clients: HashMap<(String, u64), Client>, now: Instant) -> Gpu {
+    // A failed scan says nothing about client lifetime. Keep both counters
+    // and time until the next complete scan, just as when NVML skips a tick.
+    // A successful empty or ambiguous scan still ends continuity.
+    fn update(&mut self, clients: Option<HashMap<(String, u64), Client>>, now: Instant) -> Gpu {
+        let Some(clients) = clients else {
+            return Gpu::default();
+        };
         let seconds = self
             .last
             .replace(now)
@@ -134,17 +139,18 @@ mod tests {
             (0..2).filter_map(move |_|parse(&format!("drm-pdev: A\ndrm-client-id: 3\ndrm-resident-vram0: 12 KiB\ndrm-engine-render: {n} ns"))).collect()
         };
         let start = Instant::now();
-        let first = drm.update(sample(0), start);
+        let first = drm.update(Some(sample(0)), start);
         assert_eq!(first.process_bytes, Some(12288));
         assert!(first.process_percent.is_none());
-        // Full NVML at one second skips the middle observation.
+        let missing = drm.update(None, start + std::time::Duration::from_secs(1));
+        assert!(missing.process_percent.is_none() && missing.process_bytes.is_none());
         let later = start + std::time::Duration::from_secs(2);
         assert_eq!(
-            drm.update(sample(500000000), later).process_percent,
+            drm.update(Some(sample(500000000)), later).process_percent,
             Some(25.)
         );
         assert!(
-            drm.update(sample(1), later + std::time::Duration::from_secs(1))
+            drm.update(Some(sample(1)), later + std::time::Duration::from_secs(1))
                 .process_percent
                 .is_none()
         );
@@ -155,6 +161,6 @@ mod tests {
         assert!(parse(unplaced).is_none());
         let mut both = sample(1);
         both.insert(("B".to_owned(), 3), Client::default());
-        assert!(drm.update(both, later).process_bytes.is_none());
+        assert!(drm.update(Some(both), later).process_bytes.is_none());
     }
 }

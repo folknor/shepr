@@ -52,7 +52,7 @@ after the build lock is released. `start --hold` works in containers
 that destroy detached processes. Save the printed instance name for
 subsequent calls. Unused instances expire after 600 seconds by default.
 
-Inspect screenshots in target/dev-web/NAME. A one-shot run adds a settled
+Inspect screenshots in .local/dev-web/NAME. A one-shot run adds a settled
 final picture. Failed steps try to save a failure picture, and an interactive
 session stays available. Logs include browser console and network errors,
 server output and mock calls. Remove your own reports when finished.

@@ -44,16 +44,23 @@ struct Prompt {
 
 impl Prompt {
     fn new(text: &str) -> Result<Self, ApiError> {
+        Self::allocate(text, identifier)
+    }
+
+    fn allocate(
+        text: &str,
+        next_id: impl FnOnce() -> Result<String, ApiError>,
+    ) -> Result<Self, ApiError> {
         if !valid_prompt(text) {
             return Err(ApiError::new(
                 ApiErrorCode::InvalidPrompt,
                 "expected nonempty prompt within byte limit",
             ));
         }
-        let id = identifier()?;
+        let id = next_id()?;
         Ok(Self {
             transport: None,
-            expected: Some(format!("[shepr {id}] {text}")),
+            expected: Some(shepr_integration::tagged_prompt(&id, text)),
             id,
         })
     }
@@ -98,21 +105,28 @@ fn invalid(message: &'static str) -> ApiError {
 }
 
 fn identifier() -> Result<String, ApiError> {
-    uuid().map_err(|_| ApiError::new(ApiErrorCode::ServerUnavailable, "cannot allocate drive id"))
+    let token = || {
+        unpredictable_token().map_err(|error| {
+            shepr_platform::structured_log!(
+                WARN, event = agent.drive_transport, outcome = Error,
+                stage = "identifier", %error, "cannot allocate drive id"
+            );
+            ApiError::new(ApiErrorCode::ServerUnavailable, "cannot allocate drive id")
+        })
+    };
+    Ok(uuid(token()?, token()?))
 }
 
 /// Claude's session ids are RFC 4122 version 4 UUIDs.
-fn uuid() -> std::io::Result<String> {
-    let high = unpredictable_token()?;
-    let low = unpredictable_token()?;
-    Ok(format!(
+fn uuid(high: u64, low: u64) -> String {
+    format!(
         "{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}",
         high >> 32,
         (high >> 16) & 0xffff,
         high & 0x0fff,
         (low >> 48) & 0x3fff | 0x8000,
         low & 0xffff_ffff_ffff,
-    ))
+    )
 }
 
 fn creation_error(failure: CreationFailure) -> ApiError {
@@ -483,7 +497,7 @@ fn launch_arguments(
             let id = identifier()?;
             let mut args = vec!["--session-id".into(), id.clone()];
             if BuildProfile::current() == BuildProfile::Dev {
-                let hook = shepr_integration::claude_drive_hook(BuildProfile::Dev.marker());
+                let hook = shepr_integration::claude_drive_hook(BuildProfile::Dev);
                 args.extend([
                     "--settings".into(),
                     serde_json::json!({"hooks":{"Stop":hook}}).to_string(),

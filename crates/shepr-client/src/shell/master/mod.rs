@@ -102,20 +102,25 @@ impl ClientShellState {
             .min()
     }
 
-    pub(in crate::shell) fn master_status(&self) -> MasterStatus {
+    fn master_route(&self) -> Result<WindowTarget, MasterStatus> {
         let Some(endpoint) = self
             .window_endpoints()
             .find(|e| e.label.eq_ignore_ascii_case(HOST))
         else {
-            return MasterStatus::Unconfigured;
+            return Err(MasterStatus::Unconfigured);
         };
-        if endpoint.target.is_none() {
-            return MasterStatus::Offline;
-        }
+        endpoint.target.ok_or(MasterStatus::Offline)
+    }
+
+    pub(in crate::shell) fn master_status(&self) -> MasterStatus {
+        let target = match self.master_route() {
+            Ok(target) => target,
+            Err(reason) => return reason,
+        };
         self.chat
             .as_ref()
             // A new connection has not been asked yet.
-            .filter(|chat| chat.target == endpoint.target)
+            .filter(|chat| chat.target.as_ref() == Some(&target))
             .and_then(|chat| chat.seen)
             .map_or(MasterStatus::Unknown, MasterStatus::Seen)
     }
@@ -139,10 +144,7 @@ impl ClientShellState {
         now: Instant,
         send: impl FnOnce(&WindowTarget, MasterMessage) -> bool,
     ) -> bool {
-        let target = self
-            .window_endpoints()
-            .find(|e| e.label.eq_ignore_ascii_case(HOST))
-            .and_then(|e| e.target);
+        let target = self.master_route().ok();
         if self.chat.is_none() && (self.config.native_window || target.is_none()) {
             return false;
         }

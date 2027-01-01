@@ -38,6 +38,7 @@ use crate::UsableCwd;
 use crate::events::AppEvent;
 use crate::render_signal::{PaneRenderSlot, RenderSignal};
 use crate::workspace::SurfaceChange;
+use shepr_core::absolute_path::AbsolutePath;
 use shepr_core::layout::PaneId;
 use shepr_pty::ChildIo;
 use shepr_pty::actor::{
@@ -247,19 +248,19 @@ impl PaneRuntime {
     /// production calls to this fixture seam.
     pub fn test_seed_cwd_state(
         &self,
-        reported: Option<(std::path::PathBuf, Option<std::path::PathBuf>)>,
-        remembered: Option<std::path::PathBuf>,
+        reported: Option<(AbsolutePath, Option<AbsolutePath>)>,
+        remembered: Option<AbsolutePath>,
     ) {
         let generation = 0;
         *shepr_core::locks::lock_auxiliary(&self.cwd.reported) =
-            reported.map(|(path, shell_cwd_at_report)| ReportedCwd {
-                path,
+            reported.map(|(logical, shell_cwd_at_report)| ReportedCwd {
+                logical,
                 shell_cwd_at_report,
                 generation,
             });
         *shepr_core::locks::lock_auxiliary(&self.cwd.remembered) =
-            remembered.map(|path| PersistedCwd {
-                path,
+            remembered.map(|shell_cwd| PersistedCwd {
+                shell_cwd,
                 report_generation: Some(generation),
             });
     }
@@ -852,7 +853,7 @@ mod tests {
 
         std::fs::remove_dir(&cwd).expect("remove reported cwd after admission");
 
-        assert_eq!(runtime.cwd(), Some(cwd));
+        assert_eq!(runtime.cwd(), Some(absolute(cwd)));
     }
 
     #[tokio::test]
@@ -884,7 +885,7 @@ mod tests {
             None,
             &sender,
         );
-        assert_eq!(runtime.reported_cwd(), Some(cwd.clone()));
+        assert_eq!(runtime.reported_cwd(), Some(absolute(cwd.clone())));
 
         let _ = event_rx.recv().await.expect("drain filler event");
         runtime.cwd.publish(
@@ -903,28 +904,32 @@ mod tests {
         assert_eq!(reported_path(&runtime), Some(cwd));
     }
 
+    fn absolute(path: impl Into<std::path::PathBuf>) -> AbsolutePath {
+        AbsolutePath::new(path).expect("absolute fixture cwd")
+    }
+
     fn reported_path(runtime: &PaneRuntime) -> Option<std::path::PathBuf> {
         shepr_core::locks::lock_auxiliary(&runtime.cwd.reported)
             .as_ref()
-            .map(|reported| reported.path.clone())
+            .map(|reported| reported.logical.to_path_buf())
     }
 
     #[test]
     fn a_save_observation_is_remembered_but_is_not_a_report() {
         let runtime = PaneRuntime::test_with_screen_bytes(20, 5, b"");
-        runtime.test_seed_cwd_state(None, Some("/srv/saved".into()));
-        assert_eq!(runtime.remembered_cwd(), Some("/srv/saved".into()));
+        runtime.test_seed_cwd_state(None, Some(absolute("/srv/saved")));
+        assert_eq!(runtime.remembered_cwd(), Some(absolute("/srv/saved")));
         assert_eq!(runtime.reported_cwd(), None);
     }
 
     #[test]
     fn reported_cwd_wins_until_the_shell_moves_without_reporting() {
         let report = |path: &str, shell: Option<&str>| ReportedCwd {
-            path: path.into(),
-            shell_cwd_at_report: shell.map(Into::into),
+            logical: absolute(path),
+            shell_cwd_at_report: shell.map(absolute),
             generation: 0,
         };
-        let shell = |path: &str| Some(std::path::PathBuf::from(path));
+        let shell = |path: &str| Some(absolute(path));
 
         // A nested or root shell reported its directory; the pane shell has
         // not moved since, so the report is the newest information.
@@ -963,8 +968,8 @@ mod tests {
         let scratch = crate::test_support::ScratchDir::new("cwd-repeat");
         let cwd = scratch.to_path_buf();
         *shepr_core::locks::lock_auxiliary(&runtime.cwd.reported) = Some(ReportedCwd {
-            path: cwd.clone(),
-            shell_cwd_at_report: Some("/stale".into()),
+            logical: absolute(cwd.clone()),
+            shell_cwd_at_report: Some(absolute("/stale")),
             generation: 0,
         });
 
@@ -980,7 +985,7 @@ mod tests {
         assert_eq!(
             shepr_core::locks::lock_auxiliary(&runtime.cwd.reported).clone(),
             Some(ReportedCwd {
-                path: cwd,
+                logical: absolute(cwd),
                 shell_cwd_at_report: None,
                 generation: 1,
             })
@@ -1029,7 +1034,7 @@ mod tests {
                 .kind(),
             std::io::ErrorKind::PermissionDenied
         );
-        assert_eq!(observed, Some(expected_cwd));
+        assert_eq!(observed, Some(absolute(expected_cwd)));
     }
 
     #[tokio::test]
@@ -1038,12 +1043,12 @@ mod tests {
         let scratch = crate::test_support::ScratchDir::new("follow-cwd");
         let cwd = scratch.to_path_buf();
         *shepr_core::locks::lock_auxiliary(&runtime.cwd.reported) = Some(ReportedCwd {
-            path: cwd.clone(),
+            logical: absolute(cwd.clone()),
             shell_cwd_at_report: None,
             generation: 0,
         });
 
-        assert_eq!(runtime.follow_cwd(), Some(cwd));
+        assert_eq!(runtime.follow_cwd(), Some(absolute(cwd)));
     }
 
     #[test]
@@ -1057,10 +1062,10 @@ mod tests {
 
     #[test]
     fn follow_cwd_uses_osc_report_when_the_shell_owns_the_foreground_group() {
-        let shell_cwd = std::path::PathBuf::from("/home/user/project");
-        let reported_path = std::path::PathBuf::from("/work/project");
+        let shell_cwd = absolute("/home/user/project");
+        let reported_path = absolute("/work/project");
         let reported = ReportedCwd {
-            path: reported_path.clone(),
+            logical: reported_path.clone(),
             shell_cwd_at_report: Some(shell_cwd.clone()),
             generation: 0,
         };
@@ -1637,9 +1642,9 @@ mod tests {
 
         let (mut runtime, _rx) = PaneRuntime::test_with_channel(80, 24);
         let scratch = crate::test_support::ScratchDir::new("exited-cwd");
-        let saved = scratch.join("saved");
+        let saved = absolute(scratch.join("saved"));
         *shepr_core::locks::lock_auxiliary(&runtime.cwd.remembered) = Some(PersistedCwd {
-            path: saved.clone(),
+            shell_cwd: saved.clone(),
             report_generation: None,
         });
         // A fixture process supplies a harmless pidfd for the stale identity.
@@ -1674,8 +1679,8 @@ mod tests {
 
         let (mut runtime, _rx) = PaneRuntime::test_with_channel(80, 24);
         let scratch = crate::test_support::ScratchDir::new("deleted-process-cwd");
-        let remembered = scratch.join("remembered");
-        let reported = scratch.join("reported");
+        let remembered = absolute(scratch.join("remembered"));
+        let reported = absolute(scratch.join("reported"));
         let deleted = scratch.join("deleted");
         std::fs::create_dir(&remembered).expect("create remembered cwd");
         std::fs::create_dir(&reported).expect("create reported cwd");
@@ -1703,11 +1708,11 @@ mod tests {
         );
 
         *shepr_core::locks::lock_auxiliary(&runtime.cwd.remembered) = Some(PersistedCwd {
-            path: remembered.clone(),
+            shell_cwd: remembered.clone(),
             report_generation: Some(0),
         });
         *shepr_core::locks::lock_auxiliary(&runtime.cwd.reported) = Some(ReportedCwd {
-            path: reported.clone(),
+            logical: reported.clone(),
             shell_cwd_at_report: None,
             generation: 0,
         });
@@ -1721,15 +1726,15 @@ mod tests {
     async fn save_fallback_prefers_a_report_newer_than_its_last_probe() {
         let (runtime, _rx) = PaneRuntime::test_with_channel(80, 24);
         let scratch = crate::test_support::ScratchDir::new("cwd-save-report-order");
-        let probed = scratch.join("probed");
-        let reported = scratch.join("reported");
+        let probed = absolute(scratch.join("probed"));
+        let reported = absolute(scratch.join("reported"));
         *shepr_core::locks::lock_auxiliary(&runtime.cwd.remembered) = Some(PersistedCwd {
-            path: probed,
+            shell_cwd: probed,
             report_generation: Some(3),
         });
         *shepr_core::locks::lock_auxiliary(&runtime.cwd.reported) = Some(ReportedCwd {
-            path: reported.clone(),
-            shell_cwd_at_report: Some(scratch.join("shell")),
+            logical: reported.clone(),
+            shell_cwd_at_report: Some(absolute(scratch.join("shell"))),
             generation: 4,
         });
 
@@ -1742,18 +1747,18 @@ mod tests {
     #[test]
     fn save_fallback_keeps_a_probe_that_observed_the_shell_after_an_old_report() {
         let reported = ReportedCwd {
-            path: "/logical/old".into(),
-            shell_cwd_at_report: Some("/physical/old".into()),
+            logical: absolute("/logical/old"),
+            shell_cwd_at_report: Some(absolute("/physical/old")),
             generation: 3,
         };
         let persisted = PersistedCwd {
-            path: "/physical/new".into(),
+            shell_cwd: absolute("/physical/new"),
             report_generation: Some(3),
         };
 
         assert_eq!(
             remembered_cwd_for_save(Some(reported), Some(persisted)),
-            Some("/physical/new".into())
+            Some(absolute("/physical/new"))
         );
     }
 
@@ -1773,7 +1778,7 @@ mod tests {
         let (mut runtime, _rx) = PaneRuntime::test_with_channel(80, 24);
         let scratch = crate::test_support::ScratchDir::new("cwd-save-symlink");
         let physical = scratch.join("physical");
-        let logical = scratch.join("logical");
+        let logical = absolute(scratch.join("logical"));
         std::fs::create_dir(&physical).expect("create physical cwd");
         symlink(&physical, &logical).expect("create logical cwd symlink");
         let child = ChildGuard(
@@ -1789,13 +1794,20 @@ mod tests {
             shepr_platform::ProcessHandle::open(pid).expect("fixture process handle"),
         )));
         *shepr_core::locks::lock_auxiliary(&runtime.cwd.reported) = Some(ReportedCwd {
-            path: logical.clone(),
-            shell_cwd_at_report: Some(shell_cwd),
+            logical: logical.clone(),
+            shell_cwd_at_report: Some(absolute(shell_cwd)),
             generation: 0,
         });
 
         assert_eq!(runtime.cwd(), Some(logical.clone()));
         assert_eq!(runtime.cwd_probe().read(), Some(logical.clone()));
+        assert_eq!(
+            shepr_core::locks::lock_auxiliary(&runtime.cwd.remembered)
+                .as_ref()
+                .expect("save observed the shell")
+                .shell_cwd,
+            physical
+        );
         assert_eq!(runtime.remembered_cwd(), Some(logical));
     }
 

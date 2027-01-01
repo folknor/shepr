@@ -1,41 +1,40 @@
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use ratatui::style::Style;
+use ratatui::text::Span;
 
+#[cfg(test)]
 pub(crate) fn display_width(text: &str) -> usize {
-    UnicodeWidthStr::width(text)
+    let span = Span::raw(text);
+    shepr_term::width::rendered_text_width(span.styled_graphemes(Style::default()).map(|g| g.symbol))
 }
 
 pub(crate) fn truncate_end(text: &str, max_width: usize) -> String {
-    if display_width(text) <= max_width {
-        return text.to_string();
-    }
-    if max_width == 0 {
-        return String::new();
-    }
-    if max_width == 1 {
-        return "\u{2026}".to_string();
-    }
-
-    let prefix = take_prefix_width(text, max_width.saturating_sub(1));
-    format!("{prefix}\u{2026}")
-}
-
-fn take_prefix_width(text: &str, max_width: usize) -> String {
-    let mut output = String::new();
-    let mut width = 0usize;
-    for ch in text.chars() {
-        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if width + ch_width > max_width {
-            break;
-        }
-        output.push(ch);
-        width += ch_width;
-    }
-    output
+    let span = Span::raw(text);
+    shepr_term::width::truncate_end(
+        span.styled_graphemes(Style::default()).map(|g| g.symbol),
+        max_width,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_titles_keep_whole_graphemes() {
+        let joined = "\u{1f469}\u{200d}\u{1f4bb}";
+        let heart = "\u{2764}\u{fe0f}";
+        let accent = "e\u{301}";
+        for glyph in [joined, heart, "\u{754c}", accent] {
+            let label = format!("{glyph}ab");
+            let width = if glyph == accent { 1 } else { 2 };
+            assert_eq!(super::truncate_end(&label, 0), "");
+            for limit in 1..=width {
+                assert_eq!(super::truncate_end(&label, limit), "\u{2026}");
+            }
+            assert_eq!(super::truncate_end(&label, width + 1), format!("{glyph}\u{2026}"));
+            assert_eq!(super::truncate_end(&label, width + 2), label);
+        }
+    }
 
     #[test]
     fn truncate_end_uses_display_width() {

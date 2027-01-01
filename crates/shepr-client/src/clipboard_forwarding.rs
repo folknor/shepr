@@ -1,4 +1,4 @@
-use shepr_termio::host_term::title::ClipboardCarrier;
+use shepr_termio::host_term::title::{ClipboardCarrier, write_clipboard_bytes};
 use std::io::{self, Write};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -92,8 +92,9 @@ impl ClipboardWriteWorker {
                     else {
                         return;
                     };
-                    let result =
-                        write_server_clipboard(&bytes, route, &mut writer, &worker_pending);
+                    let result = write_clipboard_bytes(&bytes, route, &mut writer, || {
+                        ActiveTerminalWrite::begin(&worker_pending)
+                    });
                     if manual {
                         let (state, wake) = &*worker_pending;
                         let mut state = state
@@ -235,35 +236,23 @@ pub(super) fn unassisted_package(
     }
 }
 
-/// `None` when the client was already shutting down and nothing was written.
-fn write_server_clipboard(
-    bytes: &[u8],
-    route: shepr_platform::ClipboardRoute,
-    writer: &mut impl Write,
-    pending: &Arc<(Mutex<PendingClipboardWrite>, Condvar)>,
-) -> io::Result<Option<ClipboardCarrier>> {
-    if route.write_with_helpers(bytes) {
-        return Ok(Some(ClipboardCarrier::Helper));
-    }
-    // A helper may have occupied its full deadline while the client was
-    // shutting down. Do not write a late OSC 52 sequence after terminal restore.
-    {
+struct ActiveTerminalWrite(Arc<(Mutex<PendingClipboardWrite>, Condvar)>);
+
+impl ActiveTerminalWrite {
+    // A helper can take its full deadline. Check after it returns so a late
+    // fallback cannot reach a restored terminal. Drop waits for active writes.
+    fn begin(pending: &Arc<(Mutex<PendingClipboardWrite>, Condvar)>) -> Option<Self> {
         let (state, _) = &**pending;
         let mut state = state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.stopping {
-            return Ok(None);
+            return None;
         }
         state.terminal_write_active = true;
+        Some(Self(Arc::clone(pending)))
     }
-    let active_write = ActiveTerminalWrite(Arc::clone(pending));
-    let result = forward_clipboard(bytes, shepr_platform::ClipboardRoute::Osc52, writer);
-    drop(active_write);
-    result.map(Some)
 }
-
-struct ActiveTerminalWrite(Arc<(Mutex<PendingClipboardWrite>, Condvar)>);
 
 impl Drop for ActiveTerminalWrite {
     fn drop(&mut self) {
@@ -276,27 +265,26 @@ impl Drop for ActiveTerminalWrite {
     }
 }
 
-/// Writes clipboard bytes from the server to the host clipboard.
-/// The server sends bytes decoded from OSC 52 by its terminal parser.
-pub(super) fn forward_clipboard(
-    data: &[u8],
-    route: shepr_platform::ClipboardRoute,
-    writer: &mut impl io::Write,
-) -> io::Result<ClipboardCarrier> {
-    shepr_termio::host_term::title::write_clipboard_bytes(data, route, writer)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
 
     #[test]
-    fn forward_clipboard_writes_osc52_to_the_supplied_test_sink() {
+    fn terminal_fallback_releases_the_guard_and_stops_at_shutdown() {
+        let pending = Arc::new((Mutex::new(PendingClipboardWrite::default()), Condvar::new()));
         let mut output = Vec::new();
-        forward_clipboard(b"test", shepr_platform::ClipboardRoute::Osc52, &mut output)
-            .expect("clipboard bytes are written through OSC 52");
-        assert_eq!(output, b"\x1b]52;c;dGVzdA==\x07\x1b]52;p;dGVzdA==\x07");
+        let route = shepr_platform::ClipboardRoute::Osc52;
+        for stopping in [false, true] {
+            pending.0.lock().expect("pending").stopping = stopping;
+            let carrier = write_clipboard_bytes(b"test", route, &mut output, || {
+                ActiveTerminalWrite::begin(&pending)
+            })
+            .expect("terminal fallback");
+            assert_eq!(carrier, (!stopping).then_some(ClipboardCarrier::Terminal));
+            assert!(!pending.0.lock().expect("pending").terminal_write_active);
+            assert_eq!(output, b"\x1b]52;c;dGVzdA==\x07\x1b]52;p;dGVzdA==\x07");
+        }
     }
 
     /// The packages one manual copy reported, with `helpers` as the whole

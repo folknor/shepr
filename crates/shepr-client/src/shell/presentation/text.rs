@@ -58,7 +58,7 @@ pub(in crate::shell) fn put_text(
     let limit = usize::from(width.min(buffer.area.right().saturating_sub(x)));
     let mut written = 0usize;
     for grapheme in text.graphemes(true) {
-        let grapheme_width = rendered_grapheme_width(grapheme);
+        let grapheme_width = shepr_term::width::rendered_grapheme_width(grapheme);
         if grapheme_width == 0 {
             continue;
         }
@@ -90,18 +90,8 @@ pub(in crate::shell) fn put_text(
     u16::try_from(written).unwrap_or(u16::MAX)
 }
 
-fn rendered_grapheme_width(grapheme: &str) -> usize {
-    if grapheme.contains(char::is_control) {
-        0
-    } else {
-        shepr_term::width::text_width(grapheme)
-    }
-}
-
 pub(in crate::shell) fn rendered_text_width(text: &str) -> usize {
-    text.graphemes(true).fold(0usize, |width, grapheme| {
-        width.saturating_add(rendered_grapheme_width(grapheme))
-    })
+    shepr_term::width::rendered_text_width(text.graphemes(true))
 }
 
 pub(in crate::shell) fn display_width(text: &str) -> u16 {
@@ -111,27 +101,7 @@ pub(in crate::shell) fn display_width(text: &str) -> u16 {
 /// `text` cut to at most `max_width` rendered columns, ending in an ellipsis
 /// when anything was cut.
 pub(in crate::shell) fn truncate_end(text: &str, max_width: usize) -> String {
-    if rendered_text_width(text) <= max_width {
-        return text.to_string();
-    }
-    if max_width == 0 {
-        return String::new();
-    }
-    if max_width == 1 {
-        return "\u{2026}".to_string();
-    }
-
-    let mut prefix = String::new();
-    let mut width = 0usize;
-    for grapheme in text.graphemes(true) {
-        let grapheme_width = rendered_text_width(grapheme);
-        if width.saturating_add(grapheme_width) > max_width.saturating_sub(1) {
-            break;
-        }
-        prefix.push_str(grapheme);
-        width = width.saturating_add(grapheme_width);
-    }
-    format!("{prefix}\u{2026}")
+    shepr_term::width::truncate_end(text.graphemes(true), max_width)
 }
 
 pub(in crate::shell) fn put_spans(
@@ -173,6 +143,23 @@ mod tests {
     use ratatui::style::Style;
 
     use crate::shell::presentation::text::{display_width, put_spans, rendered_text_width};
+
+    #[test]
+    fn narrow_titles_keep_whole_graphemes() {
+        let joined = "\u{1f469}\u{200d}\u{1f4bb}";
+        let heart = "\u{2764}\u{fe0f}";
+        let accent = "e\u{301}";
+        for glyph in [joined, heart, "\u{754c}", accent] {
+            let label = format!("{glyph}ab");
+            let width = if glyph == accent { 1 } else { 2 };
+            assert_eq!(super::truncate_end(&label, 0), "");
+            for limit in 1..=width {
+                assert_eq!(super::truncate_end(&label, limit), "\u{2026}");
+            }
+            assert_eq!(super::truncate_end(&label, width + 1), format!("{glyph}\u{2026}"));
+            assert_eq!(super::truncate_end(&label, width + 2), label);
+        }
+    }
 
     #[test]
     fn put_spans_places_emoji_variation_titles_using_output_cell_width() {

@@ -1,4 +1,5 @@
 //! Shared VT spellings. Display builders write into the caller's existing buffer.
+use shepr_core::geometry::CellReport;
 use std::fmt;
 
 use crate::{ColorQueryTarget, RgbColor};
@@ -8,8 +9,24 @@ pub const FOCUS_LOST: &[u8] = b"\x1b[O";
 pub const COLOR_SCHEME_QUERY: &str = "\x1b[?996n";
 pub const COLOR_SCHEME_DARK: &[u8] = b"\x1b[?997;1n";
 pub const COLOR_SCHEME_LIGHT: &[u8] = b"\x1b[?997;2n";
-pub const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
-pub const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
+const PASTE_START: &str = "\x1b[200~";
+const PASTE_END: &str = "\x1b[201~";
+pub const BRACKETED_PASTE_START: &[u8] = PASTE_START.as_bytes();
+pub const BRACKETED_PASTE_END: &[u8] = PASTE_END.as_bytes();
+
+/// Strip complete markers first. Filtering afterwards also removes the ESC
+/// of any marker reassembled by stripping a nested one.
+pub fn bracketed_paste(text: &str) -> String {
+    let body = text.replace(PASTE_END, "").replace(PASTE_START, "");
+    let mut payload = String::with_capacity(PASTE_START.len() + body.len() + PASTE_END.len());
+    payload.push_str(PASTE_START);
+    payload.extend(
+        body.chars()
+            .filter(|ch| !ch.is_control() || matches!(*ch, '\t' | '\r' | '\n')),
+    );
+    payload.push_str(PASTE_END);
+    payload
+}
 
 #[derive(Clone, Copy)]
 pub enum ColorSlot {
@@ -66,16 +83,46 @@ impl ReplyForm {
     }
 }
 
+const OSC_PALETTE: &str = "4";
+const OSC_FOREGROUND: &str = "10";
+const OSC_BACKGROUND: &str = "11";
+const OSC_CURSOR: &str = "12";
+
+impl ColorQueryTarget {
+    fn write_osc_prefix(self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("\x1b]")?;
+        match self {
+            ColorQueryTarget::Palette(index) => write!(f, "{OSC_PALETTE};{index}"),
+            ColorQueryTarget::Foreground => f.write_str(OSC_FOREGROUND),
+            ColorQueryTarget::Background => f.write_str(OSC_BACKGROUND),
+            ColorQueryTarget::Cursor => f.write_str(OSC_CURSOR),
+        }
+    }
+}
+
+/// Split off one target, leaving the value for the host's colour parser.
+pub fn color_response_parts(sequence: &str) -> Option<(ColorQueryTarget, &str)> {
+    let body = sequence.strip_prefix("\x1b]")?;
+    let body = body
+        .strip_suffix(ReplyForm::St.terminator())
+        .or_else(|| body.strip_suffix(ReplyForm::Bel.terminator()))?;
+    let (command, value) = body.split_once(';')?;
+    match command {
+        OSC_PALETTE => {
+            let (index, value) = value.split_once(';')?;
+            Some((ColorQueryTarget::Palette(index.parse().ok()?), value))
+        }
+        OSC_FOREGROUND => Some((ColorQueryTarget::Foreground, value)),
+        OSC_BACKGROUND => Some((ColorQueryTarget::Background, value)),
+        OSC_CURSOR => Some((ColorQueryTarget::Cursor, value)),
+        _ => None,
+    }
+}
+
 pub struct ColorReply(pub ColorQueryTarget, pub RgbColor, pub ReplyForm);
 impl fmt::Display for ColorReply {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("\x1b]")?;
-        match self.0 {
-            ColorQueryTarget::Palette(index) => write!(f, "4;{index}")?,
-            ColorQueryTarget::Foreground => f.write_str("10")?,
-            ColorQueryTarget::Background => f.write_str("11")?,
-            ColorQueryTarget::Cursor => f.write_str("12")?,
-        }
+        self.0.write_osc_prefix(f)?;
         let rgb = self.1;
         write!(
             f,
@@ -243,13 +290,7 @@ pub fn is_color_scheme_query(params: &[u8], final_byte: u8) -> bool {
 pub struct ColorQuerySequence(pub ColorQueryTarget, pub ReplyForm);
 impl fmt::Display for ColorQuerySequence {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("\x1b]")?;
-        match self.0 {
-            ColorQueryTarget::Palette(index) => write!(f, "4;{index}")?,
-            ColorQueryTarget::Foreground => f.write_str("10")?,
-            ColorQueryTarget::Background => f.write_str("11")?,
-            ColorQueryTarget::Cursor => f.write_str("12")?,
-        }
+        self.0.write_osc_prefix(f)?;
         write!(f, ";?{}", self.1.terminator())
     }
 }
@@ -257,6 +298,43 @@ impl fmt::Display for ColorQuerySequence {
 pub const HOST_KEYBOARD_QUERY_SEQUENCE: &[u8] = b"\x1b[?u";
 pub const PRIMARY_DEVICE_ATTRIBUTES_QUERY: &[u8] = b"\x1b[c";
 pub const HOST_CELL_SIZE_QUERY_SEQUENCE: &[u8] = b"\x1b[16t";
+
+/// The scanner bounds the decimal field and allows leading zeroes.
+pub fn is_cell_size_query(mut first: &[u8]) -> bool {
+    let query = HOST_CELL_SIZE_QUERY_SEQUENCE;
+    while let Some(rest) = first.strip_prefix(b"0") {
+        first = rest;
+    }
+    first == &query[2..query.len() - 1]
+}
+
+pub const CELL_SIZE_REPORT_CODE: &str = "6";
+
+pub struct CellSizeReply(pub CellReport);
+
+impl fmt::Display for CellSizeReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let CellReport { width, height } = self.0;
+        write!(f, "\x1b[{CELL_SIZE_REPORT_CODE};{height};{width}t")
+    }
+}
+
+impl CellSizeReply {
+    pub fn parse(buffer: &[u8]) -> Option<Self> {
+        let body = buffer.strip_prefix(b"\x1b[")?.strip_suffix(b"t")?;
+        let mut params = std::str::from_utf8(body).ok()?.split(';');
+        if params.next()? != CELL_SIZE_REPORT_CODE {
+            return None;
+        }
+        let height = params.next()?.parse().ok()?;
+        let width = params.next()?.parse().ok()?;
+        if params.next().is_some() {
+            return None;
+        }
+        CellReport::new(width, height).map(Self)
+    }
+}
+
 pub const HOST_KITTY_KEYBOARD_POP_SEQUENCE: &[u8] = b"\x1b[<1u";
 pub const HOST_CURSOR_SHAPE_DEFAULT_SEQUENCE: &[u8] = b"\x1b[0 q";
 pub const HOST_MOUSE_SGR_PIXELS_ENABLE_SEQUENCE: DecModeSequence =
@@ -264,7 +342,6 @@ pub const HOST_MOUSE_SGR_PIXELS_ENABLE_SEQUENCE: DecModeSequence =
 pub const HOST_WINDOW_TITLE_PUSH_SEQUENCE: &[u8] = b"\x1b[22;0t";
 pub const HOST_WINDOW_TITLE_POP_SEQUENCE: &[u8] = b"\x1b[23;0t";
 
-pub const HOST_COLOR_QUERY_SEQUENCE: &str = "\x1b]10;?\x1b\\\x1b]11;?\x1b\\";
 pub const HOST_COLOR_SCHEME_REPORT_ENABLE_SEQUENCE: DecModeSequence =
     DecModeSequence::new(crate::DecMode::ColorSchemeReport, true);
 pub const HOST_COLOR_SCHEME_REPORT_DISABLE_SEQUENCE: DecModeSequence =
@@ -289,6 +366,38 @@ mod tests {
             ColorReply(ColorQueryTarget::Foreground, rgb, ReplyForm::St).to_string(),
             "\x1b]10;rgb:1212/8080/ffff\x1b\\"
         );
+    }
+
+    #[test]
+    fn cell_size_uses_height_first() {
+        assert_eq!(HOST_CELL_SIZE_QUERY_SEQUENCE, b"\x1b[16t");
+        assert!(is_cell_size_query(b"016"));
+        let cell = CellReport::new(9, 18).expect("nonzero pitch");
+        let reply = CellSizeReply(cell).to_string();
+        assert_eq!(reply, "\x1b[6;18;9t");
+        assert_eq!(
+            CellSizeReply::parse(reply.as_bytes()).map(|r| r.0),
+            Some(cell)
+        );
+    }
+
+    #[test]
+    fn colour_targets_round_trip_with_both_terminators() {
+        let rgb = RgbColor { r: 1, g: 2, b: 3 };
+        for target in [
+            ColorQueryTarget::Palette(255),
+            ColorQueryTarget::Foreground,
+            ColorQueryTarget::Background,
+            ColorQueryTarget::Cursor,
+        ] {
+            for form in [ReplyForm::Bel, ReplyForm::St] {
+                let query = ColorQuerySequence(target, form).to_string();
+                assert_eq!(color_response_parts(&query), Some((target, "?")));
+                let reply = ColorReply(target, rgb, form).to_string();
+                let (parsed, value) = color_response_parts(&reply).expect("colour reply");
+                assert_eq!((parsed, parse_rgb_color(value)), (target, Some(rgb)));
+            }
+        }
     }
 
     #[test]

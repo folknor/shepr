@@ -150,7 +150,7 @@ fn open_and_summarize(
                 let resumes_planned = workspaces
                     .iter()
                     .flat_map(|workspace| workspace.tree().panes())
-                    .filter(|(_, record)| record.terminal().agent_resume().is_pending())
+                    .filter(|(_, record)| record.terminal().agent_resume().plan().is_some())
                     .count();
                 if let Some(damage) = restore_loss {
                     backup_policy = SessionBackupPolicy::PreserveExisting;
@@ -371,6 +371,33 @@ mod tests {
         assert!(opened.terminal_runtimes.is_empty());
         assert_eq!(opened.restore_notice, None);
         assert_eq!(summary, None);
+    }
+
+    #[test]
+    fn restore_counts_only_panes_with_a_resume_plan() {
+        let (dir, lease) = DataDir::new("open-resumes");
+        let mut waiting = pane(1);
+        waiting.agent = Some(shepr_agent::Agent::Claude);
+        let mut planned = pane(1);
+        planned.agent_session = Some(
+            shepr_agent::resume::PersistedAgentSession::new(
+                shepr_agent::AgentSource::parse("shepr:codex").expect("bundled source"),
+                shepr_agent::resume::AgentSessionRef::id("session").expect("session id"),
+            )
+            .expect("test session"),
+        );
+        dir.write_session(&session(
+            vec![
+                workspace("w1", "waiting", LayoutSnapshot::Pane(waiting), 2),
+                workspace("w2", "planned", LayoutSnapshot::Pane(planned), 2),
+            ],
+            Some(0),
+        ));
+        let (opened, summary) = open(lease);
+        assert_eq!(names(&opened), vec!["waiting", "planned"]);
+        let summary = summary.expect("loaded session");
+        assert_eq!(summary.resumes_planned, 1);
+        assert_eq!(summary.resumes_dropped, 0);
     }
 
     #[test]

@@ -61,7 +61,7 @@ fn pane_input_set_changes_only_the_target_pane() {
         })
         .expect("input is set");
 
-    assert_eq!(handled.reply, EndpointReply::Done);
+    assert_eq!(handled.reply, Done);
     assert_eq!(handled.navigate, None);
     assert!(
         app.state
@@ -146,9 +146,7 @@ async fn pane_scroll_sets_and_clamps_endpoint_owned_history() {
         .expect("the pane scrolls");
 
     assert_eq!(handled.navigate, None);
-    let EndpointReply::PaneInfo { pane } = handled.reply else {
-        panic!("expected pane info, got {:?}", handled.reply);
-    };
+    let PaneInfoReply { pane } = handled.reply;
     assert_eq!(
         pane.scroll.expect("scroll metrics").offset_from_bottom,
         max_offset
@@ -188,7 +186,7 @@ async fn pane_selection_read_uses_endpoint_terminal_text() {
 
     assert_eq!(
         handled.reply,
-        EndpointReply::PaneSelection {
+        PaneSelectionReply {
             screen_generation,
             pane_id: public_pane_id,
             text: "hello".into(),
@@ -256,7 +254,7 @@ async fn queued_copy_reads_refuse_a_screen_round_trip() {
         .expect("current selection");
     assert_eq!(
         handled.reply,
-        EndpointReply::PaneSelection {
+        PaneSelectionReply {
             pane_id,
             screen_generation: current,
             text: "f".into(),
@@ -288,7 +286,7 @@ async fn copy_motion_uses_endpoint_terminal_word_semantics() {
 
     assert_eq!(
         handled.reply,
-        EndpointReply::PaneCopyMotion {
+        PaneCopyMotionReply {
             screen_generation,
             pane_id: public_pane_id,
             cursor: PaneTextPoint {
@@ -323,7 +321,7 @@ async fn line_motions_land_on_the_ends_of_the_row() {
             .expect("the motion resolves");
         assert_eq!(
             handled.reply,
-            EndpointReply::PaneCopyMotion {
+            PaneCopyMotionReply {
                 screen_generation,
                 pane_id: public_pane_id,
                 cursor: PaneTextPoint {
@@ -364,9 +362,7 @@ async fn copy_motion_and_search_keep_their_line_across_eviction() {
                 previous: None,
             })
             .expect("the search runs");
-        let EndpointReply::PaneCopySearch { search, .. } = handled.reply else {
-            panic!("expected copy search, got {:?}", handled.reply);
-        };
+        let PaneCopySearchReply { search, .. } = handled.reply;
         search.matches
     };
     let found = search(&mut app);
@@ -405,7 +401,7 @@ async fn copy_motion_and_search_keep_their_line_across_eviction() {
         .expect("the motion resolves");
     assert_eq!(
         handled.reply,
-        EndpointReply::PaneCopyMotion {
+        PaneCopyMotionReply {
             screen_generation,
             pane_id: public_pane_id,
             cursor: PaneTextPoint {
@@ -454,7 +450,7 @@ async fn paragraph_motion_preserves_the_copy_cursor_column() {
         .expect("the motion resolves");
     assert_eq!(
         handled.reply,
-        EndpointReply::PaneCopyMotion {
+        PaneCopyMotionReply {
             screen_generation,
             pane_id: public_pane_id,
             cursor: PaneTextPoint {
@@ -489,12 +485,9 @@ async fn copy_search_uses_endpoint_terminal_matches_and_wraps() {
         })
         .expect("the search runs");
 
-    let EndpointReply::PaneCopySearch {
+    let PaneCopySearchReply {
         pane_id, search, ..
-    } = handled.reply
-    else {
-        panic!("expected copy search");
-    };
+    } = handled.reply;
     assert_eq!(pane_id, public_pane_id);
     assert_eq!(search.history_origin, Some(shepr_vt::AbsRow(0)));
     assert_eq!(search.matches.len(), 2);
@@ -546,9 +539,7 @@ async fn copy_search_bounds_returned_matches_but_keeps_exact_total() {
             previous: None,
         })
         .expect("the search runs");
-    let EndpointReply::PaneCopySearch { search, .. } = handled.reply else {
-        panic!("expected copy search");
-    };
+    let PaneCopySearchReply { search, .. } = handled.reply;
     assert_eq!(search.total, total);
     assert_eq!(search.matches.len(), crate::limits::MAX_RETURNED_MATCHES);
 }
@@ -564,9 +555,7 @@ fn pane_rename_returns_the_renamed_pane() {
         })
         .expect("the pane is renamed");
 
-    let EndpointReply::PaneInfo { pane } = handled.reply else {
-        panic!("expected pane info");
-    };
+    let PaneInfoReply { pane } = handled.reply;
     assert_eq!(pane.pane_id, public_pane_id);
     assert_eq!(handled.navigate, None);
     let pane_id = app.state.ws(0).tree().root();
@@ -604,7 +593,7 @@ fn pane_rename_sets_and_clears_the_manual_label() {
     assert!(matches!(
         response,
         Ok(Handled {
-            reply: EndpointReply::PaneInfo { .. },
+            reply: PaneInfoReply { .. },
             ..
         })
     ));
@@ -640,7 +629,7 @@ fn pane_close_of_last_pane_closes_workspace() {
         })
         .expect("the pane closes");
 
-    assert_eq!(handled.reply, EndpointReply::Done);
+    assert_eq!(handled.reply, Done);
     assert_eq!(handled.navigate, None);
     assert!(app.state.workspaces().is_empty());
 }
@@ -722,7 +711,7 @@ fn pane_swap_explicit_panes_swap_and_keep_focus_on_the_source() {
         })
         .expect("the swap succeeds");
 
-    assert_eq!(handled.reply, EndpointReply::Done);
+    assert_eq!(handled.reply, Done);
     assert_eq!(handled.navigate, Some(app.state.ws(0).id()));
     assert_eq!(workspace_pane_order(&app), vec![target, source]);
     assert_eq!(app.state.ws(0).tree().focused(), source);
@@ -762,7 +751,7 @@ fn pane_swap_without_a_neighbor_is_a_noop_that_moves_nobody() {
         })
         .expect("nothing to swap is a success");
 
-    assert_eq!(handled.reply, EndpointReply::Done);
+    assert_eq!(handled.reply, Done);
     assert_eq!(handled.navigate, None, "the layout did not change");
     assert_eq!(workspace_pane_order(&app), vec![source]);
 }
@@ -787,7 +776,7 @@ fn pane_swap_with_an_unknown_pane_is_refused_by_direction_and_a_noop_by_id() {
         let handled = app
             .handle_pane_swap(&PaneSwapParams::Panes { source, target })
             .expect("a stale swap is a no-op");
-        assert_eq!(handled.reply, EndpointReply::Done);
+        assert_eq!(handled.reply, Done);
         assert_eq!(handled.navigate, None);
         assert_eq!(workspace_pane_order(&app), vec![root, right]);
     }
@@ -827,7 +816,7 @@ fn pane_swap_across_workspaces_is_a_noop() {
         })
         .expect("a cross-workspace swap is a no-op");
 
-    assert_eq!(handled.reply, EndpointReply::Done);
+    assert_eq!(handled.reply, Done);
     assert_eq!(handled.navigate, None);
     assert_eq!(app.state.ws(0).tree().root(), source);
     assert_eq!(app.state.ws(1).tree().root(), target);
@@ -848,7 +837,7 @@ fn pane_zoom_toggles_zoom_and_navigates() {
 
     let handled = app.handle_pane_zoom(&params).expect("the pane zooms");
 
-    assert_eq!(handled.reply, EndpointReply::Done);
+    assert_eq!(handled.reply, Done);
     assert_eq!(handled.navigate, Some(app.state.ws(0).id()));
     assert!(app.state.ws(0).tree().zoomed());
     assert_eq!(app.state.ws(0).tree().focused(), root);
@@ -869,7 +858,7 @@ fn pane_zoom_of_a_single_pane_is_a_no_op() {
         })
         .expect("a lone pane is a valid target");
 
-    assert_eq!(handled.reply, EndpointReply::Done);
+    assert_eq!(handled.reply, Done);
     assert_eq!(handled.navigate, None);
     assert_eq!(handled.effects, EndpointEffects::default());
     assert!(!app.state.ws(0).tree().zoomed());
@@ -919,7 +908,7 @@ fn pane_resize_changes_target_ratio_without_changing_focus_or_navigating() {
         })
         .expect("the resize succeeds");
 
-    assert_eq!(handled.reply, EndpointReply::Done);
+    assert_eq!(handled.reply, Done);
     assert_eq!(handled.navigate, None);
     let area = app.state.layout_area(app.state.ws(0));
     let splits = app.state.ws(0).tree().layout().splits(area);
@@ -940,7 +929,7 @@ fn pane_focus_direction_focuses_the_neighbor_and_navigates() {
         })
         .expect("the neighbour is focused");
 
-    assert_eq!(handled.reply, EndpointReply::Done);
+    assert_eq!(handled.reply, Done);
     assert_eq!(handled.navigate, Some(app.state.ws(0).id()));
     assert_eq!(app.state.ws(0).tree().focused(), right);
 }
@@ -976,7 +965,7 @@ fn pane_focus_direction_without_a_neighbor_moves_nobody() {
         })
         .expect("an edge is a success");
 
-    assert_eq!(handled.reply, EndpointReply::Done);
+    assert_eq!(handled.reply, Done);
     assert_eq!(handled.navigate, None, "an edge navigates nobody");
     assert_eq!(app.state.ws(0).tree().focused(), root);
 }
@@ -999,9 +988,7 @@ fn pane_focus_focuses_the_target_and_navigates_across_workspaces() {
         })
         .expect("the pane is focused");
 
-    let EndpointReply::PaneInfo { pane } = handled.reply else {
-        panic!("expected pane info");
-    };
+    let PaneInfoReply { pane } = handled.reply;
     assert_eq!(pane.pane_id, target_public);
     assert_eq!(handled.navigate, Some(app.state.ws(1).id()));
     assert_eq!(app.state.ws(1).tree().focused(), target_pane);
@@ -1029,9 +1016,7 @@ fn pane_focus_on_the_focused_pane_still_navigates() {
 
     assert_eq!(handled.navigate, Some(app.state.ws(0).id()));
     assert!(!app.state.session_dirty(), "nothing was mutated");
-    let EndpointReply::PaneInfo { pane } = handled.reply else {
-        panic!("expected pane info");
-    };
+    let PaneInfoReply { pane } = handled.reply;
     assert_eq!(pane.pane_id, public_pane_id);
 }
 
@@ -1145,10 +1130,10 @@ fn split_of(app: &App, ws_idx: usize) -> EndpointCommand {
 }
 
 fn shut_down_runtimes(app: &mut App) {
-    let runtimes: Vec<_> = app.terminal_runtimes.drain().collect();
-    for (_pane_id, runtime) in runtimes {
-        drop(runtime);
-    }
+    // Drop sends SIGHUP immediately. Wait for the worker to confirm exit
+    // or escalate before the test process ends.
+    let unfinished = app.shut_down_pane_runtimes(Duration::from_secs(5));
+    assert!(unfinished.is_empty(), "unfinished panes: {unfinished:?}");
 }
 
 #[tokio::test]

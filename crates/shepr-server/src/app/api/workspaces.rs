@@ -1,7 +1,7 @@
 use crate::app::{App, EndpointContext};
 use shepr_protocol::command::{
-    EndpointError, EndpointReply, WorkspaceCloseParams, WorkspaceCreateParams,
-    WorkspaceCreateSource, WorkspaceMoveParams, WorkspaceRenameParams, WorkspaceTarget,
+    Done, EndpointError, WorkspaceCloseParams, WorkspaceCreateParams, WorkspaceCreateSource,
+    WorkspaceInfoReply, WorkspaceMoveParams, WorkspaceRenameParams, WorkspaceTarget,
 };
 
 use shepr_mux::Label;
@@ -42,24 +42,30 @@ impl App {
             self.state.rename_workspace(&workspace_id, label);
         }
         let effects = EndpointEffects::from(&outcome);
-        Handled::navigating_with_effects(EndpointReply::Done, workspace_id, effects)
+        Handled::navigating_with_effects(Done, workspace_id, effects)
     }
 
     /// Moves the requester onto the workspace, even when it already views it.
-    pub(super) fn handle_workspace_focus(&mut self, target: &WorkspaceTarget) -> HandlerResult {
+    pub(super) fn handle_workspace_focus(
+        &mut self,
+        target: &WorkspaceTarget,
+    ) -> HandlerResult<WorkspaceInfoReply> {
         let id = self.endpoint_workspace(&target.workspace_id)?;
         let Some(workspace) = self.workspace_info(&id) else {
             return Err(workspace_missing(&target.workspace_id).into());
         };
         Handled::navigating(
-            EndpointReply::WorkspaceInfo { workspace },
+            WorkspaceInfoReply { workspace },
             target.workspace_id,
         )
     }
 
     /// Moves the requester onto the workspace and unzooms it, so it shows its
     /// whole layout.
-    pub(super) fn handle_workspace_show(&mut self, target: &WorkspaceTarget) -> HandlerResult {
+    pub(super) fn handle_workspace_show(
+        &mut self,
+        target: &WorkspaceTarget,
+    ) -> HandlerResult<WorkspaceInfoReply> {
         let id = self.endpoint_workspace(&target.workspace_id)?;
         let Some(outcome) = self.state.show_workspace(&id) else {
             return Err(workspace_missing(&target.workspace_id).into());
@@ -72,7 +78,7 @@ impl App {
             });
         };
         Handled::navigating_with_effects(
-            EndpointReply::WorkspaceInfo { workspace },
+            WorkspaceInfoReply { workspace },
             target.workspace_id,
             effects,
         )
@@ -81,7 +87,7 @@ impl App {
     pub(super) fn handle_workspace_rename(
         &mut self,
         params: WorkspaceRenameParams,
-    ) -> HandlerResult {
+    ) -> HandlerResult<WorkspaceInfoReply> {
         let id = self.endpoint_workspace(&params.workspace_id)?;
         // A blank name names the workspace after its current directory.
         let name = match params.label.and_then(Label::new) {
@@ -110,7 +116,7 @@ impl App {
             });
         };
 
-        Handled::reply_with_effects(EndpointReply::WorkspaceInfo { workspace }, effects)
+        Handled::reply_with_effects(WorkspaceInfoReply { workspace }, effects)
     }
 
     pub(super) fn handle_workspace_move(&mut self, params: &WorkspaceMoveParams) -> HandlerResult {
@@ -247,7 +253,7 @@ mod tests {
                 &ctx,
             )
             .expect("an explicit cwd creates");
-        assert_eq!(captured.reply, EndpointReply::Done);
+        assert_eq!(captured.reply, Done);
         assert_eq!(
             canonical(app.state.ws(2).identity_cwd()),
             canonical(&source_cwd)
@@ -431,7 +437,7 @@ mod tests {
             })
             .expect("the move succeeds");
 
-        assert_eq!(handled.reply, EndpointReply::Done);
+        assert_eq!(handled.reply, Done);
         assert_eq!(handled.navigate, None);
         assert_eq!(app.state.ws(2).id(), moved_id);
         assert_eq!(app.state.ws(2).name(), "one");
@@ -515,7 +521,7 @@ mod tests {
             .handle_workspace_close(&WorkspaceCloseParams { workspace_id })
             .expect("the workspace closes");
 
-        assert_eq!(handled.reply, EndpointReply::Done);
+        assert_eq!(handled.reply, Done);
         assert_eq!(app.state.workspaces().len(), 1);
         assert_eq!(app.state.ws(0).name(), "survivor");
     }
@@ -535,9 +541,7 @@ mod tests {
             .expect("the workspace is focused");
 
         assert_eq!(handled.navigate.as_ref(), Some(&target));
-        let EndpointReply::WorkspaceInfo { workspace } = handled.reply else {
-            panic!("expected workspace info");
-        };
+        let WorkspaceInfoReply { workspace } = handled.reply;
         assert_eq!(workspace.workspace_id, target);
         assert!(!app.state.session_dirty(), "nothing was mutated");
 
@@ -548,10 +552,7 @@ mod tests {
             })
             .expect("focusing again succeeds");
         assert_eq!(again.navigate.as_ref(), Some(&target));
-        assert!(matches!(
-            again.reply,
-            EndpointReply::WorkspaceInfo { workspace } if workspace.workspace_id == target
-        ));
+        assert_eq!(again.reply.workspace.workspace_id, target);
     }
 
     #[test]

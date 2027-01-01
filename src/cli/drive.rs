@@ -25,7 +25,7 @@ use shepr_launch::limits::{
 use shepr_paths::AppPaths;
 use shepr_remote::fleet::{DriveReceiver, on_every_machine};
 
-use super::{CliResult, fleet, matches};
+use super::{CliResult, ParseError, fleet, matches};
 
 pub(crate) enum Command {
     Receive,
@@ -50,39 +50,43 @@ pub(crate) enum Action {
     },
 }
 
-pub(super) fn parse(group: &clap::ArgMatches) -> Option<Command> {
-    let (name, args) = group.subcommand()?;
-    let arg = |id| matches::try_string(args, id).ok().flatten();
-    let pane = || {
-        Some(PaneTarget {
+pub(super) fn parse(group: &clap::ArgMatches) -> Result<Command, ParseError> {
+    let (name, args) = group.subcommand().ok_or(ParseError::Mismatch)?;
+    let arg = |id| matches::try_string(args, id)?.ok_or(ParseError::Mismatch);
+    let pane = || -> Result<_, ParseError> {
+        Ok(PaneTarget {
             pane_id: arg("pane")?,
         })
     };
     let action = match name {
-        shepr_launch::invocation::DRIVE_RECEIVE => return Some(Command::Receive),
+        shepr_launch::invocation::DRIVE_RECEIVE => return Ok(Command::Receive),
         "project" => Action::Project(arg("project")?),
         "list" => Action::List,
         "read" => Action::Read(pane()?),
         "start" => {
             let project = arg("project")?;
             // A review travels beside the name it must be for.
-            let review = arg("expected-profile")
+            let review = matches::try_string(args, "expected-profile")?
                 .map(|s| serde_json::from_str::<LaunchProfile>(&s))
                 .transpose()
-                .ok()?;
-            let profile = match (arg("profile"), review) {
+                .map_err(|_| ParseError::InvalidReview)?;
+            let profile = match (matches::try_string(args, "profile")?, review) {
                 (None, None) => StartProfile::Unprofiled,
                 (Some(name), None) => StartProfile::Named(name),
                 (Some(name), Some(review)) if name == review.name => StartProfile::Reviewed(review),
-                _ => return None,
+                _ => {
+                    return Err(ParseError::Conflict(
+                        "expected profile must match the named profile",
+                    ));
+                }
             };
             Action::Start(DriveStart {
                 profile,
                 project,
-                agent: match arg("agent").as_deref() {
-                    Some("codex") => DriveAgent::Codex,
-                    Some("claude") | None => DriveAgent::Claude,
-                    _ => return None,
+                agent: match arg("agent")?.as_str() {
+                    "codex" => DriveAgent::Codex,
+                    "claude" => DriveAgent::Claude,
+                    _ => return Err(ParseError::Mismatch),
                 },
                 text: arg("text")?,
             })
@@ -95,14 +99,16 @@ pub(super) fn parse(group: &clap::ArgMatches) -> Option<Command> {
         "wait" => Action::Wait {
             target: pane()?,
             submission: arg("submission")?,
-            seconds: matches::try_value(args, "seconds").ok()??,
+            seconds: matches::try_value(args, "seconds")?.ok_or(ParseError::Mismatch)?,
         },
-        _ => return None,
+        _ => return Err(ParseError::Mismatch),
     };
-    let Some(machine) = matches::try_string(args, "machine").ok()? else {
-        return matches!(action, Action::List).then_some(Command::ListAll);
+    let Some(machine) = matches::try_string(args, "machine")? else {
+        return matches!(action, Action::List)
+            .then_some(Command::ListAll)
+            .ok_or(ParseError::Mismatch);
     };
-    Some(Command::Call {
+    Ok(Command::Call {
         machine,
         action: Box::new(action),
     })
@@ -200,16 +206,23 @@ impl Report {
     }
 
     fn remote_error(error: &std::io::Error, stage: FailureStage) -> Self {
+        let endpoint = shepr_launch::EndpointFailure::from_error(error);
         Self::Error {
-            login_refused: shepr_launch::EndpointFailure::from_error(error)
-                .requires_authentication(),
+            login_refused: endpoint.requires_authentication(),
             failure: ErrorBody {
                 code: ApiErrorCode::TransportError,
                 stage,
                 pane_id: None,
                 message: match stage {
-                    FailureStage::Refused => fleet::failure_label(error),
-                    FailureStage::Unconfirmed => error.to_string(),
+                    FailureStage::Refused => {
+                        fleet::compact_failure(endpoint.disposition(), endpoint.message())
+                    }
+                    // After send, shell diagnostics may quote the request. Keep
+                    // only the typed cause, even for errors outside ssh's exit path.
+                    FailureStage::Unconfirmed => fleet::compact_failure(
+                        endpoint.disposition(),
+                        &"remote drive reply unconfirmed",
+                    ),
                 },
             },
         }
@@ -640,10 +653,7 @@ fn local(paths: &AppPaths, action: &Action) -> Report {
         Ok(method) => method,
         Err(error) => return Report::failed(error),
     };
-    let request = Request {
-        id: "cli:drive".to_owned(),
-        method,
-    };
+    let request = Request::drive(method);
     let client = ApiClient::local(paths);
     if matches!(action, Action::Wait { .. }) {
         return wait(
@@ -811,7 +821,7 @@ mod tests {
             let matches = super::super::spec::drive_command()
                 .try_get_matches_from(args.iter().copied())
                 .ok()?;
-            parse(&matches)
+            parse(&matches).ok()
         };
         assert!(matches!(
             parse_args(&["drive", "list"]),
@@ -1014,7 +1024,7 @@ mod tests {
                 task,
             ])
             .expect("profile");
-        let Some(Command::Call { machine, action }) = parse(&matches) else {
+        let Ok(Command::Call { machine, action }) = parse(&matches) else {
             panic!("start")
         };
         assert_eq!(machine, "dm6");
@@ -1043,8 +1053,11 @@ mod tests {
                 ])
                 .expect("profile");
             let parsed = parse(&matches);
-            assert_eq!(parsed.is_some(), accepted);
-            if let Some(Command::Call { action, .. }) = parsed {
+            assert_eq!(parsed.is_ok(), accepted);
+            if !accepted {
+                assert!(matches!(&parsed, Err(ParseError::Conflict(_))));
+            }
+            if let Ok(Command::Call { action, .. }) = parsed {
                 let Action::Start(start) = *action else {
                     panic!("start")
                 };
@@ -1054,10 +1067,41 @@ mod tests {
     }
 
     #[test]
+    fn malformed_review_is_distinct_from_a_schema_error_and_never_quoted() {
+        let matches = super::super::spec::drive_command()
+            .try_get_matches_from([
+                "drive",
+                "start",
+                "--profile=test",
+                r#"--expected-profile="private-value""#,
+                "desk",
+                "project",
+                "task",
+            ])
+            .expect("syntactically valid options");
+        let Err(error) = parse(&matches) else {
+            panic!("invalid review accepted");
+        };
+        assert_eq!(error, ParseError::InvalidReview);
+        assert_eq!(error.to_string(), "invalid expected profile JSON");
+        let wrong_type = clap::Command::new("drive")
+            .subcommand(
+                clap::Command::new("list").arg(
+                    clap::Arg::new("machine")
+                        .action(clap::ArgAction::SetTrue)
+                        .long("machine"),
+                ),
+            )
+            .try_get_matches_from(["drive", "list", "--machine"])
+            .expect("test schema");
+        assert!(matches!(parse(&wrong_type), Err(ParseError::Mismatch)));
+    }
+
+    #[test]
     fn refusal_survives_discovery_and_unknown_delivery() {
         let refusal = std::io::Error::other(shepr_launch::EndpointFailure::ssh(
             shepr_launch::SshFailureClass::Authentication,
-            "login refused",
+            "private-diagnostic",
         ));
         let action = Action::Prompt(DrivePrompt {
             pane_id: "w1:p1".into(),
@@ -1076,12 +1120,21 @@ mod tests {
             assert_eq!(wait["outcome"], "unknown");
             assert!(failed);
             assert_eq!(row["login_refused"], true);
+            assert!(row["error"].as_str().is_some_and(|s| s.contains("SSH login")));
+            assert_eq!(
+                row.to_string().contains("private-diagnostic"),
+                stage == FailureStage::Refused
+            );
             assert_eq!(row["outcome"], expected);
         }
         let other = std::io::Error::other("Permission denied (publickey).");
         let (row, _) =
             Report::remote_error(&other, FailureStage::Refused).render(&action, "desk", false);
         assert!(row.get("login_refused").is_none());
+        let (row, _) =
+            Report::remote_error(&other, FailureStage::Unconfirmed).render(&action, "desk", false);
+        assert!(row.get("login_refused").is_none());
+        assert!(!row.to_string().contains("Permission denied"));
     }
 
     #[test]

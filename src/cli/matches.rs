@@ -7,21 +7,23 @@
 
 use clap::ArgMatches;
 
+use super::ParseError;
+
 pub(super) fn try_value<T: Clone + Send + Sync + 'static>(
     matches: &ArgMatches,
     id: &str,
-) -> Result<Option<T>, String> {
+) -> Result<Option<T>, ParseError> {
     matches
         .try_get_one::<T>(id)
         .map(Option::<&T>::cloned)
-        .map_err(|error| error.to_string())
+        .map_err(|_| ParseError::Mismatch)
 }
 
-pub(super) fn try_string(matches: &ArgMatches, id: &str) -> Result<Option<String>, String> {
+pub(super) fn try_string(matches: &ArgMatches, id: &str) -> Result<Option<String>, ParseError> {
     try_value::<String>(matches, id)
 }
 
-pub(super) fn try_flag(matches: &ArgMatches, id: &str) -> Result<bool, String> {
+pub(super) fn try_flag(matches: &ArgMatches, id: &str) -> Result<bool, ParseError> {
     try_value::<bool>(matches, id).map(|value| value.unwrap_or(false))
 }
 

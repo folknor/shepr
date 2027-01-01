@@ -323,10 +323,12 @@ fn server_reader_thread(
                 if close_if_stopped(transport_stopped, remote_connection) {
                     break;
                 }
-                if matches!(
+                let closed = matches!(
                     err,
                     EndpointReadError::Framing(shepr_protocol::FramingError::UnexpectedEof)
-                ) {
+                );
+                let error = read_error_to_io(err, endpoint_id.clone());
+                if closed {
                     debug!(
                         endpoint = %endpoint_id,
                         %generation,
@@ -337,7 +339,7 @@ fn server_reader_thread(
                         WARN, event = endpoint.read, outcome = Error,
                         endpoint = %endpoint_id,
                         %generation,
-                        error = %err,
+                        error_kind = ?error.kind(),
                         "server read error"
                     );
                 }
@@ -346,10 +348,7 @@ fn server_reader_thread(
                     ClientLoopEvent::ServerDisconnected {
                         endpoint_id: endpoint_id.clone(),
                         generation,
-                        error: connection_end(
-                            remote_connection,
-                            read_error_to_io(err, endpoint_id.clone()),
-                        ),
+                        error: connection_end(remote_connection, error),
                     },
                 );
                 break;

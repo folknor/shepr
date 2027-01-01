@@ -2,6 +2,13 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use shepr_core::layout::SplitBranch;
 
+/// Pane-local hit targets. Resume starts a new shell for an unknown session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreButtons {
+    pub resume: SurfaceRect,
+    pub close: SurfaceRect,
+}
+
 /// Origin-relative geometry for one pane in a rendered pane surface.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaneSurfacePane {
@@ -13,7 +20,7 @@ pub struct PaneSurfacePane {
     pub scroll: Option<PaneSurfaceScrollMetrics>,
     pub focused: bool,
     /// Primary and close button cells relative to the displayed content.
-    pub restore_buttons: Option<[SurfaceRect; 2]>,
+    pub restore_buttons: Option<RestoreButtons>,
     pub mouse_reporting: bool,
     /// Whether the child asked for mode 1016 and the one extent it was told,
     /// the same for every client viewing the pane.

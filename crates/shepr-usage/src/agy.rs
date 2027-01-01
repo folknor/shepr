@@ -14,7 +14,7 @@ use crate::secret::SecretBuffer;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use shepr_platform::supervised::{
-    ChildBudget, ChildEnd, ChildStream, Overflow, PreparedChild, StreamSpec, SupervisedRun,
+    ChildBudget, ChildEnd, Overflow, PreparedChild, StreamReport, StreamSpec, Streams, SupervisedRun,
     run_supervised,
 };
 use std::ffi::OsString;
@@ -332,20 +332,18 @@ impl Probe {
         };
         let run = SupervisedRun {
             budget: &BUDGET,
-            extra_pipes: 0,
             deadline,
-            streams: vec![
-                StreamSpec {
-                    stream: ChildStream::Stdout,
+            streams: Streams {
+                stdout: Some(StreamSpec {
                     cap: AGY_STDOUT_BYTES,
                     overflow: Overflow::Terminate,
-                },
-                StreamSpec {
-                    stream: ChildStream::Stderr,
+                }),
+                stderr: Some(StreamSpec {
                     cap: AGY_STDERR_BYTES,
                     overflow: Overflow::Discard,
-                },
-            ],
+                }),
+                extra: Vec::new(),
+            },
         };
         let report = run_supervised(run, move |_| PreparedChild {
             command,
@@ -360,7 +358,13 @@ impl Probe {
             _ => return Err(Problem::Failed),
         };
         if !status.success() {
-            let text = String::from_utf8_lossy(&report.streams[1].bytes).to_ascii_lowercase();
+            let stderr = report
+                .streams
+                .stderr
+                .as_ref()
+                .and_then(StreamReport::prefix)
+                .unwrap_or_default();
+            let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
             if let Some(proxy) = &mut proxy {
                 if !proxy.running() {
                     return Err(Problem::Unreachable);
@@ -381,7 +385,8 @@ impl Probe {
                 },
             );
         }
-        let buckets = decode(&report.streams[0].bytes)?;
+        let stdout = report.streams.complete_stdout().ok_or(Problem::Failed)?;
+        let buckets = decode(stdout)?;
         let log = read(&log, AGY_LOG_BYTES).ok();
         Ok(Sample {
             identity: log.as_ref().and_then(|b| identity(&b.0)),

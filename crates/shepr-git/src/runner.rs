@@ -12,15 +12,17 @@
 
 use std::ffi::OsStr;
 use std::io;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
 use shepr_platform::supervised::{
-    ChildBudget, ChildEnd, ChildStream, Overflow, PreparedChild, StreamSpec, SupervisedRun,
-    run_supervised,
+    ChildBudget, ChildEnd, Overflow, PreparedChild, StreamSpec, Streams, SupervisedRun,
+    try_run_supervised,
 };
 
+use crate::access::GitProgram;
 use crate::limits::{GIT_CHILD_BUDGET, GIT_COMMAND_TIMEOUT, MAX_GIT_PIPE_BYTES};
 
 /// Git probes running or waiting to be reaped. A probe stuck on a hung mount
@@ -59,7 +61,8 @@ impl std::fmt::Display for GitCommandError {
 impl std::error::Error for GitCommandError {}
 
 /// Runs Git in `cwd` with one budget for launch, execution and pipe draining.
-/// The call returns within the budget plus the supervisor's kill grace; a
+/// A refresh first resolves Git under the worker's mount stall bound. Other
+/// probes include PATH lookup in the launch budget. After the kill grace a
 /// child that outlives its SIGKILL is reaped in the background. A nonzero
 /// exit is an `Ok` output; the caller decides which failures are ordinary
 /// answers. Output past the per-stream cap fails the probe rather than
@@ -67,7 +70,7 @@ impl std::error::Error for GitCommandError {}
 pub fn run_git(cwd: &Path, args: &[&str]) -> Result<Output, GitCommandError> {
     crate::access::check_command().map_err(GitCommandError::Spawn)?;
     let program = crate::access::git_program().map_err(GitCommandError::Spawn)?;
-    run_git_with_program(&program, cwd, args, GIT_COMMAND_TIMEOUT)
+    run_git_with_program(program, cwd, args, GIT_COMMAND_TIMEOUT)
 }
 
 /// The environment of a read-only probe of the repository it is started in,
@@ -99,10 +102,9 @@ pub fn probe_environment(command: &mut Command) {
         .env_remove(shepr_core::env::ChildEnv::SshAskpassRequire);
 }
 
-/// [`run_git`] with the program and deadline handed in, for tests that stand
-/// a fixture in for Git.
+/// Tests can supply a fixture directly and shorten the deadline.
 fn run_git_with_program(
-    program: &OsStr,
+    program: GitProgram,
     cwd: &Path,
     args: &[&str],
     timeout: Duration,
@@ -112,7 +114,7 @@ fn run_git_with_program(
 }
 
 fn run_git_with_program_and_clock(
-    program: &OsStr,
+    program: GitProgram,
     cwd: &Path,
     args: &[&str],
     timeout: Duration,
@@ -120,24 +122,31 @@ fn run_git_with_program_and_clock(
 ) -> Result<Output, GitCommandError> {
     let deadline = now() + timeout;
     crate::access::check_command().map_err(GitCommandError::Spawn)?;
-    let mut command = git_command(program, cwd).map_err(GitCommandError::Spawn)?;
-    command.args(["-c", "core.fsmonitor=false"]).args(args);
-    probe_environment(&mut command);
-    let capture = |stream| StreamSpec {
-        stream,
+    let cwd = cwd.to_owned();
+    let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+    let capture = StreamSpec {
         cap: MAX_GIT_PIPE_BYTES,
         overflow: Overflow::Terminate,
     };
-    let report = run_supervised(
+    let report = try_run_supervised(
         SupervisedRun {
             budget: &GIT_CHILDREN,
-            extra_pipes: 0,
-            streams: vec![capture(ChildStream::Stdout), capture(ChildStream::Stderr)],
+            streams: Streams {
+                stdout: Some(capture),
+                stderr: Some(capture),
+                extra: Vec::new(),
+            },
             deadline,
         },
-        |_| PreparedChild {
-            command,
-            stdin: None,
+        move |_| {
+            let path = program.resolve()?;
+            let mut command = git_command(path.as_os_str(), &cwd)?;
+            command.args(["-c", "core.fsmonitor=false"]).args(args);
+            probe_environment(&mut command);
+            Ok(PreparedChild {
+                command,
+                stdin: None,
+            })
         },
     );
     let status = match report.end {
@@ -148,9 +157,8 @@ fn run_git_with_program_and_clock(
         ChildEnd::Spawn(error) => return Err(GitCommandError::Spawn(error)),
         ChildEnd::Supervision(error) => return Err(GitCommandError::Process(error)),
     };
-    let mut streams = report.streams.into_iter();
-    let stdout = complete_stream(streams.next())?;
-    let stderr = complete_stream(streams.next())?;
+    let stdout = complete_stream(report.streams.stdout)?;
+    let stderr = complete_stream(report.streams.stderr)?;
     Ok(Output {
         status,
         stdout,
@@ -170,7 +178,7 @@ fn complete_stream(
     if report.overflowed {
         return Err(GitCommandError::OutputLimit);
     }
-    if !report.eof {
+    if report.complete().is_none() {
         return Err(GitCommandError::Process(io::Error::new(
             io::ErrorKind::InvalidData,
             "git output was not read to its end",
@@ -192,7 +200,9 @@ fn git_command(program: &OsStr, cwd: &Path) -> io::Result<Command> {
     };
     // host-program-ok: production asks Git about the repository it inspects
     let mut command = shepr_platform::child_command(program, Path::new("/"));
-    command.arg("-C").arg(cwd);
+    // Exec the physical path whose mount we checked. Give multicall binaries
+    // the same argv[0] as a bare PATH invocation, even through a symlink.
+    command.arg0("git").arg("-C").arg(cwd);
     Ok(command)
 }
 
@@ -200,6 +210,29 @@ fn git_command(program: &OsStr, cwd: &Path) -> io::Result<Command> {
 mod tests {
     use super::*;
     use shepr_test_support::fixture::{Step, stand_in};
+
+    #[test]
+    fn relative_path_and_symlink_keep_git_identity_in_both_modes() {
+        let env = shepr_test_support::IsolatedEnv::new();
+        let root = shepr_test_support::ScratchDir::new("git-program-link");
+        let target = stand_in(root.path(), "multicall", &[Step::PrintArgv0]);
+        std::os::unix::fs::symlink(&target, root.join("git")).expect("link");
+        env.set(
+            shepr_core::env::EnvVar::Path,
+            root.path().strip_prefix("/").expect("absolute scratch path"),
+        );
+        let probe = || {
+            let output = run_git(root.path(), &[]).expect("run linked git");
+            assert!(output.status.success());
+            assert_eq!(output.stdout, b"git");
+        };
+        probe();
+        crate::access::scoped_with_mounts(
+            &crate::RefreshProgress::default(),
+            shepr_platform::mounts::MountTable::default(),
+            probe,
+        );
+    }
 
     #[test]
     fn git_changes_directory_only_after_exec() {
@@ -221,7 +254,7 @@ mod tests {
         // The fixture ignores -C. Spawn must succeed even when the workspace
         // cannot be entered; real Git reports that failure after exec.
         let output = run_git_with_program(
-            fake_git.as_os_str(),
+            GitProgram::Ready(fake_git),
             &root.path().join("missing-workspace"),
             &[],
             Duration::from_secs(5),
@@ -243,7 +276,7 @@ mod tests {
             }],
         );
         let result = run_git_with_program(
-            fake_git.as_os_str(),
+            GitProgram::Ready(fake_git),
             root.path(),
             &[],
             Duration::from_secs(30),
@@ -264,7 +297,7 @@ mod tests {
             }],
         );
         let output = run_git_with_program(
-            fake_git.as_os_str(),
+            GitProgram::Ready(fake_git),
             root.path(),
             &[],
             Duration::from_secs(30),
@@ -284,7 +317,7 @@ mod tests {
         };
         let missing = root.path().join("missing-program");
         let result = run_git_with_program_and_clock(
-            missing.as_os_str(),
+            GitProgram::Ready(missing),
             root.path(),
             &[],
             Duration::from_secs(1),
@@ -320,7 +353,7 @@ mod tests {
         env.set("GIT_ASKPASS", "/unrelated/askpass");
 
         let output = run_git_with_program(
-            fake_git.as_os_str(),
+            GitProgram::Ready(fake_git),
             root.path(),
             &[],
             Duration::from_secs(5),
@@ -335,7 +368,7 @@ mod tests {
         );
         let started = Instant::now();
         let result = run_git_with_program(
-            slow_git.as_os_str(),
+            GitProgram::Ready(slow_git),
             root.path(),
             &[],
             Duration::from_millis(200),
@@ -359,7 +392,7 @@ mod tests {
             }],
         );
         let output = run_git_with_program(
-            fake_git.as_os_str(),
+            GitProgram::Ready(fake_git),
             root.path(),
             &[],
             Duration::from_secs(5),
@@ -377,7 +410,7 @@ mod tests {
         let root = shepr_test_support::ScratchDir::new("git-runner-cwd");
         let fake_git = stand_in(root.path(), "fake-git", &[Step::PrintArgs]);
         let output = run_git_with_program(
-            fake_git.as_os_str(),
+            GitProgram::Ready(fake_git),
             root.path(),
             &["rev-parse", "--show-prefix"],
             Duration::from_secs(5),

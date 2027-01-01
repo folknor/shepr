@@ -284,13 +284,17 @@ export function fleet(root, send, record, cancel, review, check) {
     // Let the transcript finish appending this batch and restore its scroll
     // position before testing whether the owner is still at the latest turn.
     await Promise.resolve();
-    if (!original?.boot || !link || !current || visible) return false;
+    if (!original?.boot || !link || !current || visible) return null;
     const deadline = performance.now() + 5000;
     const initial = serial;
+    const connected = () => {
+      const m = machines.find(m => machineKey(m.label) === machineKey(machine));
+      return m?.boot === original.boot && m.connection === original.connection ? m : null;
+    };
     let opening;
     while (performance.now() < deadline && !document.hidden && !visible && current()) {
-      const m = machines.find(m => machineKey(m.label) === machineKey(machine));
-      if (original.boot !== m?.boot || original.connection !== m.connection) break;
+      const m = connected();
+      if (!m) break;
       if (!opening) {
         if (serial !== initial) break;
         if (m.panes.some(p => p.id === pane_id)) {
@@ -303,14 +307,23 @@ export function fleet(root, send, record, cancel, review, check) {
         // A matching runtime frame can arrive while selection holds the DOM
         // still. Takeover also disables the button independently of delivery.
         if (opening.hasText && ready() && view === opening && !opening.failed) {
-          opening.verified = true;
-          return true;
+          // A queued microtask can replace the view before the caller resumes.
+          // Only commit the exact frame's view at the point of navigation.
+          return () => {
+            if (view !== opening || opening.failed || visible || document.hidden) return false;
+            if (!connected()) {
+              close();
+              return false;
+            }
+            opening.verified = true;
+            return true;
+          };
         }
       }
       await new Promise(done => setTimeout(done, 50));
     }
     if (opening && view === opening) close();
-    return false;
+    return null;
   }
   function inspect(m, pane_id, link) {
     close();

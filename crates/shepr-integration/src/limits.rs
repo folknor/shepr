@@ -1,5 +1,13 @@
 use std::time::Duration;
 
+/// Server connect, ready-byte read and delivery each get one local I/O wait.
+/// The hook allows another second for the API and two for accept.
+pub const DRIVE_IO: Duration = Duration::from_secs(3);
+
+/// Claude owns the outer timer. Reserve ten seconds for startup and exit.
+pub(crate) const DRIVE_STOP_SECONDS: u64 = 24 * 60 * 60;
+pub(crate) const DRIVE_WAIT_SECONDS: u64 = DRIVE_STOP_SECONDS - 10;
+
 /// Maximum runtime configured for an installed agent hook. The deadline allows
 /// a cold hook interpreter to report state while bounding the agent's wait.
 pub(crate) const HOOK_TIMEOUT: Duration = Duration::from_secs(10);

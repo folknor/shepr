@@ -182,11 +182,11 @@ function followRequest(event,index) {
   ticket.opening = true;
   const current = () => ticket === follow && visible() && latest();
   const ready = () => current() && !locked() && !held && !voice.busy();
-  panes.open(link.machine, link.pane_id, link.ticket, current, ready, ticket.connections(link.machine)).then(ok => {
+  panes.open(link.machine, link.pane_id, link.ticket, current, ready, ticket.connections(link.machine)).then(commit => {
     if (!current()) return;
     const canSwitch = ready();
     follow = null;
-    if (ok && canSwitch) select('fleet');
+    if (canSwitch && commit?.()) select('fleet');
     else if (canSwitch) warn('Could not verify the live agent pane.');
   });
 }

@@ -1,6 +1,5 @@
 # Codex runs notify for auxiliary threads too. Only the server can bind
 # a thread to the launch by comparing its exact tagged prompt.
-import time
 
 
 def main():
@@ -9,7 +8,7 @@ def main():
     if len(sys.argv[1].encode()) > EVENT_BYTES:
         return
     event = json.loads(sys.argv[1])
-    if (env.get("SHEPR_ENV") != "1" or event["client"] != "codex-tui"
+    if (env.get(DRIVE["env"]) != DRIVE["inside"] or event["client"] != "codex-tui"
             or event["type"] != "agent-turn-complete"):
         return
     thread = uuid.UUID(event["thread-id"])
@@ -24,7 +23,7 @@ def main():
     text = messages[-1]
     # Turn ids carry the wall clock, which can step back and leave every
     # later turn looking old. The server orders by this clock instead.
-    params = dict(pane_id=env["SHEPR_PANE_ID"], source="shepr:codex",
+    params = dict(pane_id=env[DRIVE["pane"]], source=DRIVE["source"],
                   session=str(thread), offer=turn.hex, seq=time.monotonic_ns(),
                   reply=event["last-assistant-message"],
                   receipt=submission(text))

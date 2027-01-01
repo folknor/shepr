@@ -6,7 +6,6 @@ use std::collections::HashMap;
 
 use crate::pane::PaneRuntimeRegistry;
 use crate::workspace::{PaneRecord, Workspace, WorkspaceSet};
-use shepr_core::absolute_path::AbsolutePath;
 use shepr_core::layout::PaneId;
 use shepr_protocol::PanePublicNumber;
 
@@ -165,13 +164,10 @@ impl PendingCwds {
                     workspace,
                     pane: pane.public_number,
                 };
-                // A probe reads a live observation. One that is not absolute is
-                // not saved, and the pane keeps its best known cwd.
                 if let Some(cwd) = self
                     .probes
                     .get(&key)
                     .and_then(crate::pane::PaneCwdProbe::read)
-                    && let Ok(cwd) = AbsolutePath::new(cwd)
                 {
                     pane.cwd = cwd;
                 }
@@ -344,6 +340,7 @@ mod tests {
     use crate::pane::PaneRuntimeRegistry;
     use crate::terminal::TerminalState;
     use crate::workspace::{Workspace, WorkspaceSet};
+    use shepr_core::absolute_path::AbsolutePath;
 
     fn set_of(workspace: Workspace) -> WorkspaceSet {
         WorkspaceSet::restored(

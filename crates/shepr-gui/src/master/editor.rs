@@ -4,7 +4,7 @@
 //! punctuation is a separate stop and dots separate identifiers.
 use super::{Chat, limits};
 use gpui::{ClipboardItem, Context, Pixels, Point, TextLayout, point, px};
-use shepr_termio::text_editor::{next_caret, previous_caret, repair_caret};
+use shepr_termio::text_editor::{draft_chars, next_caret, previous_caret, repair_caret};
 use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc, time::Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -221,6 +221,18 @@ impl Chat {
         if range.is_empty() && text.is_empty() {
             return;
         }
+        // An explicit deletion has empty input. A paste filtered down to
+        // nothing must leave the selection and undo history intact.
+        let normalized;
+        let text = if text.chars().any(char::is_control) {
+            normalized = draft_chars(text).collect::<String>();
+            if normalized.is_empty() {
+                return;
+            }
+            normalized.as_str()
+        } else {
+            text
+        };
         let now = Instant::now();
         if !typing
             || !range.is_empty()
@@ -239,13 +251,6 @@ impl Chat {
                 r == self.end && self.latest() && self.state() == super::State::Blocked
             });
         }
-        let normalized;
-        let text = if text.contains('\r') {
-            normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-            &normalized
-        } else {
-            text
-        };
         let end = range.start + text.len();
         self.draft.replace_range(range, text);
         self.caret = repair_caret(&self.draft, end);
@@ -625,6 +630,22 @@ impl Desktop {
 mod tests {
     use super::*;
     use crate::master::{Conversation, State, tests::master};
+
+    #[test]
+    fn draft_paste_matches_the_terminal_editor() {
+        let mut m = master();
+        let mut tui = shepr_termio::text_editor::TextEditor::multiline();
+        let input = "\tcode\r\n\t\tmore\rend\x00\x1b\u{7f}\u{9b}";
+        tui.insert(input);
+        m.paste(input);
+        assert_eq!(m.chat.draft, " code\n  more\nend");
+        assert_eq!(m.chat.draft, tui.as_str());
+        assert_eq!(m.chat.caret, m.chat.draft.len());
+        m.chat.replace(0..4, "\x07", false);
+        assert_eq!(m.chat.draft, tui.as_str());
+        m.chat.replay(false);
+        assert!(m.chat.draft.is_empty());
+    }
 
     #[test]
     fn typing_paste_and_speech_have_separate_steps() {

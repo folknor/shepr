@@ -77,6 +77,27 @@ pub fn next_caret(text: &str, caret: usize) -> usize {
     caret + text[caret..].graphemes(true).next().map_or(0, str::len)
 }
 
+/// Master drafts in both clients use LF, one space per tab and no other
+/// controls. Stream the result so a bounded prompt can stop at its byte limit.
+pub fn draft_chars(text: &str) -> impl Iterator<Item = char> + '_ {
+    let mut chars = text.chars().peekable();
+    std::iter::from_fn(move || {
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\r' => {
+                    chars.next_if_eq(&'\n');
+                    return Some('\n');
+                }
+                '\n' => return Some('\n'),
+                '\t' => return Some(' '),
+                ch if !ch.is_control() => return Some(ch),
+                _ => {}
+            }
+        }
+        None
+    })
+}
+
 impl TextEditor {
     pub fn multiline() -> Self {
         Self {
@@ -132,21 +153,8 @@ impl TextEditor {
     pub fn try_insert(&mut self, text: &str, limit: usize) -> EditOutcome {
         let room = limit.saturating_sub(self.used_bytes());
         let mut normalized = String::new();
-        let newline = if self.multiline { '\n' } else { ' ' };
-        let mut chars = text.chars().peekable();
-        while let Some(ch) = chars.next() {
-            match ch {
-                '\r' => {
-                    if chars.peek() == Some(&'\n') {
-                        chars.next();
-                    }
-                    normalized.push(newline);
-                }
-                '\n' => normalized.push(newline),
-                '\t' => normalized.push(' '),
-                ch if !ch.is_control() => normalized.push(ch),
-                _ => {}
-            }
+        for ch in draft_chars(text) {
+            normalized.push(if !self.multiline && ch == '\n' { ' ' } else { ch });
             if normalized.len() > room {
                 return EditOutcome::Full;
             }

@@ -466,7 +466,7 @@ impl Scanner {
                     .split(|byte| *byte == b';')
                     .next()
                     .unwrap_or_default();
-                (first.iter().all(u8::is_ascii_digit) && parse_decimal(first) == Some(16))
+                (first.len() <= MAX_U16_DECIMAL_DIGITS && crate::seq::is_cell_size_query(first))
                     .then_some(ScanEvent::CellSizeQuery)
             }
             _ => None,

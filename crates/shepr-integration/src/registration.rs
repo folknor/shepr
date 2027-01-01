@@ -216,7 +216,10 @@ impl JsonShape {
             }
         }
         if target == Target::Claude {
-            entries.insert("Stop".into(), crate::claude_drive_hook("release"));
+            entries.insert(
+                "Stop".into(),
+                crate::claude_drive_hook(shepr_paths::BuildProfile::Release),
+            );
         }
         Ok(entries)
     }

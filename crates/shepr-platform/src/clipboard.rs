@@ -3,8 +3,9 @@
 //! and error kinds only.
 
 use super::*;
+use crate::daemon::ChildSlot;
 use crate::supervised::{
-    ChildBudget, ChildEnd, ChildReport, ChildStream, Overflow, PreparedChild, StreamSpec,
+    ChildBudget, ChildEnd, ChildReport, Overflow, PreparedChild, StreamSpec, Streams,
     SupervisedRun, run_supervised,
 };
 use std::{io::Write, os::fd::AsRawFd, process::Stdio, time::Instant};
@@ -13,9 +14,8 @@ use std::{io::Write, os::fd::AsRawFd, process::Stdio, time::Instant};
 pub(super) struct ClipboardCommand {
     pub(super) program: &'static str,
     pub(super) args: &'static [&'static str],
-    /// Whether the helper becomes the clipboard owner after reading stdin.
-    /// Such helpers stay alive until another process replaces the selection.
-    pub(super) owns_selection_after_exit: bool,
+    /// Whether the helper can stay alive serving a selection after stdin closes.
+    pub(super) may_stay_running: bool,
 }
 
 /// Clipboard helpers read no paths. A selection-owning helper can outlive the
@@ -53,11 +53,9 @@ impl ClipboardRoute {
         }
     }
 
-    /// Hands `bytes` to a clipboard helper, and then to a primary selection
-    /// helper. `false` means no clipboard helper took them: the route is OSC
-    /// 52, no display server is available, or every helper failed, so the
-    /// caller falls back to the terminal, which sets both selections itself.
-    /// The primary selection is best effort once the clipboard is set.
+    /// Whether to stop here instead of falling back to OSC 52. A helper
+    /// still running after handoff may be serving the selection. Its status
+    /// is unknown, so do not repeat the copy. Primary is best effort.
     pub fn write_with_helpers(self, bytes: &[u8]) -> bool {
         match self {
             Self::Osc52 => false,
@@ -71,7 +69,8 @@ impl ClipboardRoute {
 
     /// The package with the clipboard helpers this route runs, or `None` when
     /// it runs none and OSC 52 is the expected way out. It says nothing about
-    /// what is installed.
+    /// what is installed. Keep this a route hint. A PATH probe from the
+    /// client's working directory could disagree with a launch from `/`.
     pub fn helper_package(self) -> Option<&'static str> {
         match self {
             Self::Helpers(session) if session.wayland => Some("wl-clipboard"),
@@ -81,9 +80,8 @@ impl ClipboardRoute {
     }
 }
 
-/// Hands `bytes` to the first of `clipboard` that takes them, then to the first
-/// of `primary` that does, all under the one helper deadline. `false` when no
-/// clipboard helper took them; the primary selection is best effort.
+/// Try both selections under one deadline. Return whether to suppress
+/// terminal fallback for the clipboard.
 pub(super) fn write_clipboard_and_primary_with(
     clipboard: &[ClipboardCommand],
     primary: &[ClipboardCommand],
@@ -91,21 +89,18 @@ pub(super) fn write_clipboard_and_primary_with(
 ) -> bool {
     let now = system_clock();
     let deadline = now() + super::limits::CLIPBOARD_HELPER_TIMEOUT;
-    let (clipboard_set, primary_set) =
+    let (clipboard_handoff, primary_handoff) =
         write_selections_until(clipboard, primary, deadline, now.as_ref(), |command| {
             run_clipboard_command_with_clock(command, bytes, deadline, &now)
         });
-    if clipboard_set && !primary_set {
-        tracing::debug!(bytes = bytes.len(), "no helper set the primary selection");
+    if clipboard_handoff && !primary_handoff {
+        tracing::debug!(bytes = bytes.len(), "no primary selection handoff");
     }
-    clipboard_set
+    clipboard_handoff
 }
 
-/// Runs the first of `clipboard` that `run` reports took the bytes, then the
-/// first of `primary` that does, starting no helper once `deadline` has
-/// passed: a helper started late would stretch the synchronous copy past its
-/// budget. Returns whether the clipboard and the primary selection were set;
-/// the primary selection is only tried once the clipboard is.
+/// Stop each search on handoff, including uncertain delivery. Start no
+/// helper after the shared deadline, even for the best-effort primary.
 fn write_selections_until(
     clipboard: &[ClipboardCommand],
     primary: &[ClipboardCommand],
@@ -204,7 +199,7 @@ pub(super) fn clipboard_commands(session: ClipboardSession) -> Vec<ClipboardComm
         commands.push(ClipboardCommand {
             program: "wl-copy",
             args: &["--type", "text/plain;charset=utf-8"],
-            owns_selection_after_exit: true,
+            may_stay_running: true,
         });
     }
 
@@ -212,12 +207,12 @@ pub(super) fn clipboard_commands(session: ClipboardSession) -> Vec<ClipboardComm
         commands.push(ClipboardCommand {
             program: "xclip",
             args: &["-selection", "clipboard", "-in"],
-            owns_selection_after_exit: false,
+            may_stay_running: false,
         });
         commands.push(ClipboardCommand {
             program: "xsel",
             args: &["--clipboard", "--input"],
-            owns_selection_after_exit: false,
+            may_stay_running: false,
         });
     }
 
@@ -233,7 +228,7 @@ pub(super) fn primary_selection_commands(session: ClipboardSession) -> Vec<Clipb
         commands.push(ClipboardCommand {
             program: "wl-copy",
             args: &["--primary", "--type", "text/plain;charset=utf-8"],
-            owns_selection_after_exit: true,
+            may_stay_running: true,
         });
     }
 
@@ -241,12 +236,12 @@ pub(super) fn primary_selection_commands(session: ClipboardSession) -> Vec<Clipb
         commands.push(ClipboardCommand {
             program: "xclip",
             args: &["-selection", "primary", "-in"],
-            owns_selection_after_exit: false,
+            may_stay_running: false,
         });
         commands.push(ClipboardCommand {
             program: "xsel",
             args: &["--primary", "--input"],
-            owns_selection_after_exit: false,
+            may_stay_running: false,
         });
     }
 
@@ -260,12 +255,12 @@ pub(super) fn read_clipboard_text_commands(session: ClipboardSession) -> Vec<Cli
         commands.push(ClipboardCommand {
             program: "wl-paste",
             args: &["--no-newline", "--type", "text/plain;charset=utf-8"],
-            owns_selection_after_exit: false,
+            may_stay_running: false,
         });
         commands.push(ClipboardCommand {
             program: "wl-paste",
             args: &["--no-newline", "--type", "text/plain"],
-            owns_selection_after_exit: false,
+            may_stay_running: false,
         });
     }
 
@@ -273,12 +268,12 @@ pub(super) fn read_clipboard_text_commands(session: ClipboardSession) -> Vec<Cli
         commands.push(ClipboardCommand {
             program: "xclip",
             args: &["-selection", "clipboard", "-out"],
-            owns_selection_after_exit: false,
+            may_stay_running: false,
         });
         commands.push(ClipboardCommand {
             program: "xsel",
             args: &["--clipboard", "--output"],
-            owns_selection_after_exit: false,
+            may_stay_running: false,
         });
     }
 
@@ -298,12 +293,12 @@ pub(super) fn read_primary_text_commands(session: ClipboardSession) -> Vec<Clipb
                 "--type",
                 "text/plain;charset=utf-8",
             ],
-            owns_selection_after_exit: false,
+            may_stay_running: false,
         });
         commands.push(ClipboardCommand {
             program: "wl-paste",
             args: &["--primary", "--no-newline", "--type", "text/plain"],
-            owns_selection_after_exit: false,
+            may_stay_running: false,
         });
     }
 
@@ -311,43 +306,29 @@ pub(super) fn read_primary_text_commands(session: ClipboardSession) -> Vec<Clipb
         commands.push(ClipboardCommand {
             program: "xclip",
             args: &["-selection", "primary", "-out"],
-            owns_selection_after_exit: false,
+            may_stay_running: false,
         });
         commands.push(ClipboardCommand {
             program: "xsel",
             args: &["--primary", "--output"],
-            owns_selection_after_exit: false,
+            may_stay_running: false,
         });
     }
 
     commands
 }
 
-/// Stop a helper that failed or ran out of time.
-///
-/// The clipboard request has already failed by the time this runs, so the
-/// caller has nothing to add; a helper that cannot be killed or reaped is left
-/// running or as a zombie, which is logged by pid.
-fn kill_and_reap(child: &mut std::process::Child) {
-    let pid = child.id();
-    // `kill` succeeds on a helper that already exited but is not yet reaped,
-    // so an error here means the signal did not reach it.
+/// A failed write cannot wait for a stuck helper to die.
+fn kill_and_reap(mut child: std::process::Child, slot: ChildSlot) {
     if let Err(err) = child.kill() {
         crate::structured_log!(
             WARN, event = clipboard.helper_kill, outcome = Error,
-            pid,
+            pid = child.id(),
             error_kind = ?err.kind(),
             "failed to kill clipboard helper"
         );
     }
-    if let Err(err) = child.wait() {
-        crate::structured_log!(
-            WARN, event = clipboard.helper_reap, outcome = Error,
-            pid,
-            error_kind = ?err.kind(),
-            "failed to reap clipboard helper"
-        );
-    }
+    slot.detach(child);
 }
 
 /// Write all of `bytes` to a nonblocking pipe, failing with `TimedOut` once
@@ -396,17 +377,15 @@ fn run_finite_helper(
     stdin: Option<Vec<u8>>,
 ) -> ChildReport {
     let streams = if stdin.is_none() {
-        vec![StreamSpec {
-            stream: ChildStream::Stdout,
+        Streams::stdout(StreamSpec {
             cap: super::limits::MAX_CLIPBOARD_TEXT_BYTES,
             overflow: Overflow::Terminate,
-        }]
+        })
     } else {
-        Vec::new()
+        Streams::default()
     };
     let run = SupervisedRun {
         budget: &CLIPBOARD_BUDGET,
-        extra_pipes: 0,
         streams,
         deadline,
     };
@@ -441,12 +420,8 @@ fn read_helper(command: &ClipboardCommand, deadline: Instant) -> Result<String, 
         ChildEnd::Spawn(_) => return Err(ReadFailure::Spawn),
         _ => return Err(ReadFailure::Failed),
     }
-    let output = report
-        .streams
-        .into_iter()
-        .next()
-        .ok_or(ReadFailure::Failed)?;
-    if !output.eof || output.error.is_some() {
+    let output = report.streams.stdout.ok_or(ReadFailure::Failed)?;
+    if output.complete().is_none() {
         return Err(ReadFailure::Failed);
     }
     if output.bytes.is_empty() {
@@ -466,11 +441,14 @@ fn run_clipboard_command_with_clock(
     if remaining_until(deadline, now()).is_none() {
         return false;
     }
-    if !command.owns_selection_after_exit {
+    if !command.may_stay_running {
         let report = run_finite_helper(command, deadline, Some(bytes.to_vec()));
         return report.stdin_error.is_none()
             && matches!(report.end, ChildEnd::Exited(status) if status.success());
     }
+    let Some(slot) = ChildSlot::selection() else {
+        return false;
+    };
     let mut child = match child_command(command.program, clipboard_helper_dir())
         .args(command.args)
         .stdin(Stdio::piped())
@@ -483,7 +461,7 @@ fn run_clipboard_command_with_clock(
     };
 
     let Some(mut stdin) = child.stdin.take() else {
-        kill_and_reap(&mut child);
+        kill_and_reap(child, slot);
         return false;
     };
 
@@ -492,76 +470,46 @@ fn run_clipboard_command_with_clock(
     let written = set_nonblocking(stdin.as_raw_fd())
         .and_then(|()| write_all_until(&mut stdin, bytes, deadline, now.as_ref()));
     if written.is_err() {
-        kill_and_reap(&mut child);
+        kill_and_reap(child, slot);
         return false;
     }
     drop(stdin);
 
-    wait_for_selection_owner_startup(child, deadline, now.as_ref())
+    match wait_for_selection_owner_startup(child, slot, deadline, now.as_ref()) {
+        Startup::Exited(success) => success,
+        Startup::Unconfirmed => true, // Suppress a second send.
+    }
 }
 
-/// Waits for a selection-owning helper to either exit (its status decides) or
-/// keep running (it owns the selection and is detached), for its startup wait
-/// or until the copy's shared `budget` ends, whichever comes first.
+#[derive(Debug, PartialEq, Eq)]
+enum Startup {
+    Exited(bool),
+    Unconfirmed,
+}
+
+/// A wrapper can read stdin and sleep without ever owning the selection.
+/// There is no acknowledgement on this pipe. Waiting for exit could block
+/// until the next copy, and reading back matching text cannot identify the
+/// owner. Keep the short early-failure window, then leave the helper alone.
 fn wait_for_selection_owner_startup(
     mut child: std::process::Child,
+    slot: ChildSlot,
     budget: Instant,
     now: &dyn Fn() -> Instant,
-) -> bool {
+) -> Startup {
     let deadline = (now() + super::limits::CLIPBOARD_OWNER_STARTUP_WAIT).min(budget);
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
+            Ok(Some(status)) => return Startup::Exited(status.success()),
             Ok(None) if now() < deadline => {
                 std::thread::sleep(super::limits::HELPER_PROCESS_POLL_INTERVAL);
             }
-            Ok(None) => return detach_clipboard_owner(child),
-            Err(_) => {
-                kill_and_reap(&mut child);
-                return false;
+            Ok(None) | Err(_) => {
+                slot.detach(child);
+                return Startup::Unconfirmed;
             }
         }
     }
-}
-
-fn detach_clipboard_owner(child: std::process::Child) -> bool {
-    let pid = child.id();
-    let child = std::sync::Arc::new(std::sync::Mutex::new(child));
-    let reaper_child = std::sync::Arc::clone(&child);
-    let reaper = std::thread::Builder::new()
-        // Linux exposes at most 15 bytes through `pthread_setname_np`.
-        .name("clip-owner-reap".to_string())
-        .spawn(move || {
-            let wait_result = match reaper_child.lock() {
-                Ok(mut child) => child.wait(),
-                Err(poisoned) => poisoned.into_inner().wait(),
-            };
-            if let Err(err) = wait_result {
-                crate::structured_log!(
-                    WARN, event = clipboard.owner_reap, outcome = Error,
-                    pid,
-                    error_kind = ?err.kind(),
-                    "failed to reap clipboard selection owner"
-                );
-            }
-        });
-
-    if let Err(err) = reaper {
-        crate::structured_log!(
-            WARN, event = clipboard.reaper_start, outcome = Error,
-            pid,
-            error_kind = ?err.kind(),
-            "failed to start clipboard owner reaper"
-        );
-        let mut child = match child.lock() {
-            Ok(child) => child,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        kill_and_reap(&mut child);
-        return false;
-    }
-
-    true
 }
 
 use super::set_nonblocking;
@@ -601,7 +549,7 @@ mod tests {
                     .into_boxed_str(),
             ),
             args: &[],
-            owns_selection_after_exit: false,
+            may_stay_running: false,
         };
         // clock-io-ok: real supervisor deadline for the missing program.
         let start = Instant::now();
@@ -634,8 +582,7 @@ mod tests {
     }
 
     /// Every clipboard helper has a primary selection counterpart, in the same
-    /// order, and the Wayland one keeps owning the selection like its
-    /// clipboard twin.
+    /// order, with the same policy for helpers that stay running.
     #[test]
     fn primary_selection_helpers_mirror_the_clipboard_helpers() {
         let session = ClipboardSession {
@@ -647,11 +594,11 @@ mod tests {
         assert_eq!(
             primary
                 .iter()
-                .map(|command| (command.program, command.owns_selection_after_exit))
+                .map(|command| (command.program, command.may_stay_running))
                 .collect::<Vec<_>>(),
             clipboard
                 .iter()
-                .map(|command| (command.program, command.owns_selection_after_exit))
+                .map(|command| (command.program, command.may_stay_running))
                 .collect::<Vec<_>>()
         );
         for command in &primary {
@@ -667,7 +614,7 @@ mod tests {
     }
 
     /// A helper still running when the injected clock reaches the startup
-    /// wait is detached as the selection owner, on that very reading.
+    /// wait is detached with ownership unknown, on that very reading.
     #[test]
     fn selection_owner_is_detached_when_the_injected_clock_ends_the_startup_wait() {
         let child = fixture::command(&[Step::Sleep(Duration::from_secs(30))])
@@ -683,7 +630,12 @@ mod tests {
         };
 
         let budget = started + super::super::limits::CLIPBOARD_OWNER_STARTUP_WAIT * 10;
-        let detached = wait_for_selection_owner_startup(child, budget, &now);
+        let detached = wait_for_selection_owner_startup(
+            child,
+            ChildSlot::selection().expect("selection slot"),
+            budget,
+            &now,
+        );
         // The reaper thread owns the child now; end it so the reaper returns.
         // SAFETY: kill(2) on the pid of the helper this test spawned, which
         // the detached reaper has not reaped while it still runs.
@@ -691,7 +643,7 @@ mod tests {
             libc::kill(pid, libc::SIGKILL);
         }
 
-        assert!(detached, "a live helper at the deadline owns the selection");
+        assert_eq!(detached, Startup::Unconfirmed);
         assert_eq!(reads.get(), 2, "the wait ends on the read at the deadline");
     }
 
@@ -714,14 +666,19 @@ mod tests {
 
         // Its own wait would end on the fifth read; the budget ends on the
         // third.
-        let detached = wait_for_selection_owner_startup(child, started + step * 2, &now);
+        let detached = wait_for_selection_owner_startup(
+            child,
+            ChildSlot::selection().expect("selection slot"),
+            started + step * 2,
+            &now,
+        );
         // SAFETY: kill(2) on the pid of the helper this test spawned, which
         // the detached reaper has not reaped while it still runs.
         unsafe {
             libc::kill(pid, libc::SIGKILL);
         }
 
-        assert!(detached, "a live helper at the deadline owns the selection");
+        assert_eq!(detached, Startup::Unconfirmed);
         assert_eq!(reads.get(), 3, "the wait ends on the read at the budget");
     }
 

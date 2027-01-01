@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use shepr_config::projects::{Problem, directory_present};
 use shepr_launch::limits::{DRIVE_PROJECT_BYTES, DRIVE_PROJECT_TIMEOUT};
 use shepr_platform::supervised::{
-    ChildBudget, ChildEnd, ChildStream, Overflow, PreparedChild, StreamSpec, SupervisedRun,
+    ChildBudget, ChildEnd, Overflow, PreparedChild, StreamSpec, Streams, SupervisedRun,
     run_supervised,
 };
 
@@ -45,12 +45,10 @@ fn dry_run(name: &str) -> Result<Value, String> {
     let run = run_supervised(
         SupervisedRun {
             budget: &BUDGET,
-            extra_pipes: 0,
-            streams: vec![StreamSpec {
-                stream: ChildStream::Stdout,
+            streams: Streams::stdout(StreamSpec {
                 cap: DRIVE_PROJECT_BYTES,
                 overflow: Overflow::Terminate,
-            }],
+            }),
             deadline: Instant::now() + DRIVE_PROJECT_TIMEOUT,
         },
         move |_| PreparedChild {
@@ -61,7 +59,9 @@ fn dry_run(name: &str) -> Result<Value, String> {
     let ChildEnd::Exited(status) = run.end else {
         return Err(format!("cowbell preview failed: {:?}", run.end));
     };
-    let doc: Value = serde_json::from_slice(&run.streams[0].bytes)
+    let bytes = run.streams.complete_stdout()
+        .ok_or("incomplete cowbell report")?;
+    let doc: Value = serde_json::from_slice(bytes)
         .map_err(|e| format!("invalid cowbell report: {e}"))?;
     if doc["schema"] != 2
         || doc["mode"] != "dry"

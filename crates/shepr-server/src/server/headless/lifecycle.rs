@@ -1,7 +1,8 @@
 use super::HeadlessServer;
 use crate::app;
 use crate::limits::{SHUTDOWN_FLUSH_TIMEOUT, STOP_ANSWER_WAIT};
-use crate::server::outbox::ReleaseMode;
+use crate::server::ClientId;
+use crate::server::outbox::{ClosingClient, ReleaseMode};
 use std::sync::Arc;
 use tracing::debug;
 
@@ -12,6 +13,58 @@ use host_shutdown::{HostShutdownMonitor, Warning};
 /// exits without having run its final save.
 pub(super) const UNFINISHED_FINAL_SAVE_MESSAGE: &str =
     "the server exited before it ran its final session save";
+
+pub(super) fn drain_stop_answers(signal: &shepr_api::ServerStopSignal) {
+    if !signal.wait_for_stop_answers(STOP_ANSWER_WAIT) {
+        debug!("a stop request's answer was not written before the server exit");
+    }
+}
+
+/// All writers drain concurrently. Once the shared deadline expires, sample
+/// the rest without waiting so a stalled writer cannot hide an abandoned or
+/// already acknowledged barrier behind it.
+async fn await_shutdown_flushes(
+    flushes: Vec<(ClientId, ClosingClient)>,
+    timeout: std::time::Duration,
+) {
+    use tokio::sync::oneshot::error::TryRecvError;
+
+    // headless-clock-sample-ok: this bounds real socket flushes from the start of the wait.
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut stalled = Vec::new();
+    for (client_id, mut closing) in flushes {
+        let result = if stalled.is_empty() {
+            match tokio::time::timeout_at(deadline, &mut closing.ack).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(_)) => Err(TryRecvError::Closed),
+                Err(_) => Err(TryRecvError::Empty),
+            }
+        } else {
+            closing.ack.try_recv()
+        };
+        match result {
+            Ok(()) => {}
+            Err(TryRecvError::Closed) => {
+                debug!(
+                    ?client_id,
+                    "client writer exited before acknowledging shutdown flush"
+                );
+            }
+            Err(TryRecvError::Empty) => stalled.push(client_id),
+        }
+    }
+    if !stalled.is_empty() {
+        shepr_platform::structured_log!(
+            WARN,
+            event = server.client_flush,
+            outcome = Timeout,
+            timeout_ms = timeout.as_millis(),
+            remaining = stalled.len(),
+            clients = ?stalled,
+            "client writers did not flush shutdown frames in time; closing anyway"
+        );
+    }
+}
 
 /// The server lifecycle states that can affect saves or request handling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -412,43 +465,21 @@ impl HeadlessServer {
 
         // Close all client connections.
         self.clients.clear();
-        self.await_shutdown_flushes().await;
+        await_shutdown_flushes(
+            std::mem::take(&mut self.shutdown_flushes),
+            SHUTDOWN_FLUSH_TIMEOUT,
+        )
+        .await;
 
         Ok(())
     }
 
     fn queue_shutdown_flushes(&mut self) {
-        let flushes = self
-            .clients
-            .values()
-            .filter_map(|client| client.outbox.shutdown())
-            .collect::<Vec<_>>();
-        self.shutdown_flushes.extend(flushes);
-    }
-
-    /// Waits for client writers to flush their shutdown frames, bounded by
-    /// one shared deadline: a writer stuck in a socket write to a client that
-    /// stopped reading must not hold server shutdown forever.
-    async fn await_shutdown_flushes(&mut self) {
-        // headless-clock-sample-ok: the bound measures real socket flushes
-        // from when this wait begins, not from the loop's earlier sample.
-        let deadline = tokio::time::Instant::now() + SHUTDOWN_FLUSH_TIMEOUT;
-        for mut closing in std::mem::take(&mut self.shutdown_flushes) {
-            match tokio::time::timeout_at(deadline, &mut closing.ack).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => {
-                    debug!("client writer exited before acknowledging shutdown flush");
-                }
-                Err(_) => {
-                    shepr_platform::structured_log!(
-                        WARN,
-                        event = server.client_flush,
-                        outcome = Timeout,
-                        timeout_ms = SHUTDOWN_FLUSH_TIMEOUT.as_millis(),
-                        "client writers did not flush shutdown frames in time; closing anyway"
-                    );
-                    break;
-                }
+        for (&client_id, client) in self.clients.iter() {
+            if let Some(closing) = client.outbox.shutdown() {
+                self.shutdown_flushes.push((client_id, closing));
+            } else {
+                debug!(?client_id, "client left before its shutdown notice");
             }
         }
     }
@@ -482,12 +513,8 @@ impl HeadlessServer {
             .lifecycle
             .stop_signal()
             .complete_unfinished_final_save(UNFINISHED_FINAL_SAVE_MESSAGE)
-            && !self
-                .lifecycle
-                .stop_signal()
-                .wait_for_stop_answers(STOP_ANSWER_WAIT)
         {
-            debug!("a stop request's answer was not written before the server exit");
+            drain_stop_answers(self.lifecycle.stop_signal());
         }
         self.app.stop_master();
         self.app.retire_session_writer();
@@ -528,6 +555,35 @@ mod phase_tests {
     use super::*;
     use crate::test_support::WorkspaceFixture as _;
     use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn a_stalled_writer_does_not_hide_a_closed_writer() {
+        use crate::server::log_capture::Capture;
+        use crate::server::outbox::ClientOutbox;
+        use tokio::sync::Notify;
+
+        let stalled = ClientOutbox::test_buffered(Arc::new(Notify::new()), 1, 1);
+        let closed = ClientOutbox::test_buffered(Arc::new(Notify::new()), 1, 1);
+        let flushes = vec![
+            (ClientId::test_new(41), stalled.shutdown().expect("queued")),
+            (ClientId::test_new(42), closed.shutdown().expect("queued")),
+        ];
+        closed.close();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _capture = tracing::subscriber::set_default(Capture(Arc::clone(&events)));
+        await_shutdown_flushes(flushes, std::time::Duration::ZERO).await;
+        let logs = events.lock().expect("capture");
+        assert!(
+            logs.iter().any(|log| log.contains("client_id=ClientId(42)")
+                && log.contains("before acknowledging")),
+            "{logs:?}"
+        );
+        assert!(
+            logs.iter().any(|log| log.contains("remaining=1")
+                && log.contains("clients=[ClientId(41)]")),
+            "{logs:?}"
+        );
+    }
 
     #[tokio::test]
     async fn warning_after_an_idle_sample_waits_for_its_own_transition() {

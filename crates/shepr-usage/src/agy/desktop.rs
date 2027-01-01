@@ -3,7 +3,7 @@
 use super::{Probe, Problem};
 use crate::limits::{AGY_BUS_BYTES, AGY_BUS_TIMEOUT, AGY_CHILD_SLOTS};
 use shepr_platform::supervised::{
-    ChildBudget, ChildEnd, ChildStream, Overflow, PreparedChild, StreamSpec, SupervisedRun,
+    ChildBudget, ChildEnd, Overflow, PreparedChild, StreamSpec, Streams, SupervisedRun,
     run_supervised,
 };
 use std::io::{self, Read};
@@ -58,13 +58,11 @@ impl Probe {
         let report = run_supervised(
             SupervisedRun {
                 budget: &BUDGET,
-                extra_pipes: 0,
                 deadline: deadline.min(Instant::now() + AGY_BUS_TIMEOUT),
-                streams: vec![StreamSpec {
-                    stream: ChildStream::Stdout,
+                streams: Streams::stdout(StreamSpec {
                     cap: AGY_BUS_BYTES,
                     overflow: Overflow::Terminate,
-                }],
+                }),
             },
             move |_| PreparedChild {
                 command,
@@ -72,9 +70,9 @@ impl Probe {
             },
         );
         if matches!(report.end, ChildEnd::Exited(status) if status.success()) {
-            match report.streams[0].bytes.as_slice() {
-                b"b false\n" => return Ok(()),
-                b"b true\n" => return Err(Problem::Locked),
+            match report.streams.complete_stdout() {
+                Some(b"b false\n") => return Ok(()),
+                Some(b"b true\n") => return Err(Problem::Locked),
                 _ => {}
             }
         }

@@ -49,8 +49,7 @@ pub fn wait_for_server(paths: &shepr_paths::AppPaths) -> io::Result<ServerWaitEn
                 Err(error) => {
                     shepr_platform::structured_log!(
                         WARN, event = remote.server_probe, outcome = Error,
-                        socket = %paths.server_address().socket().display(),
-                        %error,
+                        error_kind = ?error.kind(),
                         "server presence check failed while waiting for a server"
                     );
                     return Err(error);
@@ -130,15 +129,13 @@ fn wait_for_server_with(
                     if !watch_failure_logged {
                         if error.kind() == io::ErrorKind::NotFound {
                             tracing::debug!(
-                                directory = %dir.display(),
-                                %error,
+                                error_kind = ?error.kind(),
                                 "could not watch socket directory while waiting for a server"
                             );
                         } else {
                             shepr_platform::structured_log!(
                                 WARN, event = remote.server_watch, outcome = Error,
-                                directory = %dir.display(),
-                                %error,
+                                error_kind = ?error.kind(),
                                 "could not watch socket directory while waiting for a server"
                             );
                         }

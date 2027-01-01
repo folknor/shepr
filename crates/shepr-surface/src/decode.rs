@@ -700,7 +700,10 @@ mod tests {
         left.focused = false;
         let mut right = pane(SurfaceRect::new(1, 0, 1, 1));
         right.pane_id = "w1:p2".parse().expect("pane ID");
-        right.restore_buttons = Some([left.rect, SurfaceRect::new(6, 0, 0, 1)]);
+        right.restore_buttons = Some(shepr_protocol::RestoreButtons {
+            resume: left.rect,
+            close: SurfaceRect::new(6, 0, 0, 1),
+        });
         first.panes = vec![left, right.clone()];
         first.splits.push(shepr_protocol::PaneSurfaceSplit {
             direction: shepr_protocol::PaneSurfaceSplitDirection::Horizontal,
@@ -738,7 +741,10 @@ mod tests {
         let mut split = first.clone();
         split.splits[0].hit_rect.x = 0;
         let mut button = first.clone();
-        button.panes[1].restore_buttons = Some([right.rect, right.rect]);
+        button.panes[1].restore_buttons = Some(shepr_protocol::RestoreButtons {
+            resume: right.rect,
+            close: right.rect,
+        });
         let mut track = first.clone();
         track.panes[1].scrollbar_rect = Some(first.panes[0].rect);
         for invalid in [bad, double_focus, outside, split, button, track] {

@@ -95,21 +95,20 @@ pub struct Account {
     pub other_samples: Vec<(String, Reading)>,
 }
 
-impl crate::WindowSession {
-    pub fn codex_reset(&self) -> Option<CodexReset> {
-        fleet_reset(self.endpoints().filter_map(|e| {
-            e.target?;
-            e.snapshot?.codex_reset
-        }))
-    }
-
-    /// Current subscription limits across all connected machines.
-    pub fn usage(&self) -> Vec<Account> {
-        merge(self.endpoints().filter_map(|e| {
-            e.target?;
-            Some((e.label, e.snapshot?.usage.as_slice()))
-        }))
-    }
+pub(crate) fn fleet_usage<'a>(
+    hosts: impl Iterator<
+        Item = (&'a str, &'a shepr_protocol::ClientShellSnapshot, crate::WindowTarget),
+    >,
+) -> (Vec<Account>, Option<CodexReset>) {
+    let mut reset = None;
+    let accounts = merge(hosts.map(|(label, snapshot, _)| {
+        // Keep the earlier host on ties, including hosts with no account readings.
+        if let Some(report) = snapshot.codex_reset {
+            reset = fleet_reset(reset.into_iter().chain([report]));
+        }
+        (label, snapshot.usage.as_slice())
+    }));
+    (accounts, reset)
 }
 
 pub(crate) fn merge<'a>(hosts: impl Iterator<Item = (&'a str, &'a [Reading])>) -> Vec<Account> {

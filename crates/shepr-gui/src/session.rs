@@ -742,8 +742,9 @@ async fn drive(
                         // A lost mutation response remains unknown.
                         master.retain(|_, (target, _)| display.nav.machines.iter()
                             .any(|m| m.target.as_ref() == Some(target)));
-                        display.accounts = Arc::new(session.usage());
-                        display.codex_reset = session.codex_reset();
+                        let (accounts, reset) = session.usage();
+                        display.accounts = Arc::new(accounts);
+                        display.codex_reset = reset;
                         fleet = Some(key);
                         changed = true;
                     }

@@ -360,11 +360,9 @@ fn machine_diagnostic_badge_reopens_its_notice() {
         );
         let notice = state.notices.visible().expect("test precondition");
         assert!(notice.body.contains("Permission denied"));
-        assert!(
-            notice
-                .title
-                .contains("Build: restart shepr to authenticate")
-        );
+        assert!(notice.title.contains("Build"));
+        assert!(notice.body.contains("retry"));
+        assert!(notice.body.contains("interactive login"));
     }
     // A successful handshake clears the diagnostic.
     state.endpoint_connected(&id, crate::tests::test_generation(2));
@@ -803,6 +801,38 @@ fn active_workspace_is_the_only_highlight_on_its_machine() {
         cell_bg(&frame, (workspace.x + 2, workspace.y)),
         state.palette.active_row_bg
     );
+}
+
+#[test]
+fn entries_with_no_visible_tokens_keep_one_hit_row() {
+    let mut config = ClientConfig::default();
+    config.ui.sidebar.agents.rows = vec![vec![AgentSidebarToken::Machine]];
+    config.ui.sidebar.spaces.rows = vec![vec![shepr_config::SpaceSidebarToken::Branch]];
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
+    let mut local = snapshot();
+    local.workspaces[0].branch = None;
+    local.agents = vec![agent(shepr_protocol::AgentStatus::Idle, 1)];
+    state.set_snapshot(Box::new(local));
+    state.receive_pane_surface_from(
+        surface(),
+        state
+            .endpoints
+            .active
+            .generation()
+            .unwrap_or(shepr_protocol::ConnectionGeneration::FIRST),
+    );
+    let frame = state.compose(100, 28).expect("sidebar frame");
+    let workspace = state.drawn().workspaces().next().expect("workspace").rect;
+    let agent = state.drawn().agents().next().expect("agent").rect;
+    assert_eq!(workspace.height, 1);
+    assert_eq!(agent.height, 1);
+    let text = |rect: Rect| {
+        (rect.x..rect.right())
+            .map(|x| frame_cell(&frame, (x, rect.y)).symbol.as_str())
+            .collect::<String>()
+    };
+    assert!(text(workspace).trim().is_empty());
+    assert_eq!(text(agent).trim(), "\u{25cb}");
 }
 
 #[test]

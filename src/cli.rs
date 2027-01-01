@@ -71,38 +71,60 @@ pub(crate) enum CliCommand {
     MasterDrive,
 }
 
+/// Keep diagnostics independent of argv. In particular, serde errors can
+/// include the actual contents of a private profile.
+#[derive(Debug, PartialEq, Eq)]
+enum ParseError {
+    Conflict(&'static str),
+    InvalidReview,
+    Mismatch,
+}
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Conflict(reason) => write!(f, "{reason}; run with --help for usage"),
+            Self::InvalidReview => f.write_str("invalid expected profile JSON"),
+            Self::Mismatch => f.write_str("internal error: CLI specification and parser disagree"),
+        }
+    }
+}
+
 impl CliCommand {
-    fn from_matches(name: &str, matches: &ArgMatches) -> Option<Self> {
-        Some(match name {
+    fn from_matches(name: &str, matches: &ArgMatches) -> Result<Self, ParseError> {
+        Ok(match name {
             COMMAND_STATUS => match status::parse(matches)? {
                 status::ParsedCommand::Local(command) => Self::Status(command),
                 status::ParsedCommand::Client { json } => Self::ClientStatus { json },
             },
-            COMMAND_STOP => Self::Stop(stop::parse(matches)?),
-            COMMAND_DETECT => Self::Detect(detect::parse(matches)?),
+            COMMAND_STOP => Self::Stop(stop::parse(matches).ok_or(ParseError::Mismatch)?),
+            COMMAND_DETECT => Self::Detect(detect::parse(matches).ok_or(ParseError::Mismatch)?),
             shepr_launch::invocation::COMMAND_DRIVE
                 if matches.subcommand_name() == Some("master") =>
             {
                 Self::MasterDrive
             }
             shepr_launch::invocation::COMMAND_DRIVE => Self::Drive(drive::parse(matches)?),
-            COMMAND_MAN => Self::Man(man::parse(matches)?),
-            _ => return None,
+            COMMAND_MAN => Self::Man(man::parse(matches).ok_or(ParseError::Mismatch)?),
+            _ => return Err(ParseError::Mismatch),
         })
     }
 }
 
-fn typed_parser_mismatch_message(name: &str, matches: &ArgMatches) -> String {
-    if name == COMMAND_STATUS
-        && let Some(reason) = status::all_scope_refusal(matches)
-    {
-        return format!("error: {reason}; run with --help for usage");
-    }
-    format!("error: command '{name}' does not match a typed parser; run with --help for usage")
+/// Clap diagnostics can quote an unexpected argument, including a prompt
+/// or review. Keep help intact and report only the category for drive.
+fn drive_usage_error(kind: clap::error::ErrorKind) -> Option<&'static str> {
+    use clap::error::ErrorKind::*;
+    Some(match kind {
+        DisplayHelp | DisplayVersion | DisplayHelpOnMissingArgumentOrSubcommand => return None,
+        MissingRequiredArgument | MissingSubcommand => "missing required drive argument",
+        ArgumentConflict => "conflicting drive arguments",
+        UnknownArgument | InvalidSubcommand => "unexpected drive argument",
+        _ => "invalid drive argument",
+    })
 }
 
-/// Parses argv. On a usage error, or when `--help` for a subcommand was asked
-/// for, clap handles the output here. A lost help message exits with an error.
+/// Parses argv and handles usage errors and help. Lost help exits with an error.
 pub(crate) fn parse_launch(args: &[String]) -> Result<Launch, i32> {
     if let Some(launch) = root_exit_flags_before_subcommand(args) {
         return Ok(launch);
@@ -116,23 +138,17 @@ pub(crate) fn parse_launch(args: &[String]) -> Result<Launch, i32> {
                     let start = matches::try_value(bridge, option_name_from_flag(FLAG_START))
                         .map_err(|error| {
                             shepr_platform::begin_cli_output();
-                            print_notice(&format_args!(
-                                "error: remote bridge start option does not match its parser: {error}"
-                            ));
+                            print_notice(&format_args!("error: {error}"));
                             shepr_launch::process_status::ProcessStatus::Usage as i32
                         })?;
                     start.map_or(Launch::ClientBridge, Launch::StartingClientBridge)
                 }
                 Some((COMMAND_REMOTE_WAIT_FOR_SERVER, _)) => Launch::WaitForServer,
                 Some((name, matches)) => match CliCommand::from_matches(name, matches) {
-                    Some(command) => Launch::Cli(Box::new(command)),
-                    // The CLI spec and typed parsers are checked together in
-                    // tests; retain a clear error in release builds if they diverge.
-                    // A typed parser also lands here for a combination clap
-                    // cannot refuse itself (`status --all` with a subcommand).
-                    None => {
+                    Ok(command) => Launch::Cli(Box::new(command)),
+                    Err(error) => {
                         shepr_platform::begin_cli_output();
-                        print_notice(&typed_parser_mismatch_message(name, matches));
+                        print_notice(&format_args!("error: {error}"));
                         return Err(shepr_launch::process_status::ProcessStatus::Usage as i32);
                     }
                 },
@@ -147,6 +163,12 @@ pub(crate) fn parse_launch(args: &[String]) -> Result<Launch, i32> {
         }
         Err(error) => {
             shepr_platform::begin_cli_output();
+            if args.get(1).map(String::as_str) == Some(shepr_launch::invocation::COMMAND_DRIVE)
+                && let Some(reason) = drive_usage_error(error.kind())
+            {
+                print_notice(&format_args!("error: {reason}; run shepr drive --help for usage"));
+                return Err(error.exit_code());
+            }
             if let Err(print_error) = error.print() {
                 print_notice(&format_args!("error: {print_error}"));
                 if error.exit_code() == 0 {
@@ -267,8 +289,8 @@ pub(crate) fn run(command: &CliCommand) -> CliResult<i32> {
             let matches = spec::drive_command()
                 .try_get_matches_from(args)
                 .map_err(|_| invalid())?;
-            let Some(command @ (drive::Command::Call { .. } | drive::Command::ListAll)) =
-                drive::parse(&matches)
+            let command @ (drive::Command::Call { .. } | drive::Command::ListAll) =
+                drive::parse(&matches).map_err(|error| std::io::Error::other(error.to_string()))?
             else {
                 return Err(invalid().into());
             };
@@ -478,9 +500,20 @@ mod tests {
         let mut argv = vec!["shepr".to_string()];
         argv.extend(args.iter().map(ToString::to_string));
         match super::spec::command().try_get_matches_from(&argv) {
-            Ok(_) => panic!("{args:?} should be rejected"),
+            Ok(_) => panic!("invalid arguments accepted"),
             Err(error) => error,
         }
+    }
+
+    #[test]
+    fn drive_usage_omits_unexpected_values_and_preserves_help() {
+        let error = parse_error(&["drive", "start", "--agent=private-value", "m", "p", "text"]);
+        assert_eq!(
+            super::drive_usage_error(error.kind()),
+            Some("invalid drive argument")
+        );
+        let help = parse_error(&["drive", "start", "--help"]);
+        assert_eq!(super::drive_usage_error(help.kind()), None);
     }
 
     #[test]
@@ -592,11 +625,11 @@ mod tests {
         for (scope, expected) in [
             (
                 "server",
-                "error: status --all cannot be combined with the 'server' subcommand; run with --help for usage",
+                "status --all cannot be combined with the 'server' subcommand; run with --help for usage",
             ),
             (
                 "client",
-                "error: status --all cannot be combined with the 'client' subcommand; run with --help for usage",
+                "status --all cannot be combined with the 'client' subcommand; run with --help for usage",
             ),
         ] {
             let matches = super::spec::command()
@@ -604,10 +637,10 @@ mod tests {
                 .expect("clap passes the combination to the typed parser");
             let (_, status_matches) = matches.subcommand().expect("status command");
 
-            assert_eq!(
-                super::typed_parser_mismatch_message("status", status_matches),
-                expected
-            );
+            let Err(error) = super::CliCommand::from_matches("status", status_matches) else {
+                panic!("scope conflict accepted");
+            };
+            assert_eq!(error.to_string(), expected);
         }
     }
 

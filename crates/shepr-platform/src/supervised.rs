@@ -12,7 +12,7 @@
 //!
 //! A run is owned by its own supervisor thread. The caller waits for the
 //! report only until the deadline plus [`SUPERVISED_RESULT_GRACE`]; past that
-//! it gets [`ChildEnd::TimedOut`] with no stream reports, and the supervisor
+//! it gets [`ChildEnd::TimedOut`] with empty stream reports, and the supervisor
 //! keeps the reservation while it finishes cleanup. So the caller stops
 //! waiting by the deadline even when `Command::spawn` or the kernel is stuck;
 //! the process itself is gone only once the kernel lets it go.
@@ -91,14 +91,44 @@ impl Drop for Reservation {
     }
 }
 
-/// Which child descriptor a captured stream reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChildStream {
-    Stdout,
-    Stderr,
-    /// The extra pipe with this index; its descriptor number in the child is
-    /// handed to the run's `prepare` at the same index.
-    Extra(usize),
+/// Standard streams keep their names from request through cleanup. Extra
+/// streams follow the descriptor order given to the command builder.
+#[derive(Debug, Clone)]
+pub struct Streams<T> {
+    pub stdout: Option<T>,
+    pub stderr: Option<T>,
+    pub extra: Vec<T>,
+}
+
+impl<T> Default for Streams<T> {
+    fn default() -> Self {
+        Self {
+            stdout: None,
+            stderr: None,
+            extra: Vec::new(),
+        }
+    }
+}
+
+impl<T> Streams<T> {
+    pub fn stdout(value: T) -> Self {
+        Self {
+            stdout: Some(value),
+            ..Self::default()
+        }
+    }
+
+    fn map<U>(self, mut f: impl FnMut(T) -> U) -> Streams<U> {
+        Streams {
+            stdout: self.stdout.map(&mut f),
+            stderr: self.stderr.map(&mut f),
+            extra: self.extra.into_iter().map(f).collect(),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &T> {
+        self.stdout.iter().chain(&self.stderr).chain(&self.extra)
+    }
 }
 
 /// What a stream does once it has captured its cap.
@@ -113,7 +143,6 @@ pub enum Overflow {
 
 #[derive(Debug, Clone, Copy)]
 pub struct StreamSpec {
-    pub stream: ChildStream,
     pub cap: usize,
     pub overflow: Overflow,
 }
@@ -121,11 +150,8 @@ pub struct StreamSpec {
 /// One supervised run.
 pub struct SupervisedRun {
     pub budget: &'static ChildBudget,
-    /// How many extra output pipes the child gets beside stdout and stderr.
-    pub extra_pipes: usize,
-    /// The streams captured, each reported in this order. Stdout and stderr
-    /// not listed go to `/dev/null`; every extra pipe must be listed once.
-    pub streams: Vec<StreamSpec>,
+    /// Omitted standard streams go to /dev/null. Each extra spec opens one pipe.
+    pub streams: Streams<StreamSpec>,
     /// Absolute deadline, sampled by the caller before this run starts.
     pub deadline: Instant,
 }
@@ -152,6 +178,26 @@ pub struct StreamReport {
     pub error: Option<io::ErrorKind>,
 }
 
+impl StreamReport {
+    /// Bytes read before a deadline or cap can still carry diagnostics.
+    /// A failed read is never evidence.
+    pub fn prefix(&self) -> Option<&[u8]> {
+        self.error.is_none().then_some(self.bytes.as_slice())
+    }
+
+    /// Only a complete capture can be decoded as a whole reply.
+    pub fn complete(&self) -> Option<&[u8]> {
+        self.prefix().filter(|_| self.eof && !self.overflowed)
+    }
+}
+
+impl Streams<StreamReport> {
+    /// The common case for a helper that returns a single structured reply.
+    pub fn complete_stdout(&self) -> Option<&[u8]> {
+        self.stdout.as_ref().and_then(StreamReport::complete)
+    }
+}
+
 /// How a run ended.
 #[derive(Debug)]
 pub enum ChildEnd {
@@ -167,27 +213,26 @@ pub enum ChildEnd {
     /// The child could not be started.
     Spawn(io::Error),
     /// Supervising the child failed: a pipe, a stream or stdin delivery
-    /// failed, a supervision thread could not start or panicked, or the run
-    /// was invalid. The group was killed.
+    /// failed, or a supervision thread could not start or panicked. The group was killed.
     Supervision(io::Error),
 }
 
 #[derive(Debug)]
 pub struct ChildReport {
     pub end: ChildEnd,
-    /// One report per requested stream, in request order, also when the run
-    /// failed: a complete header block survives a body that timed out. Empty
-    /// reports when the supervisor did not answer in time.
-    pub streams: Vec<StreamReport>,
+    /// One report per requested stream even on failure. A complete header
+    /// block survives a body timeout. Reports are empty when the supervisor
+    /// misses its grace.
+    pub streams: Streams<StreamReport>,
     /// Writing stdin failed before all of it was delivered.
     pub stdin_error: Option<io::ErrorKind>,
 }
 
 impl ChildReport {
-    fn empty(end: ChildEnd, streams: usize) -> Self {
+    fn empty(end: ChildEnd, specs: &Streams<StreamSpec>) -> Self {
         Self {
             end,
-            streams: vec![StreamReport::default(); streams],
+            streams: specs.clone().map(|_| StreamReport::default()),
             stdin_error: None,
         }
     }
@@ -201,10 +246,18 @@ pub fn run_supervised(
     run: SupervisedRun,
     prepare: impl FnOnce(&[RawFd]) -> PreparedChild + Send + 'static,
 ) -> ChildReport {
-    let stream_count = run.streams.len();
-    if let Err(error) = validate_streams(&run) {
-        return ChildReport::empty(ChildEnd::Supervision(error), stream_count);
-    }
+    try_run_supervised(run, move |fds| Ok(prepare(fds)))
+}
+
+/// As [`run_supervised`] for a command whose preparation can fail, such as
+/// executable lookup on a remote mount. Preparation shares the spawn deadline
+/// and reservation. Its errors are reported as [`ChildEnd::Spawn`].
+pub fn try_run_supervised(
+    run: SupervisedRun,
+    prepare: impl FnOnce(&[RawFd]) -> io::Result<PreparedChild> + Send + 'static,
+) -> ChildReport {
+    // Retain the requested shape even if the supervisor misses its grace.
+    let specs = run.streams.clone();
     let Some(reservation) = run.budget.try_reserve() else {
         // Queued children may be waiting on a reaper that failed to start;
         // try again here, since no new hand-over will come while full.
@@ -216,14 +269,14 @@ pub fn run_supervised(
             budget = run.budget.name,
             "every supervised child slot of this subsystem is taken; not starting another"
         );
-        return ChildReport::empty(ChildEnd::Exhausted, stream_count);
+        return ChildReport::empty(ChildEnd::Exhausted, &specs);
     };
 
-    let mut extra = Vec::with_capacity(run.extra_pipes);
-    for _ in 0..run.extra_pipes {
+    let mut extra = Vec::with_capacity(specs.extra.len());
+    for _ in 0..specs.extra.len() {
         match cloexec_pipe() {
             Ok(pipe) => extra.push(pipe),
-            Err(error) => return ChildReport::empty(ChildEnd::Supervision(error), stream_count),
+            Err(error) => return ChildReport::empty(ChildEnd::Supervision(error), &specs),
         }
     }
     let child_fds: Vec<RawFd> = extra.iter().map(|(_, write)| write.as_raw_fd()).collect();
@@ -234,45 +287,24 @@ pub fn run_supervised(
         .name("child-supervise".into())
         .spawn(move || {
             // Preparation can block too, so it runs inside the attempt.
-            let prepared = prepare(&child_fds);
-            let report = supervise_run(&run, prepared, extra, &child_fds, reservation);
+            let report = match prepare(&child_fds) {
+                Ok(prepared) => supervise_run(&run, prepared, extra, &child_fds, reservation),
+                Err(error) => {
+                    drop(reservation);
+                    ChildReport::empty(ChildEnd::Spawn(error), &run.streams)
+                }
+            };
             // The caller may have stopped waiting; then the report is dropped.
             sender.send(report).ok();
         });
     if let Err(error) = started {
-        return ChildReport::empty(ChildEnd::Supervision(error), stream_count);
+        return ChildReport::empty(ChildEnd::Supervision(error), &specs);
     }
     // clock-io-ok: the caller's wait is bounded by real time.
     let wait = give_up.saturating_duration_since(Instant::now());
     receiver
         .recv_timeout(wait)
-        .unwrap_or_else(|_| ChildReport::empty(ChildEnd::TimedOut, stream_count))
-}
-
-fn validate_streams(run: &SupervisedRun) -> io::Result<()> {
-    let invalid = |message| Err(io::Error::new(io::ErrorKind::InvalidInput, message));
-    for (index, spec) in run.streams.iter().enumerate() {
-        if run.streams[..index]
-            .iter()
-            .any(|earlier| earlier.stream == spec.stream)
-        {
-            return invalid("a child stream is captured twice");
-        }
-        if let ChildStream::Extra(extra) = spec.stream
-            && extra >= run.extra_pipes
-        {
-            return invalid("a captured extra pipe does not exist");
-        }
-    }
-    let listed = run
-        .streams
-        .iter()
-        .filter(|spec| matches!(spec.stream, ChildStream::Extra(_)))
-        .count();
-    if listed != run.extra_pipes {
-        return invalid("every extra pipe must be captured");
-    }
-    Ok(())
+        .unwrap_or_else(|_| ChildReport::empty(ChildEnd::TimedOut, &specs))
 }
 
 /// The whole run on the supervisor thread: spawn, stream threads, the wait,
@@ -284,24 +316,23 @@ fn supervise_run(
     child_fds: &[RawFd],
     reservation: Reservation,
 ) -> ChildReport {
-    let stream_count = run.streams.len();
+    let specs = &run.streams;
     let PreparedChild { mut command, stdin } = prepared;
     // Wiped on every path from here: spawn failure, a passed deadline, a
     // writer that cannot start, or the writer finishing.
     let stdin = stdin.map(WipedBytes);
-    let wants = |stream: ChildStream| run.streams.iter().any(|spec| spec.stream == stream);
     command
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
         })
-        .stdout(if wants(ChildStream::Stdout) {
+        .stdout(if specs.stdout.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
         })
-        .stderr(if wants(ChildStream::Stderr) {
+        .stderr(if specs.stderr.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -310,42 +341,37 @@ fn supervise_run(
 
     // clock-io-ok: an attempt already past its deadline starts nothing.
     if Instant::now() >= run.deadline {
-        return ChildReport::empty(ChildEnd::TimedOut, stream_count);
+        return ChildReport::empty(ChildEnd::TimedOut, specs);
     }
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(error) => return ChildReport::empty(ChildEnd::Spawn(error), stream_count),
+        Err(error) => return ChildReport::empty(ChildEnd::Spawn(error), specs),
     };
     // The parent's write ends must close, or the readers never see the end.
-    let mut extra_reads: Vec<Option<OwnedFd>> = extra
-        .into_iter()
-        .map(|(read, write)| {
-            drop(write);
-            Some(read)
-        })
-        .collect();
-
+    let extra_reads: Vec<_> = extra.into_iter().map(|(read, _)| read).collect();
     let shared = Arc::new(RunFlags::default());
-    let mut drains: Vec<Option<JoinHandle<StreamReport>>> = Vec::with_capacity(stream_count);
     let mut setup_error = None;
-    for spec in &run.streams {
-        let source: Option<OwnedFd> = match spec.stream {
-            ChildStream::Stdout => child.stdout.take().map(OwnedFd::from),
-            ChildStream::Stderr => child.stderr.take().map(OwnedFd::from),
-            ChildStream::Extra(index) => extra_reads.get_mut(index).and_then(Option::take),
-        };
-        let Some(source) = source else {
-            drains.push(None);
-            continue;
-        };
-        match spawn_drain(source, *spec, run.deadline, &shared) {
-            Ok(handle) => drains.push(Some(handle)),
+    let mut start = |source: Option<OwnedFd>, spec| {
+        let result = source
+            .ok_or_else(|| io::Error::other("missing child output pipe"))
+            .and_then(|fd| spawn_drain(fd, spec, run.deadline, &shared));
+        match result {
+            Ok(handle) => Some(handle),
             Err(error) => {
-                drains.push(None);
                 setup_error.get_or_insert(error);
+                None
             }
         }
-    }
+    };
+    let drains = Streams {
+        stdout: specs.stdout.map(|spec| start(child.stdout.take().map(OwnedFd::from), spec)),
+        stderr: specs.stderr.map(|spec| start(child.stderr.take().map(OwnedFd::from), spec)),
+        extra: extra_reads
+            .into_iter()
+            .zip(&specs.extra)
+            .map(|(fd, spec)| start(Some(fd), *spec))
+            .collect(),
+    };
     let writer = match (stdin, child.stdin.take()) {
         (Some(bytes), Some(pipe)) => match spawn_writer(pipe, bytes, run.deadline, &shared) {
             Ok(handle) => Some(handle),
@@ -371,16 +397,13 @@ fn supervise_run(
     if !finished {
         shared.cancel.store(true, Ordering::SeqCst);
     }
-    let streams = drains
-        .into_iter()
-        .map(|drain| match drain {
-            Some(handle) => handle.join().unwrap_or_else(|_| StreamReport {
-                error: Some(io::ErrorKind::Other),
-                ..StreamReport::default()
-            }),
-            None => StreamReport::default(),
-        })
-        .collect();
+    let streams = drains.map(|drain| match drain {
+        Some(handle) => handle.join().unwrap_or_else(|_| StreamReport {
+            error: Some(io::ErrorKind::Other),
+            ..StreamReport::default()
+        }),
+        None => StreamReport::default(),
+    });
     let stdin_error = writer.and_then(|handle| handle.join().unwrap_or(Some(io::ErrorKind::Other)));
 
     if finished {
@@ -426,7 +449,7 @@ impl Drop for FailOnDrop<'_> {
 /// clean finish.
 fn supervise(
     child: &mut Child,
-    drains: &[Option<JoinHandle<StreamReport>>],
+    drains: &Streams<Option<JoinHandle<StreamReport>>>,
     writer: Option<&JoinHandle<Option<io::ErrorKind>>>,
     deadline: Instant,
     flags: &RunFlags,
@@ -839,30 +862,21 @@ mod tests {
 
     const WAIT: Duration = Duration::from_secs(30);
 
-    fn stdout_spec(cap: usize, overflow: Overflow) -> StreamSpec {
-        StreamSpec {
-            stream: ChildStream::Stdout,
-            cap,
-            overflow,
-        }
+    fn capture(cap: usize, overflow: Overflow) -> StreamSpec {
+        StreamSpec { cap, overflow }
     }
 
     fn run(
         budget: &'static ChildBudget,
         program: &std::path::Path,
         stdin: Option<Vec<u8>>,
-        streams: Vec<StreamSpec>,
+        streams: Streams<StreamSpec>,
         timeout: Duration,
     ) -> ChildReport {
-        let extra_pipes = streams
-            .iter()
-            .filter(|spec| matches!(spec.stream, ChildStream::Extra(_)))
-            .count();
         let program = program.to_path_buf();
         run_supervised(
             SupervisedRun {
                 budget,
-                extra_pipes,
                 streams,
                 deadline: Instant::now() + timeout,
             },
@@ -891,13 +905,14 @@ mod tests {
             &BUDGET,
             &cat,
             Some(b"config line\n".to_vec()),
-            vec![stdout_spec(64, Overflow::Terminate)],
+            Streams::stdout(capture(64, Overflow::Terminate)),
             WAIT,
         );
         assert!(matches!(report.end, ChildEnd::Exited(status) if status.success()));
-        assert_eq!(report.streams[0].bytes, b"config line\n");
-        assert!(report.streams[0].eof);
-        assert!(!report.streams[0].overflowed);
+        let stdout = report.streams.stdout.expect("stdout");
+        assert_eq!(stdout.bytes, b"config line\n");
+        assert!(stdout.eof);
+        assert!(!stdout.overflowed);
         assert_eq!(report.stdin_error, None);
         wait_until_released(&BUDGET);
     }
@@ -911,15 +926,11 @@ mod tests {
         let report = run_supervised(
             SupervisedRun {
                 budget: &BUDGET,
-                extra_pipes: 1,
-                streams: vec![
-                    stdout_spec(64, Overflow::Terminate),
-                    StreamSpec {
-                        stream: ChildStream::Extra(0),
-                        cap: 64,
-                        overflow: Overflow::Terminate,
-                    },
-                ],
+                streams: Streams {
+                    stderr: Some(capture(64, Overflow::Terminate)),
+                    stdout: Some(capture(64, Overflow::Terminate)),
+                    extra: vec![capture(64, Overflow::Terminate)],
+                },
                 deadline: Instant::now() + WAIT,
             },
             move |fds| {
@@ -928,6 +939,7 @@ mod tests {
                     "headers",
                     &[
                         Step::Print("body".into()),
+                        Step::PrintErr("diagnostic".into()),
                         Step::To(format!("/proc/self/fd/{}", fds[0]).into()),
                         Step::Print("HTTP/2 429\r\n".into()),
                     ],
@@ -943,53 +955,48 @@ mod tests {
             "{:?}",
             report.end
         );
-        assert_eq!(report.streams[0].bytes, b"body");
-        assert_eq!(report.streams[1].bytes, b"HTTP/2 429\r\n");
-        assert!(report.streams[1].eof);
+        assert_eq!(report.streams.stdout.expect("body").bytes, b"body");
+        assert_eq!(report.streams.stderr.expect("diagnostic").bytes, b"diagnostic");
+        assert_eq!(report.streams.extra[0].bytes, b"HTTP/2 429\r\n");
+        assert!(report.streams.extra[0].eof);
     }
 
     #[test]
-    fn invalid_stream_lists_are_refused_before_anything_starts() {
+    fn missed_deadline_preserves_absent_stdout_and_extra_pipe_count() {
         static BUDGET: ChildBudget = ChildBudget::new("test", 1);
-        let root = shepr_test_support::ScratchDir::new("supervised-invalid");
-        for (extra_pipes, streams) in [
-            (
-                0,
-                vec![
-                    stdout_spec(1, Overflow::Discard),
-                    stdout_spec(1, Overflow::Discard),
-                ],
-            ),
-            (
-                0,
-                vec![StreamSpec {
-                    stream: ChildStream::Extra(0),
-                    cap: 1,
-                    overflow: Overflow::Discard,
-                }],
-            ),
-            (1, Vec::new()),
-        ] {
-            let missing = root.join("missing");
-            let report = run_supervised(
-                SupervisedRun {
-                    budget: &BUDGET,
-                    extra_pipes,
-                    streams,
-                    deadline: Instant::now() + WAIT,
-                },
-                move |_| PreparedChild {
-                    command: crate::child_command(&missing, std::path::Path::new("/")),
-                    stdin: None,
-                },
-            );
-            assert!(
-                matches!(report.end, ChildEnd::Supervision(_)),
-                "{:?}",
-                report.end
-            );
-            assert_eq!(BUDGET.outstanding(), 0);
-        }
+        let root = shepr_test_support::ScratchDir::new("supervised-expired");
+        let spec = capture(1, Overflow::Discard);
+        let report = run(
+            &BUDGET,
+            &root.join("missing"),
+            None,
+            Streams {
+                stdout: None,
+                stderr: Some(spec),
+                extra: vec![spec, spec],
+            },
+            Duration::ZERO,
+        );
+        assert!(matches!(report.end, ChildEnd::TimedOut));
+        assert!(report.streams.stdout.is_none());
+        assert_eq!(report.streams.stderr, Some(StreamReport::default()));
+        assert_eq!(report.streams.extra, vec![StreamReport::default(); 2]);
+    }
+
+    #[test]
+    fn preparation_failure_preserves_spawn_error_and_releases_the_slot() {
+        static BUDGET: ChildBudget = ChildBudget::new("test", 1);
+        let report = try_run_supervised(
+            SupervisedRun {
+                budget: &BUDGET,
+                streams: Streams::stdout(capture(64, Overflow::Terminate)),
+                deadline: Instant::now() + WAIT,
+            },
+            |_| Err(io::ErrorKind::NotFound.into()),
+        );
+        assert!(matches!(report.end, ChildEnd::Spawn(e) if e.kind() == io::ErrorKind::NotFound));
+        assert_eq!(report.streams.stdout, Some(StreamReport::default()));
+        assert_eq!(BUDGET.outstanding(), 0);
     }
 
     #[test]
@@ -1013,7 +1020,7 @@ mod tests {
             &BUDGET,
             &program,
             None,
-            vec![stdout_spec(16, Overflow::Terminate)],
+            Streams::stdout(capture(16, Overflow::Terminate)),
             WAIT,
         );
         assert!(
@@ -1022,8 +1029,9 @@ mod tests {
             report.end
         );
         assert!(started.elapsed() < Duration::from_secs(10));
-        assert_eq!(report.streams[0].bytes, vec![b'x'; 16]);
-        assert!(report.streams[0].overflowed);
+        let stdout = report.streams.stdout.expect("stdout");
+        assert_eq!(stdout.bytes, vec![b'x'; 16]);
+        assert!(stdout.overflowed);
         wait_until_released(&BUDGET);
     }
 
@@ -1044,13 +1052,16 @@ mod tests {
             &BUDGET,
             &program,
             None,
-            vec![stdout_spec(8, Overflow::Discard)],
+            Streams::stdout(capture(8, Overflow::Discard)),
             WAIT,
         );
         assert!(matches!(report.end, ChildEnd::Exited(status) if status.success()));
-        assert_eq!(report.streams[0].bytes, vec![b'y'; 8]);
-        assert!(report.streams[0].overflowed);
-        assert!(report.streams[0].eof);
+        let stdout = report.streams.stdout.expect("stdout");
+        assert_eq!(stdout.bytes, vec![b'y'; 8]);
+        assert!(stdout.overflowed);
+        assert!(stdout.eof);
+        assert!(stdout.complete().is_none());
+        assert_eq!(stdout.prefix(), Some(&b"yyyyyyyy"[..]));
     }
 
     #[test]
@@ -1063,6 +1074,7 @@ mod tests {
             "slow",
             &[
                 Step::Print("partial".into()),
+                Step::PrintErr("warning".into()),
                 Step::Sleep(Duration::from_secs(30)),
             ],
         );
@@ -1071,13 +1083,22 @@ mod tests {
             &BUDGET,
             &program,
             None,
-            vec![stdout_spec(64, Overflow::Terminate)],
+            Streams {
+                stdout: Some(capture(64, Overflow::Terminate)),
+                stderr: Some(capture(4, Overflow::Discard)),
+                extra: Vec::new(),
+            },
             Duration::from_millis(300),
         );
         assert!(matches!(report.end, ChildEnd::TimedOut), "{:?}", report.end);
         assert!(started.elapsed() < Duration::from_secs(10));
-        assert_eq!(report.streams[0].bytes, b"partial");
-        assert!(!report.streams[0].eof);
+        let stderr = report.streams.stderr.expect("stderr");
+        assert_eq!(stderr.prefix(), Some(&b"warn"[..]));
+        assert!(stderr.complete().is_none());
+        let stdout = report.streams.stdout.expect("stdout");
+        assert_eq!(stdout.prefix(), Some(&b"partial"[..]));
+        assert!(stdout.complete().is_none());
+        assert!(!stdout.eof);
         wait_until_released(&BUDGET);
     }
 
@@ -1100,7 +1121,7 @@ mod tests {
             &BUDGET,
             &program,
             None,
-            vec![stdout_spec(64, Overflow::Terminate)],
+            Streams::stdout(capture(64, Overflow::Terminate)),
             Duration::from_millis(300),
         );
         assert!(matches!(report.end, ChildEnd::TimedOut), "{:?}", report.end);
@@ -1123,11 +1144,11 @@ mod tests {
             &BUDGET,
             &program,
             None,
-            vec![stdout_spec(8, Overflow::Terminate)],
+            Streams::stdout(capture(8, Overflow::Terminate)),
             WAIT,
         );
         assert!(matches!(report.end, ChildEnd::Exhausted));
-        assert_eq!(report.streams.len(), 1);
+        assert_eq!(report.streams.stdout, Some(StreamReport::default()));
         assert!(!marker.try_exists().expect("stat marker"));
     }
 
@@ -1135,7 +1156,7 @@ mod tests {
     fn a_spawn_failure_releases_its_reservation() {
         static BUDGET: ChildBudget = ChildBudget::new("test", 1);
         let root = shepr_test_support::ScratchDir::new("supervised-spawn");
-        let report = run(&BUDGET, &root.join("missing"), None, Vec::new(), WAIT);
+        let report = run(&BUDGET, &root.join("missing"), None, Streams::default(), WAIT);
         assert!(matches!(report.end, ChildEnd::Spawn(_)));
         wait_until_released(&BUDGET);
     }
@@ -1151,7 +1172,7 @@ mod tests {
             &BUDGET,
             &program,
             Some(vec![b'z'; 1024 * 1024]),
-            Vec::new(),
+            Streams::default(),
             Duration::from_millis(300),
         );
         assert!(
@@ -1173,7 +1194,7 @@ mod tests {
             &BUDGET,
             &program,
             Some(vec![b'z'; 1024 * 1024]),
-            Vec::new(),
+            Streams::default(),
             WAIT,
         );
         assert!(

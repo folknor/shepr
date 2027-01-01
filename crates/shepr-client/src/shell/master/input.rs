@@ -64,9 +64,9 @@ impl ClientShellState {
         let account_key = matches!(key.code, KeyCode::Enter | KeyCode::F(4 | 5));
         let mut targets = Vec::new();
         let accounts = if account_key {
-            let rows = crate::usage::merge(self.window_endpoints().filter_map(|e| {
-                targets.push(e.target?);
-                Some((e.label, e.snapshot?.usage.as_slice()))
+            let rows = crate::usage::merge(self.live_hosts().map(|(label, snapshot, target)| {
+                targets.push(target);
+                (label, snapshot.usage.as_slice())
             }));
             crate::usage::master_accounts(&rows)
         } else {

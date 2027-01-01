@@ -1,6 +1,8 @@
 //! Working-directory reports (OSC 7, OSC 9;9, OSC 1337 CurrentDir): turning
 //! the raw payload the terminal core framed into a path this machine can use.
 
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 
 use shepr_platform::HostNames;
@@ -13,56 +15,38 @@ pub(super) fn parse_reported_cwd(
     report: &WorkingDirectoryReport,
     local_host: Option<&HostNames>,
 ) -> Option<PathBuf> {
-    let payload = match report {
-        WorkingDirectoryReport::Uri(payload) | WorkingDirectoryReport::Path(payload) => payload,
+    // The scanner already removed the OSC terminator. Spaces and quotes
+    // can name a different directory. Only a matched wrapper around a
+    // path-form report is syntax. Bare paths have no URI escapes.
+    let path = match report {
+        WorkingDirectoryReport::Uri(value) if !value.starts_with(b"/") => {
+            return parse_file_uri_cwd(value, local_host);
+        }
+        WorkingDirectoryReport::Uri(value) => value.as_slice(),
+        WorkingDirectoryReport::Path(value) => value
+            .strip_prefix(b"\"")
+            .and_then(|path| path.strip_suffix(b"\""))
+            .unwrap_or(value),
     };
-    // Known limit, accepted: the payload is trimmed and must be UTF-8 (and
-    // percent-decoding refuses non-UTF-8 bytes too), so a directory whose name
-    // ends in whitespace or is not UTF-8 is never taken from OSC 7. The pane's
-    // /proc cwd still names it, and such directories are too rare to be worth
-    // telling payload padding from a real trailing space.
-    let value = std::str::from_utf8(payload).ok()?.trim();
-    match report {
-        // A hand-rolled prompt may send a bare absolute path in OSC 7; any
-        // other scheme (kitty's `kitty-shell-cwd://`, say) is not a cwd.
-        WorkingDirectoryReport::Uri(_) if !value.starts_with('/') => {
-            parse_file_uri_cwd(value, local_host)
-        }
-        WorkingDirectoryReport::Uri(_) | WorkingDirectoryReport::Path(_) => {
-            let path = value.trim_matches('"');
-            (!path.is_empty()).then(|| PathBuf::from(path))
-        }
-    }
+    (path.starts_with(b"/") && !path.contains(&0)).then(|| PathBuf::from(OsStr::from_bytes(path)))
 }
 
-/// Parse a `file://` cwd report, accepting an empty host, `localhost`, or
-/// `local_host`: standard shell integrations (vte.sh for bash/zsh, fish)
-/// report `file://$HOSTNAME/path`, so the machine's own name must be
-/// accepted. Any other host is a different machine (for example a shell
-/// reached over SSH inside the pane), whose path means nothing here.
-fn parse_file_uri_cwd(uri: &str, local_host: Option<&HostNames>) -> Option<PathBuf> {
-    let rest = uri.strip_prefix("file://")?;
-    let path = if rest.starts_with('/') {
-        rest
-    } else if let Some(slash) = rest.find('/') {
-        let host = &rest[..slash];
-        if !(host.is_empty()
-            || host.eq_ignore_ascii_case("localhost")
-            || local_host.is_some_and(|local| is_same_host(host, local)))
-        {
-            return None;
-        }
-        &rest[slash..]
-    } else {
-        rest
-    };
-    // URI queries and fragments are metadata, not part of the reported cwd.
-    // Strip their raw delimiters before percent decoding so encoded `%3F` and
-    // `%23` remain valid path characters.
-    let path_end = path.find(['?', '#']).unwrap_or(path.len());
-    let path = &path[..path_end];
-    let path = percent_decode_utf8(path)?;
-    Some(PathBuf::from(path))
+/// Use only the startup names and localhost. Resolving aliases here would
+/// block terminal parsing and could mistake a remote shell for a local one.
+fn parse_file_uri_cwd(uri: &[u8], local_host: Option<&HostNames>) -> Option<PathBuf> {
+    let rest = uri.strip_prefix(b"file://")?;
+    let slash = rest.iter().position(|&byte| byte == b'/')?;
+    let (host, path) = rest.split_at(slash);
+    let host = std::str::from_utf8(host).ok()?;
+    if !(host.is_empty()
+        || host.eq_ignore_ascii_case("localhost")
+        || local_host.is_some_and(|local| is_same_host(host, local)))
+    {
+        return None;
+    }
+    // Strip raw URI delimiters first so %3F and %23 survive as path bytes.
+    let path = path.split(|&byte| matches!(byte, b'?' | b'#')).next()?;
+    percent_decode_path(path)
 }
 
 /// Host names compare case-insensitively. A reported name matches the local
@@ -74,8 +58,7 @@ fn is_same_host(reported: &str, local: &HostNames) -> bool {
         || (!reported.contains('.') && reported.eq_ignore_ascii_case(local.short()))
 }
 
-fn percent_decode_utf8(input: &str) -> Option<String> {
-    let bytes = input.as_bytes();
+fn percent_decode_path(bytes: &[u8]) -> Option<PathBuf> {
     let mut output = Vec::with_capacity(bytes.len());
     let mut idx = 0;
     while idx < bytes.len() {
@@ -89,7 +72,7 @@ fn percent_decode_utf8(input: &str) -> Option<String> {
             idx += 1;
         }
     }
-    String::from_utf8(output).ok()
+    (!output.contains(&0)).then(|| PathBuf::from(OsString::from_vec(output)))
 }
 
 fn hex_value(byte: u8) -> Option<u8> {
@@ -104,6 +87,37 @@ fn hex_value(byte: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_distinguish_existing_directories_byte_for_byte() {
+        let root = crate::test_support::ScratchDir::new("osc-cwd");
+        for name in [b"dir".as_slice(), b"dir ", b"dir\"", b"dir\xff"] {
+            let expected = root.join(OsStr::from_bytes(name));
+            std::fs::create_dir(&expected).expect("create distinct directory");
+            let raw = expected.as_os_str().as_bytes();
+            for report in [
+                WorkingDirectoryReport::Path(raw.to_vec()),
+                WorkingDirectoryReport::Uri(raw.to_vec()),
+            ] {
+                assert_eq!(parse_reported_cwd(&report, None).as_ref(), Some(&expected));
+            }
+        }
+        for (uri, path) in [
+            ("file:///dir%FF", b"/dir\xff".as_slice()),
+            ("file:///dir ", b"/dir "),
+            ("file:///dir%3F%23?query#fragment", b"/dir?#"),
+        ] {
+            assert_eq!(
+                parse_file_uri_cwd(uri.as_bytes(), None),
+                Some(PathBuf::from(OsStr::from_bytes(path)))
+            );
+        }
+        let quoted = WorkingDirectoryReport::Path(b"\"/dir \"".to_vec());
+        assert_eq!(parse_reported_cwd(&quoted, None), Some("/dir ".into()));
+        for uri in ["file://host", "file:///dir%00", "file:///dir%F", "file:///dir%GG"] {
+            assert!(parse_file_uri_cwd(uri.as_bytes(), None).is_none());
+        }
+    }
 
     #[test]
     fn reported_cwd_parses_file_uri_and_bare_paths() {
@@ -150,10 +164,10 @@ mod tests {
             None
         );
         assert_eq!(
-            parse_file_uri_cwd("file://remote/tmp", names("workstation").as_ref()),
+            parse_file_uri_cwd(b"file://remote/tmp", names("workstation").as_ref()),
             None
         );
-        assert_eq!(parse_file_uri_cwd("file://remote/tmp", None), None);
+        assert_eq!(parse_file_uri_cwd(b"file://remote/tmp", None), None);
     }
 
     #[test]
@@ -168,28 +182,28 @@ mod tests {
             ("file://localhost/home/me/src", "workstation"),
         ] {
             assert_eq!(
-                parse_file_uri_cwd(uri, names(local).as_ref()),
+                parse_file_uri_cwd(uri.as_bytes(), names(local).as_ref()),
                 expected,
                 "{uri} on {local}"
             );
         }
         assert_eq!(
             parse_file_uri_cwd(
-                "file://workstation.other/home/me/src",
+                b"file://workstation.other/home/me/src",
                 names("workstation.lan").as_ref()
             ),
             None
         );
         assert_eq!(
             parse_file_uri_cwd(
-                "file://workstation.other/home/me/src",
+                b"file://workstation.other/home/me/src",
                 names("workstation").as_ref()
             ),
             None
         );
         assert_eq!(
             parse_file_uri_cwd(
-                "file://workstation.lan/home/me/src",
+                b"file://workstation.lan/home/me/src",
                 names("workstation").as_ref()
             ),
             None

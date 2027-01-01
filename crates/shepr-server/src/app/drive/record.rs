@@ -196,10 +196,7 @@ impl Record {
             return Err(invalid("unattributed drive report"));
         };
         let observation = evidence.observation;
-        if observation.runtime != self.runtime
-            || !report.valid_identity()
-            || Agent::parse_source(&report.source) != Some(peer.agent)
-        {
+        if observation.runtime != self.runtime || report.reporter() != Some(peer.agent) {
             return Err(invalid("invalid drive reporter"));
         }
         if let Some(launch) = &mut self.launch {

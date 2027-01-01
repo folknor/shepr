@@ -149,22 +149,16 @@ impl ClientShellState {
         };
         let opened = self.notices.push(
             NoticeCause::Diagnostic(id.clone()),
-            // The TUI never prompts: machines connect in BatchMode and
-            // interactive authentication runs only at startup, before the TUI
-            // takes the terminal. Restarting the client is the way to
-            // authenticate on purpose: the servers keep running headless, so
-            // every pane and agent is still there when it reattaches, and an
-            // in-TUI prompt would need the terminal suspended and resumed
-            // around a foreground ssh for no gain.
+            id.display_label(&self.config.local_label).to_owned(),
+            // Only startup can prompt. A repaired login can retry in place.
             if diagnostic.requires_authentication {
-                format!(
-                    "{}: restart shepr to authenticate",
-                    id.display_label(&self.config.local_label)
-                )
+                let retry = shepr_launch::guidance::failure_client_action(
+                    shepr_launch::FailureDisposition::Authentication,
+                );
+                format!("{retry} Restart shepr for an interactive login.\n{}", diagnostic.message)
             } else {
-                id.display_label(&self.config.local_label).to_owned()
+                diagnostic.message.clone()
             },
-            diagnostic.message.clone(),
         );
         outcome.repaint |= opened;
         true

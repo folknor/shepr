@@ -16,6 +16,7 @@ mod limits;
 pub mod pane_row;
 pub mod patch;
 pub mod ratatui_conversion;
+pub mod restore;
 mod transition;
 
 /// Counters at small positions for this crate's tests, reached the way an

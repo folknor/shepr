@@ -35,7 +35,17 @@ import tomllib
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-BASE = ROOT / "target/dev-window"
+
+
+def harness_base(*, web=False):
+    # Builds can share target. Leases, cleanup and reports belong to one checkout.
+    base = ROOT / ".local" / ("dev-web" if web else "dev-window")
+    if base.resolve() != base:
+        raise ValueError(f"expected a checkout-local harness directory: {base}")
+    return base
+
+
+BASE = harness_base()
 TOOLS = HERE / "window"
 BINS = ("shepr", "shepr-layout", "shepr-server", "shepr-gui")
 BUILD = "window-build"
@@ -491,7 +501,7 @@ def entry(web=None):
     global WEB, BASE, BINS, BUILD
     if web:
         WEB = web
-        BASE = ROOT / "target/dev-web"
+        BASE = harness_base(web=True)
         BINS = ("shepr", "shepr-layout", "shepr-server", "shepr-web")
         BUILD = "web-build"
 

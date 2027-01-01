@@ -216,7 +216,7 @@ pub(crate) const SHUTDOWN_RECONNECT_MAX_DELAY: Duration = Duration::from_secs(60
 pub(crate) const SHUTDOWN_RECONNECT_STABLE_TIME: Duration = Duration::from_secs(60);
 
 /// Bound unresponsive hook connections and writes.
-pub(crate) const DRIVE_IO: Duration = Duration::from_secs(3);
+pub(crate) use shepr_integration::DRIVE_IO;
 
 /// Mark cached usage stale after two missed polling cycles.
 pub(crate) const USAGE_STALE_SECONDS: u64 = 12 * 60;

@@ -242,7 +242,7 @@ fn start_server(
         if stop_signal
             .complete_unfinished_final_save(super::lifecycle::UNFINISHED_FINAL_SAVE_MESSAGE)
         {
-            stop_signal.wait_for_stop_answers(crate::limits::STOP_ANSWER_WAIT);
+            super::lifecycle::drain_stop_answers(&stop_signal);
         }
         error
     };
@@ -293,7 +293,7 @@ fn start_server(
 fn start_file_logging(
     server_log: &std::path::Path,
 ) -> Result<shepr_platform::logging::FileLoggingOutcome, RunServerError> {
-    shepr_platform::logging::init_file_logging(server_log).map_err(RunServerError::Logging)
+    shepr_platform::logging::init_server_file_logging(server_log).map_err(RunServerError::Logging)
 }
 
 /// The boot identity of a server lifetime starting at `wall_now` in this

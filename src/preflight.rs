@@ -16,10 +16,11 @@
 //! a failed machine check included.
 
 use std::io::{self, IsTerminal};
-use std::os::fd::AsRawFd as _;
+use std::os::fd::{AsFd as _, AsRawFd as _};
+use std::os::unix::fs::MetadataExt as _;
 
 use shepr_config::MachineConfig;
-use shepr_launch::restart::RestartDecision;
+use shepr_launch::restart::{RestartDecision, RestartResult};
 use shepr_launch::status::RuntimeStatus;
 
 mod words;
@@ -42,6 +43,35 @@ fn admit_then_prompt(
     Ok(connectors)
 }
 
+/// SSH asks on the controlling terminal. Only offer prompts when we are
+/// in its foreground and the question and answer use the same device node.
+/// Reject aliases conservatively if we cannot establish that identity.
+fn prompt_terminal() -> Option<()> {
+    let input = io::stdin();
+    let output = io::stderr();
+    if !input.is_terminal() || !output.is_terminal() {
+        return None;
+    }
+    let pid = shepr_platform::Pid::new(std::process::id())?;
+    let stat = shepr_platform::ProcStat::read(pid).ok()?;
+    if stat.foreground_group != Some(stat.process_group) {
+        return None;
+    }
+    let identity = |fd: std::os::fd::BorrowedFd<'_>| {
+        let file = std::fs::File::from(fd.try_clone_to_owned().ok()?);
+        let metadata = file.metadata().ok()?;
+        Some((metadata.dev(), metadata.ino(), metadata.rdev()))
+    };
+    let stdin = identity(input.as_fd())?;
+    let stderr = identity(output.as_fd())?;
+    shared_terminal(stat.tty_nr, stdin, stderr).then_some(())
+}
+
+fn shared_terminal(tty: i32, input: (u64, u64, u64), output: (u64, u64, u64)) -> bool {
+    // Linux reports the controlling device number as a signed field.
+    tty != 0 && input == output && input.2 == u64::from(tty.cast_unsigned())
+}
+
 /// Authenticates the machines that need it, then offers to restart a running
 /// local server of another build. Every question needs a terminal; without one
 /// nothing is asked and nothing is stopped.
@@ -51,9 +81,7 @@ fn admit_then_prompt(
 /// unknown or changed is named so the operator can fix it. A local server left
 /// running is reported by the launch that follows.
 fn prompt(connectors: &mut [shepr_remote::MachineSshConnector], paths: &shepr_paths::AppPaths) {
-    // Questions go to stderr and answers come from stdin, and ssh prompts use
-    // the terminal too, so asking needs both to be a terminal.
-    let can_prompt = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    let can_prompt = prompt_terminal().is_some();
     let mut before_authentication = |machine: &MachineConfig| {
         crate::cli::print_notice(&prompt_notice(machine));
     };
@@ -65,11 +93,20 @@ fn prompt(connectors: &mut [shepr_remote::MachineSshConnector], paths: &shepr_pa
     let outcomes = shepr_remote::run_machine_preflight(connectors, authentication_prompt);
 
     let mut decide_local = |status: &RuntimeStatus| {
-        if confirm(&local_offer(status)) {
-            crate::cli::print_notice(&"shepr: stopping the local server.");
-            RestartDecision::Restart
-        } else {
-            RestartDecision::Keep
+        match confirm(&local_offer(status)) {
+            Ok(RestartDecision::Restart) => {
+                crate::cli::print_notice(&"shepr: stopping the local server.");
+                RestartDecision::Restart
+            }
+            Ok(RestartDecision::Keep) => RestartDecision::Keep,
+            Err(error) => {
+                // The restart owner only needs consent. Report the failure
+                // here before mapping it to the safe decision.
+                crate::cli::print_notice(&format_args!(
+                    "shepr: restart prompt failed: {error}. Keeping the local server."
+                ));
+                RestartDecision::Keep
+            }
         }
     };
     let local_decision: Option<&mut dyn FnMut(&RuntimeStatus) -> RestartDecision> = if can_prompt {
@@ -82,6 +119,11 @@ fn prompt(connectors: &mut [shepr_remote::MachineSshConnector], paths: &shepr_pa
         |notice| crate::cli::print_notice(&notice),
         local_decision,
     );
+    if matches!(local, RestartResult::NoTerminal) {
+        crate::cli::print_notice(
+            &"shepr: no shared foreground terminal for restart. Keeping the local server.",
+        );
+    }
     for notice in local_notice(&local)
         .into_iter()
         .chain(result_notices(&outcomes, can_prompt))
@@ -90,46 +132,46 @@ fn prompt(connectors: &mut [shepr_remote::MachineSshConnector], paths: &shepr_pa
     }
 }
 
-/// Asks `question` on stderr and reads one line directly from stdin's file
-/// descriptor. Single-byte reads leave any type-ahead after the answer for the
-/// client's raw-fd input loop. Only an explicit yes counts: an empty answer,
-/// anything else and a closed stdin all keep the server.
-fn confirm(question: &str) -> bool {
-    if crate::cli::write_output(io::stderr().lock(), format_args!("{question}")).is_err() {
-        return false;
-    }
-    let stdin = std::io::stdin();
-    let stdin_fd = stdin.as_raw_fd();
-    match read_answer_line(|byte| shepr_platform::read_fd(stdin_fd, byte)) {
-        Ok(Some(answer)) => is_yes(&answer),
-        Ok(None) | Err(_) => false,
-    }
+fn confirm(question: &str) -> io::Result<RestartDecision> {
+    crate::cli::write_output(io::stderr().lock(), format_args!("{question}"))?;
+    let stdin = io::stdin();
+    read_answer_line(|byte| shepr_platform::read_fd(stdin.as_raw_fd(), byte))
 }
 
+/// Single-byte reads leave type-ahead for the client's raw-fd input loop.
+/// Drain an oversized line through its newline, never accepting a prefix.
+/// EOF cannot complete consent, even if the bytes so far spell "yes".
 fn read_answer_line(
     mut read: impl FnMut(&mut [u8]) -> io::Result<usize>,
-) -> io::Result<Option<String>> {
-    let mut answer = Vec::new();
+) -> io::Result<RestartDecision> {
+    let mut answer = [0_u8; shepr_launch::limits::RESTART_ANSWER_BYTES];
+    let mut len = 0;
     let mut byte = [0_u8; 1];
     loop {
-        let count = match read(&mut byte) {
+        match read(&mut byte) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            result => result?,
-        };
-        if count == 0 {
-            if answer.is_empty() {
-                return Ok(None);
+            Err(error) => return Err(error),
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(_) if byte[0] == b'\n' => break,
+            Ok(_) => {
+                if let Some(slot) = answer.get_mut(len) {
+                    *slot = byte[0];
+                    len += 1;
+                } else {
+                    len = answer.len() + 1;
+                }
             }
-            break;
         }
-        if byte[0] == b'\n' {
-            break;
-        }
-        answer.push(byte[0]);
     }
-    String::from_utf8(answer)
-        .map(Some)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    let line = answer
+        .get(..len)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "restart answer too long"))?;
+    let line = std::str::from_utf8(line).map_err(io::Error::other)?;
+    Ok(if is_yes(line) {
+        RestartDecision::Restart
+    } else {
+        RestartDecision::Keep
+    })
 }
 
 fn is_yes(answer: &str) -> bool {
@@ -435,16 +477,59 @@ mod tests {
     }
 
     #[test]
+    fn prompts_require_the_same_node_and_a_controlling_device() {
+        let terminal = (2, 3, 34817);
+        assert!(shared_terminal(34817, terminal, terminal));
+        assert!(!shared_terminal(0, terminal, terminal));
+        assert!(!shared_terminal(34818, terminal, terminal));
+        assert!(!shared_terminal(34817, terminal, (4, 3, 34817)));
+    }
+
+    #[test]
     fn consent_reads_only_through_the_answer_newline() {
         use std::io::Read as _;
 
         let mut input = io::Cursor::new(b"yes\nkeys typed ahead".as_slice());
-        let answer = read_answer_line(|buffer| input.read(buffer))
-            .expect("reading the answer succeeds")
-            .expect("the answer is present");
+        let mut interrupted = false;
+        let answer = read_answer_line(|buffer| {
+            if input.position() == 1 && !interrupted {
+                interrupted = true;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            input.read(buffer)
+        })
+        .expect("reading resumes after interruption");
 
-        assert_eq!(answer, "yes");
+        assert!(interrupted);
+        assert_eq!(answer, RestartDecision::Restart);
         assert_eq!(input.position(), 4, "bytes after the answer stay unread");
+    }
+
+    #[test]
+    fn an_oversized_yes_is_drained_without_consuming_type_ahead() {
+        use std::io::Read as _;
+
+        let line = format!("yes{}\nkeys", " ".repeat(8192));
+        let mut input = line.as_bytes();
+        let error = read_answer_line(|buffer| input.read(buffer)).expect_err("too long");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(input, b"keys");
+    }
+
+    #[test]
+    fn a_failed_or_incomplete_answer_is_distinct_from_no() {
+        use std::io::Read as _;
+
+        let mut input = b"no\nyes".as_slice();
+        assert_eq!(
+            read_answer_line(|buffer| input.read(buffer)).expect("complete answer"),
+            RestartDecision::Keep
+        );
+        let eof = read_answer_line(|buffer| input.read(buffer)).expect_err("partial answer");
+        assert_eq!(eof.kind(), io::ErrorKind::UnexpectedEof);
+        let error = read_answer_line(|_| Err(io::ErrorKind::BrokenPipe.into()))
+            .expect_err("read error");
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
     }
 
     #[test]

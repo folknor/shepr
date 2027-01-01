@@ -1101,7 +1101,7 @@ mod registration_tests {
         let command = hook_command(IntegrationTarget::Claude, Some("session"));
         let matcher = super::super::registration::claude_session_start_matcher();
         let write = |session_start: serde_json::Value| {
-            let settings = serde_json::json!({ "statusLine":null, "hooks": { "SessionStart": session_start, "Stop": crate::claude_drive_hook("release") } });
+            let settings = serde_json::json!({ "statusLine":null, "hooks": { "SessionStart": session_start, "Stop": crate::claude_drive_hook(shepr_paths::BuildProfile::Release) } });
             fs::write(&settings_path, settings.to_string()).expect("test precondition");
         };
 

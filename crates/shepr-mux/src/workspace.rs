@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use shepr_core::absolute_path::AbsolutePath;
 
@@ -30,8 +30,8 @@ pub enum CwdPurpose {
     Save,
 }
 
-/// Resolve runtime observations and plain terminal state in one place. This
-/// performs no directory stat; save probes validate live paths off the loop.
+/// Resolve runtime observations and plain terminal state in one place.
+/// Save probes validate live paths off the loop.
 /// These are observations, not UsableCwd values: a path can disappear after
 /// observation, and checking it here could block the event loop on a mount.
 pub fn terminal_cwd(
@@ -50,15 +50,11 @@ pub(crate) fn save_cwd(
 }
 
 fn observed_cwd(runtime: Option<&PaneRuntime>, purpose: CwdPurpose) -> Option<AbsolutePath> {
-    let observed = match purpose {
+    match purpose {
         CwdPurpose::Identity => runtime.and_then(crate::pane::PaneRuntime::cwd),
         CwdPurpose::FollowForNewPane => runtime.and_then(crate::pane::PaneRuntime::follow_cwd),
         CwdPurpose::Save => runtime.and_then(crate::pane::PaneRuntime::remembered_cwd),
-    };
-    // The runtime classifies `/proc` cwd links at the observation boundary.
-    // OSC 7 and saved paths are user paths and may legitimately end with the
-    // same text the kernel appends to an unlinked link target.
-    observed.and_then(|path| AbsolutePath::new(path).ok())
+    }
 }
 
 mod aggregate;
@@ -348,7 +344,7 @@ impl Workspace {
         &self,
         pane: PaneId,
         runtimes: &PaneRuntimeRegistry,
-    ) -> Option<PathBuf> {
+    ) -> Option<AbsolutePath> {
         self.tree.pane(pane)?;
         runtimes.get(&pane).and_then(PaneRuntime::foreground_cwd)
     }
@@ -436,6 +432,7 @@ mod tests {
     use super::*;
     use crate::terminal::TerminalState;
     use shepr_protocol::{PanePublicNumber, PublicPaneId};
+    use std::path::PathBuf;
 
     fn terminal_at(cwd: &str) -> TerminalState {
         TerminalState::new(AbsolutePath::new(cwd).expect("test cwd is absolute"))
@@ -663,9 +660,10 @@ mod tests {
         remembered: Option<&str>,
     ) -> PaneRuntime {
         let (runtime, _rx) = PaneRuntime::test_with_channel(80, 24);
+        let absolute = |path: &str| AbsolutePath::new(path).expect("absolute fixture cwd");
         runtime.test_seed_cwd_state(
-            reported.map(|(path, shell)| (PathBuf::from(path), shell.map(PathBuf::from))),
-            remembered.map(PathBuf::from),
+            reported.map(|(path, shell)| (absolute(path), shell.map(absolute))),
+            remembered.map(absolute),
         );
         runtime
     }
@@ -768,18 +766,6 @@ mod tests {
             CwdPurpose::Save,
         ] {
             assert_eq!(cwd_for(&runtime, &terminal, purpose), PathBuf::from(path));
-        }
-
-        let relative = runtime_with_cwd_state(Some(("relative/cwd", None)), Some("relative/cwd"));
-        for purpose in [
-            CwdPurpose::Identity,
-            CwdPurpose::FollowForNewPane,
-            CwdPurpose::Save,
-        ] {
-            assert_eq!(
-                cwd_for(&relative, &terminal, purpose),
-                PathBuf::from("/stored")
-            );
         }
 
         let stored = terminal_at(path);

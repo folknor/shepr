@@ -7,7 +7,7 @@ use std::{path::Path, time::Instant};
 
 use serde::{Deserialize, Serialize};
 use shepr_platform::supervised::{
-    ChildBudget, ChildEnd, ChildStream, Overflow, PreparedChild, StreamSpec, SupervisedRun,
+    ChildBudget, ChildEnd, Overflow, PreparedChild, StreamSpec, Streams, SupervisedRun,
     run_supervised,
 };
 
@@ -78,12 +78,10 @@ pub fn evaluate(worker: &Path, source: &str, width: u32, height: u32) -> Result<
     }
     let run = SupervisedRun {
         budget: &BUDGET,
-        extra_pipes: 0,
-        streams: vec![StreamSpec {
-            stream: ChildStream::Stdout,
+        streams: Streams::stdout(StreamSpec {
             cap: limits::REPLY_BYTES,
             overflow: Overflow::Terminate,
-        }],
+        }),
         deadline: Instant::now() + limits::DEADLINE,
     };
     let path = worker.to_owned();
@@ -101,7 +99,9 @@ pub fn evaluate(worker: &Path, source: &str, width: u32, height: u32) -> Result<
     });
     match report.end {
         ChildEnd::Exited(status) if status.success() => {
-            serde_json::from_slice::<Result<Layout, String>>(&report.streams[0].bytes)
+            let bytes = report.streams.complete_stdout()
+                .ok_or_else(|| Failure::Unavailable("incomplete shepr-layout reply".into()))?;
+            serde_json::from_slice::<Result<Layout, String>>(bytes)
                 .map_err(|e| Failure::Unavailable(format!("invalid shepr-layout reply: {e}")))?
                 .map_err(Failure::Invalid)
         }

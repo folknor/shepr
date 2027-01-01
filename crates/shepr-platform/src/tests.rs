@@ -597,7 +597,7 @@ fn fixture_clipboard_command(steps: &[Step]) -> ClipboardCommand {
     ClipboardCommand {
         program: fixture::path_str(),
         args: Box::leak(args.into_boxed_slice()),
-        owns_selection_after_exit: false,
+        may_stay_running: false,
     }
 }
 
@@ -613,7 +613,7 @@ fn clipboard_commands_prefer_wayland_when_available() {
     });
     assert_eq!(commands.len(), 1);
     assert_eq!(commands[0].program, "wl-copy");
-    assert!(commands[0].owns_selection_after_exit);
+    assert!(commands[0].may_stay_running);
 }
 
 #[test]
@@ -670,7 +670,7 @@ fn selection_owning_helper_does_not_block_clipboard_write() {
         let command = ClipboardCommand {
             program: fake_owner,
             args: &["--type", "text/plain;charset=utf-8"],
-            owns_selection_after_exit: true,
+            may_stay_running: true,
         };
         result_tx
             .send(run_clipboard_command(
@@ -787,7 +787,7 @@ fn no_clipboard_helper_is_started_once_the_deadline_has_passed() {
             &[Step::To(payload.clone()), Step::Cat],
         ),
         args: &[],
-        owns_selection_after_exit: false,
+        may_stay_running: false,
     };
 
     // The real clock reads the deadline itself or later.

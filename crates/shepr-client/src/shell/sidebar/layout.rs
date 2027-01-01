@@ -575,6 +575,8 @@ fn resolve_expanded(
             Row::Workspace { endpoint, .. } if inputs.condensed(endpoint) => 1,
             Row::Workspace { endpoint, entry } => {
                 workspace_of(inputs, endpoint, entry).map_or(1, |(_, workspace)| {
+                    // A workspace with no visible tokens still needs a row for
+                    // navigation, clicks and drag-reordering.
                     let len = crate::shell::sidebar::workspace_rows(
                         workspace,
                         workspace.agent_status,
@@ -822,6 +824,8 @@ fn resolve_agent_panel(
         area.width,
         area.height.saturating_sub(AGENT_PANEL_HEADER_ROWS),
     );
+    // Every navigation target needs a hit row. The painter supplies a
+    // state icon when all the configured lines disappeared.
     let heights = rows
         .iter()
         .map(|row| u16::try_from(row.agent.rows.len().max(1)).unwrap_or(u16::MAX))

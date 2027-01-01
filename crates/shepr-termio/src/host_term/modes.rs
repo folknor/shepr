@@ -1,11 +1,20 @@
-use shepr_term::{KittyKeyboardFlags, ModifyOtherKeysLevel};
+use shepr_term::{DecMode, KittyKeyboardFlags, ModifyOtherKeysLevel};
 use std::io::{self, Write};
 
 /// Host mouse modes cleared on exit, in this order: SGR, SGR pixels, urxvt,
 /// UTF-8, any motion, button motion, press and release, X10. This is a host
 /// list, not the emulator's: urxvt (1015) is cleared for legacy hosts although
 /// the pane core does not model it.
-const HOST_MOUSE_REPORTING_DISABLE_MODES: &[u16] = &[1006, 1016, 1015, 1005, 1003, 1002, 1000, 9];
+const HOST_MOUSE_REPORTING_DISABLE_MODES: &[u16] = &[
+    DecMode::MouseSgr.number(),
+    DecMode::MouseSgrPixels.number(),
+    1015,
+    DecMode::MouseUtf8.number(),
+    DecMode::MouseAnyMotion.number(),
+    DecMode::MouseButtonMotion.number(),
+    DecMode::MousePressRelease.number(),
+    DecMode::X10Mouse.number(),
+];
 
 pub const HOST_KEYBOARD_QUERY_SEQUENCE: &[u8] = shepr_term::seq::HOST_KEYBOARD_QUERY_SEQUENCE;
 pub const HOST_CELL_SIZE_QUERY_SEQUENCE: &[u8] = shepr_term::seq::HOST_CELL_SIZE_QUERY_SEQUENCE;

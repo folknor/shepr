@@ -124,7 +124,7 @@ impl Drop for SshStdioBridge {
             {
                 // A dropped JoinHandle detaches, so even a failed reaper launch
                 // leaves the already-cancelled worker finishing its own cleanup.
-                tracing::debug!(%error, "could not join cancelled SSH worker in background");
+                tracing::debug!(error_kind = ?error.kind(), "could not join cancelled SSH worker in background");
             }
         }
     }
@@ -133,7 +133,9 @@ impl Drop for SshStdioBridge {
 fn log_worker_end(worker: JoinHandle<io::Result<()>>) {
     match worker.join() {
         Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::debug!(%error, "remote bridge ended during teardown"),
+        Ok(Err(error)) => {
+            tracing::debug!(error_kind = ?error.kind(), "remote bridge ended during teardown");
+        }
         Err(_) => tracing::debug!("remote bridge worker panicked during teardown"),
     }
 }
@@ -155,7 +157,7 @@ impl BridgeUploadStop {
         if !self.stopped.swap(true, Ordering::AcqRel)
             && let Err(error) = self.wake.cancel()
         {
-            tracing::debug!(%error, "remote bridge read cancellation failed");
+            tracing::debug!(error_kind = ?error.kind(), "remote bridge read cancellation failed");
         }
     }
 
@@ -228,7 +230,7 @@ impl BridgeDownload {
                         shepr_platform::ipc::StreamFailure::PeerGone
                     )
                 {
-                    tracing::debug!(%error, "remote bridge download stream shutdown failed");
+                    tracing::debug!(error_kind = ?error.kind(), "remote bridge download stream shutdown failed");
                 }
                 tracing::debug!(
                     ?grace,
@@ -443,7 +445,7 @@ fn bridge_connection(
     if connection_stop.load(Ordering::Acquire)
         && let Err(error) = download_wake.cancel()
     {
-        tracing::debug!(%error, "remote bridge write cancellation failed");
+        tracing::debug!(error_kind = ?error.kind(), "remote bridge write cancellation failed");
     }
     let upload_end = upload.join();
     let download_result = download.finish(

@@ -181,46 +181,69 @@ impl App {
         &mut self,
         command: EndpointAppCommand,
         ctx: &EndpointContext,
-    ) -> HandlerResult {
-        match command {
-            EndpointAppCommand::WorkspaceCreate(params) => {
-                self.handle_workspace_create(params, ctx)
+    ) -> HandlerResult<EndpointReply> {
+        use shepr_protocol::command::EndpointAppRequest as Request;
+
+        Ok(match command.with_responder() {
+            Request::WorkspaceCreate(params, reply) => {
+                self.handle_workspace_create(params, ctx)?.respond(reply)
             }
-            EndpointAppCommand::WorkspaceFocus(target) => self.handle_workspace_focus(&target),
-            EndpointAppCommand::WorkspaceShow(target) => self.handle_workspace_show(&target),
-            EndpointAppCommand::WorkspaceRename(params) => self.handle_workspace_rename(params),
-            EndpointAppCommand::WorkspaceMove(params) => self.handle_workspace_move(&params),
-            EndpointAppCommand::WorkspaceClose(params) => self.handle_workspace_close(&params),
-            EndpointAppCommand::PaneSplit(params) => self.handle_pane_split(&params, ctx),
-            EndpointAppCommand::PaneSwap(params) => self.handle_pane_swap(&params),
-            EndpointAppCommand::PaneZoom(params) => self.handle_pane_zoom(&params),
-            EndpointAppCommand::LayoutSetSplitRatio(params) => {
-                self.handle_layout_set_split_ratio(&params)
+            Request::WorkspaceFocus(target, reply) => {
+                self.handle_workspace_focus(&target)?.respond(reply)
             }
-            EndpointAppCommand::LayoutEqualize(target) => self.handle_layout_equalize(&target),
-            EndpointAppCommand::PaneFocusDirection(params) => {
-                self.handle_pane_focus_direction(&params)
+            Request::WorkspaceShow(target, reply) => {
+                self.handle_workspace_show(&target)?.respond(reply)
             }
-            EndpointAppCommand::PaneResize(params) => self.handle_pane_resize(&params),
-            EndpointAppCommand::PaneScroll(params) => self.handle_pane_scroll(&params),
-            EndpointAppCommand::PaneClear(target) => self.handle_pane_clear(&target),
-            EndpointAppCommand::PaneSelectionRead(params) => {
-                self.handle_pane_selection_read(params)
+            Request::WorkspaceRename(params, reply) => {
+                self.handle_workspace_rename(params)?.respond(reply)
             }
-            EndpointAppCommand::PaneCopyMotion(params) => self.handle_pane_copy_motion(params),
-            EndpointAppCommand::PaneCopySearch(params) => self.handle_pane_copy_search(&params),
-            EndpointAppCommand::PaneFocus(target) => self.handle_pane_focus(&target),
-            EndpointAppCommand::PaneShow(target) => self.handle_pane_show(&target),
-            EndpointAppCommand::PaneInputSet(params) => self.handle_pane_input_set(&params),
-            EndpointAppCommand::PaneRename(params) => self.handle_pane_rename(params),
-            EndpointAppCommand::PaneRestore(target) => {
+            Request::WorkspaceMove(params, reply) => {
+                self.handle_workspace_move(&params)?.respond(reply)
+            }
+            Request::WorkspaceClose(params, reply) => {
+                self.handle_workspace_close(&params)?.respond(reply)
+            }
+            Request::PaneSplit(params, reply) => {
+                self.handle_pane_split(&params, ctx)?.respond(reply)
+            }
+            Request::PaneSwap(params, reply) => self.handle_pane_swap(&params)?.respond(reply),
+            Request::PaneZoom(params, reply) => self.handle_pane_zoom(&params)?.respond(reply),
+            Request::LayoutSetSplitRatio(params, reply) => {
+                self.handle_layout_set_split_ratio(&params)?.respond(reply)
+            }
+            Request::LayoutEqualize(target, reply) => {
+                self.handle_layout_equalize(&target)?.respond(reply)
+            }
+            Request::PaneFocusDirection(params, reply) => {
+                self.handle_pane_focus_direction(&params)?.respond(reply)
+            }
+            Request::PaneResize(params, reply) => self.handle_pane_resize(&params)?.respond(reply),
+            Request::PaneScroll(params, reply) => self.handle_pane_scroll(&params)?.respond(reply),
+            Request::PaneClear(target, reply) => self.handle_pane_clear(&target)?.respond(reply),
+            Request::PaneSelectionRead(params, reply) => {
+                self.handle_pane_selection_read(params)?.respond(reply)
+            }
+            Request::PaneCopyMotion(params, reply) => {
+                self.handle_pane_copy_motion(params)?.respond(reply)
+            }
+            Request::PaneCopySearch(params, reply) => {
+                self.handle_pane_copy_search(&params)?.respond(reply)
+            }
+            Request::PaneFocus(target, reply) => self.handle_pane_focus(&target)?.respond(reply),
+            Request::PaneShow(target, reply) => self.handle_pane_show(&target)?.respond(reply),
+            Request::PaneInputSet(params, reply) => {
+                self.handle_pane_input_set(&params)?.respond(reply)
+            }
+            Request::PaneRename(params, reply) => self.handle_pane_rename(params)?.respond(reply),
+            Request::PaneRestore(target, reply) => {
                 self.start_restored_pane(target.pane_id)?;
                 endpoint::Handled::done_with_effects(endpoint::EndpointEffects {
                     pane_surface_changed: true,
                     ..Default::default()
-                })
+                })?
+                .respond(reply)
             }
-            EndpointAppCommand::PaneDiscard(target) => {
+            Request::PaneDiscard(target, reply) => {
                 if !self
                     .state
                     .resolve_pane(&target.pane_id)
@@ -231,10 +254,10 @@ impl App {
                     )
                     .into());
                 }
-                self.handle_pane_close(&target)
+                self.handle_pane_close(&target)?.respond(reply)
             }
-            EndpointAppCommand::PaneClose(target) => self.handle_pane_close(&target),
-        }
+            Request::PaneClose(target, reply) => self.handle_pane_close(&target)?.respond(reply),
+        })
     }
 }
 

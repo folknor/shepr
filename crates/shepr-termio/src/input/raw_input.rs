@@ -1267,8 +1267,8 @@ fn extract_one_event(buffer: &[u8]) -> Option<(RawInputEvent, usize)> {
             return Some((RawInputEvent::HostColorSchemeChanged(appearance), seq_len));
         }
 
-        if let Some(cell) = parse_host_cell_size_report(&buffer[..seq_len]) {
-            return Some((RawInputEvent::HostCellSizeReport { cell }, seq_len));
+        if let Some(reply) = shepr_term::seq::CellSizeReply::parse(&buffer[..seq_len]) {
+            return Some((RawInputEvent::HostCellSizeReport { cell: reply.0 }, seq_len));
         }
 
         if let Some(mouse) = parse_sgr_mouse(seq) {
@@ -1371,23 +1371,6 @@ fn parse_host_color_scheme_report(buffer: &[u8]) -> Option<HostAppearance> {
     }
 }
 
-/// Parses an XTWINOPS cell size report (`CSI 6 ; height ; width t`) into
-/// `(width_px, height_px)`; note the reply orders height first.
-fn parse_host_cell_size_report(buffer: &[u8]) -> Option<shepr_core::geometry::CellReport> {
-    let body = buffer.strip_prefix(b"\x1b[")?.strip_suffix(b"t")?;
-    let text = std::str::from_utf8(body).ok()?;
-    let mut params = text.split(';');
-    if params.next()? != "6" {
-        return None;
-    }
-    let height_px = params.next()?.parse::<u32>().ok()?;
-    let width_px = params.next()?.parse::<u32>().ok()?;
-    if params.next().is_some() {
-        return None;
-    }
-    shepr_core::geometry::CellReport::new(width_px, height_px)
-}
-
 fn parse_host_keyboard_probe_response(buffer: &[u8]) -> Option<HostKeyboardProbeResponse> {
     let body = buffer.strip_prefix(b"\x1b[?")?;
     let (final_byte, parameters) = body.split_last()?;
@@ -1425,7 +1408,7 @@ fn starts_with_incomplete_host_cell_size_report(buffer: &[u8]) -> bool {
     }
 
     let mut params = body.split(|byte| *byte == b';');
-    if params.next() != Some(b"6".as_slice()) {
+    if params.next() != Some(shepr_term::seq::CELL_SIZE_REPORT_CODE.as_bytes()) {
         return false;
     }
     let height = params.next();
@@ -1878,7 +1861,7 @@ fn parse_mouse_cb(cb: u8) -> Option<(MouseEventKind, KeyModifiers)> {
         (None, number, false) => mouse_scroll_from_code(number)?,
         // Crossterm cannot represent extended-button drags. Preserve their
         // position as motion so a stuck host button cannot suppress hover.
-        (None, 3 | 4 | 5 | 8 | 9, true) => MouseEventKind::Moved,
+        (None, MOUSE_BUTTON_RELEASE | 4 | 5 | 8 | 9, true) => MouseEventKind::Moved,
         _ => return None,
     };
     Some((kind, mouse_modifiers_from_bits(cb)))
@@ -2062,6 +2045,17 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn ordinary_paste_round_trips_as_one_event_without_an_added_enter() {
+        let framed = shepr_term::seq::bracketed_paste("a\t\x1b[200~b\r\n\x1b[201~c\x07");
+        assert_eq!(framed, "\x1b[200~a\tb\r\nc\x1b[201~");
+        let events = parse_raw_input_bytes_sync(framed.as_bytes());
+        assert!(matches!(
+            events.as_slice(),
+            [RawInputEvent::Paste(text)] if text == "a\tb\r\nc"
+        ));
     }
 
     #[test]
@@ -2421,7 +2415,7 @@ mod tests {
             b"\x1b[6;21;1-t".as_slice(),
         ] {
             assert!(
-                parse_host_cell_size_report(bytes).is_none(),
+                shepr_term::seq::CellSizeReply::parse(bytes).is_none(),
                 "bytes: {bytes:?}"
             );
         }

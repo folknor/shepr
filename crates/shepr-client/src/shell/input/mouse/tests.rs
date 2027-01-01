@@ -285,7 +285,10 @@ fn a_restore_card_press_focuses_its_pane_without_a_gesture() {
         card.pane_id = test_pane_id("w1:p2");
         card.focused = false;
         card.mouse_reporting = true;
-        card.restore_buttons = Some([SurfaceRect::new(0, 1, 1, 1); 2]);
+        card.restore_buttons = Some(shepr_protocol::RestoreButtons {
+            resume: SurfaceRect::new(0, 1, 1, 1),
+            close: SurfaceRect::new(2, 1, 1, 1),
+        });
         pane_surface.panes = vec![card];
         state.receive_pane_surface_from(
             pane_surface,

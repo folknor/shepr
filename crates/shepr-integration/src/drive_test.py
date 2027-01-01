@@ -2,6 +2,8 @@
 import json
 import os
 from pathlib import Path
+import select
+import shlex
 import socket
 import subprocess
 import sys
@@ -9,8 +11,8 @@ import time
 
 claude = ["sh", "-c", sys.argv[1]]
 codex = json.loads(sys.argv[2])
-tag = "[shepr 12345678-1234-4321-8765-123456789abc] "
-task = tag + "one\n\ttwo"
+fixture = json.loads(sys.stdin.buffer.readline())
+task = fixture["task"]
 turn = "01a2b2f9-731d-7382-af7c-6d9f0c9193c5"
 env = dict(os.environ, SHEPR_SOCKET_PATH="api", SHEPR_ENV="1",
            SHEPR_BUILD_PROFILE="release", SHEPR_PANE_ID="w1:p1")
@@ -41,10 +43,14 @@ def line(value):
     return (json.dumps(value) + "\n").encode()
 
 
-def exchange(command, event, receipt, *, response=None, delivery=task, wake=False):
+def exchange(command, event, receipt, *, response=None, delivery=task, wake=False, delayed=False, expire=False):
     stop = command == claude
     request_id = "claude-stop" if stop else "codex-turn"
     argv = command if stop else command + [json.dumps(event)]
+    if expire:
+        # Shorten only the fixture's lifetime. Keep the actual socket waits.
+        argv = shlex.split(claude[-1].split("\n", 1)[1])[1:]
+        argv[3] = argv[3].replace('DRIVE["lifetime"]', '1')
     started = time.monotonic_ns()
     with subprocess.Popen(argv, env=env, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
@@ -55,7 +61,7 @@ def exchange(command, event, receipt, *, response=None, delivery=task, wake=Fals
             api.settimeout(3)
             with api.makefile("rb") as stream:
                 wire = stream.readline()
-                assert len(wire) <= 1048576
+                assert len(wire) <= fixture["request_bytes"]
                 request = json.loads(wire)
             assert request["id"] == request_id and request["method"] == "drive.observe"
             params = request["params"]
@@ -68,15 +74,26 @@ def exchange(command, event, receipt, *, response=None, delivery=task, wake=Fals
             # Both agents order their turns by one clock that never steps back.
             assert started <= params["seq"] <= time.monotonic_ns()
             if stop:
-                feedback.connect("\0shepr-drive-" + params["offer"])
+                feedback.connect(fixture["address"] + params["offer"])
                 feedback.settimeout(3)
             else:
                 assert params["session"] == turn
-            api.sendall(response if response is not None else
-                        line({"id": request_id, "result": {"type": "ok"}}))
+            if delayed:
+                assert not select.select([feedback], [], [], 0.1)[0]
+            if response is None:
+                sys.stdout.buffer.write(wire)
+                sys.stdout.buffer.flush()
+                ack = sys.stdin.buffer.readline()
+                assert ack
+                api.sendall(ack)
+            else:
+                api.sendall(response)
             if stop and response is None:
                 assert feedback.recv(1) == b"R"
-                feedback.sendall(line(delivery))
+                if expire:
+                    assert feedback.recv(1) == b""
+                else:
+                    feedback.sendall(line(delivery))
         assert child.wait(timeout=3) == (2 if wake else 0)
         assert not child.stdout.read()
         assert child.stderr.read() == ((delivery + "\n").encode() if wake else b"")
@@ -101,11 +118,13 @@ with socket.socket(socket.AF_UNIX) as server:
     excluded(claude, dict(stop, cursor_version=None))
     excluded(claude, dict(stop, agent_id="child"))
     excluded(claude, dict(stop, padding="x" * (4 * 1048576)))
-    exchange(claude, stop, task, wake=True)
+    exchange(claude, stop, task, wake=True, delayed=True)
+    exchange(claude, stop, task, expire=True)
     env["HRAFNAR_WORKER_RUN"] = ""
     exchange(claude, stop, task, wake=True)
     del env["HRAFNAR_WORKER_RUN"]
-    for reply in ("x" * 1048577, "\u00f8" * 530000, "\x01" * 180000):
+    cap = fixture["request_bytes"]
+    for reply in ("x" * (cap + 1), "\u00f8" * (cap // 2), "\x01" * (cap // 6)):
         exchange(claude, dict(stop, last_assistant_message=reply), task, wake=True)
     surrogate = dict(stop, last_assistant_message="a\ud800b")
     child = subprocess.Popen(claude, env=env, stdin=subprocess.PIPE)
@@ -157,11 +176,9 @@ with socket.socket(socket.AF_UNIX) as server:
     exchange(codex, event, task)
     exchange(codex, event, task, response=line({"id": "codex-turn", "error": {}}))
     exchange(codex, event, task, response=b"")
-    for invalid in ("[shepr draft", "[shepr " + turn + "] test", tag + " \t",
-                    tag + "x\x80", tag + "x\0", tag + "a" + "\u00f8" * 2048):
-        transcript.write_bytes(line(dict(row, message={"content": invalid})))
-        exchange(claude, stop, None, delivery=invalid)
-        event["input-messages"] = [task, invalid]
-        exchange(codex, event, None)
-    limit = tag + "\u00f8" * 2048
-    exchange(claude, stop, None, delivery=limit, wake=True)
+    for message, valid in fixture["cases"] + [["[shepr draft", False]]:
+        receipt = message if valid else None
+        transcript.write_bytes(line(dict(row, message={"content": message})))
+        exchange(claude, stop, receipt, delivery=message, wake=valid)
+        event["input-messages"] = [task, message]
+        exchange(codex, event, receipt)

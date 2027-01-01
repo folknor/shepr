@@ -29,7 +29,7 @@ fn osc52_sequence(bytes: &[u8]) -> String {
 
 /// Write clipboard bytes with the helpers `route` names when the host has a
 /// local clipboard, falling back to an OSC 52 write through the host terminal.
-/// Every copy sets both the clipboard and the primary selection, so text is
+/// Every copy targets both the clipboard and the primary selection, so text is
 /// ready for middle-click paste and for Ctrl+V (and the clipboard sync of a
 /// remote desktop session) alike.
 ///
@@ -37,21 +37,41 @@ fn osc52_sequence(bytes: &[u8]) -> String {
 /// terminal on the user's machine. Some terminals still only honor BEL-
 /// terminated writes, so OSC 52 uses BEL here.
 ///
-/// `Ok` says whether the native tool took the bytes or the OSC 52 sequence was
-/// written and flushed to the host terminal (whether the terminal honours
-/// OSC 52 cannot be observed). `Err` means the copy did not happen; the caller
-/// logs it with its own context. Clipboard bytes may contain private text, so
-/// diagnostics should include only their byte count and error kind.
-pub fn write_clipboard_bytes<W: Write>(
+/// A helper handoff, including uncertain ownership, ends the copy. Otherwise
+/// acquire the terminal guard immediately before writing and hold it through
+/// flush. None means shutdown won the race. Only log byte count and error kind.
+pub fn write_clipboard_bytes<G>(
     bytes: &[u8],
     route: shepr_platform::ClipboardRoute,
-    writer: &mut W,
-) -> io::Result<ClipboardCarrier> {
-    if route.write_with_helpers(bytes) {
-        return Ok(ClipboardCarrier::Helper);
+    writer: &mut impl Write,
+    begin_terminal_write: impl FnOnce() -> Option<G>,
+) -> io::Result<Option<ClipboardCarrier>> {
+    route_copy(
+        bytes,
+        writer,
+        || route.write_with_helpers(bytes),
+        begin_terminal_write,
+    )
+}
+
+fn route_copy<G>(
+    bytes: &[u8],
+    writer: &mut impl Write,
+    try_helpers: impl FnOnce() -> bool,
+    begin_terminal_write: impl FnOnce() -> Option<G>,
+) -> io::Result<Option<ClipboardCarrier>> {
+    if try_helpers() {
+        return Ok(Some(ClipboardCarrier::Helper));
     }
-    write_osc52(bytes, writer)?;
-    Ok(ClipboardCarrier::Terminal)
+    let sequence = osc52_sequence(bytes);
+    let Some(_guard) = begin_terminal_write() else {
+        return Ok(None);
+    };
+    writer
+        .write_all(sequence.as_bytes())
+        .and_then(|()| writer.flush())
+        .map_err(|error| io::Error::from(error.kind()))?;
+    Ok(Some(ClipboardCarrier::Terminal))
 }
 
 /// What a copy was handed to.
@@ -60,14 +80,6 @@ pub enum ClipboardCarrier {
     Helper,
     /// OSC 52 in the host terminal, which may ignore it.
     Terminal,
-}
-
-fn write_osc52<W: Write>(bytes: &[u8], writer: &mut W) -> io::Result<()> {
-    let sequence = osc52_sequence(bytes);
-    writer
-        .write_all(sequence.as_bytes())
-        .and_then(|()| writer.flush())
-        .map_err(|error| io::Error::from(error.kind()))
 }
 
 #[cfg(test)]
@@ -80,6 +92,44 @@ mod tests {
             osc52_sequence(b"hello"),
             "\x1b]52;c;aGVsbG8=\x07\x1b]52;p;aGVsbG8=\x07"
         );
+    }
+
+    #[test]
+    fn helper_handoff_never_requests_terminal_output() {
+        let mut output = Vec::new();
+        let carrier = route_copy(b"text", &mut output, || true, || -> Option<()> {
+            panic!("a handoff ends the copy")
+        })
+        .expect("helper handoff");
+        assert_eq!(carrier, Some(ClipboardCarrier::Helper));
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn helper_deadline_allows_one_fallback_unless_shutdown_started_during_the_wait() {
+        // The platform reports an expired search without a handoff as false.
+        // Model the boundary without sleeping for a real helper deadline.
+        for shutdown in [false, true] {
+            let stopping = std::cell::Cell::new(false);
+            let mut output = Vec::new();
+            let carrier = route_copy(
+                b"x",
+                &mut output,
+                || {
+                    stopping.set(shutdown);
+                    false
+                },
+                || (!stopping.get()).then_some(()),
+            )
+            .expect("terminal output");
+            if shutdown {
+                assert_eq!(carrier, None);
+                assert!(output.is_empty());
+            } else {
+                assert_eq!(carrier, Some(ClipboardCarrier::Terminal));
+                assert_eq!(output, b"\x1b]52;c;eA==\x07\x1b]52;p;eA==\x07");
+            }
+        }
     }
 
     #[test]

@@ -632,10 +632,8 @@ fn client_read_loop_with_endpoint_controls(
                 );
                 break;
             }
-            // A duplicate handshake, or a message only a direct terminal
-            // client sent, means nothing to a client shell.
-            _ => {
-                debug!(?client_id, "ignoring a message no client shell sends");
+            ClientMessage::EndpointHello(_) => {
+                debug!(?client_id, "ignoring duplicate endpoint handshake");
                 continue;
             }
         };

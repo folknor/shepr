@@ -194,7 +194,7 @@ pub fn ensure_running(
     };
     match probe_server(paths)? {
         Probed::Running(status) => {
-            shepr_platform::structured_log!(INFO, event = launch.server_start, outcome = Unchanged, socket = %paths.server_address().socket().display(), build_id = %status.build_id, boot_id = %status.boot_id, "server already running");
+            shepr_platform::structured_log!(INFO, event = launch.server_start, outcome = Unchanged, build_id = %status.build_id, boot_id = %status.boot_id, "server already running");
             return accept_running(paths, status, build_check).map(already_running);
         }
         Probed::Unresponsive => return Err(unresponsive_error(paths)),
@@ -213,7 +213,7 @@ pub fn ensure_running(
     // A client that held the lock before us may have finished its launch.
     match wait_for_server_socket_to_settle_until(paths, transition_deadline, timeout)? {
         SettledServer::Running(status) => {
-            shepr_platform::structured_log!(INFO, event = launch.server_start, outcome = Unchanged, socket = %paths.server_address().socket().display(), build_id = %status.build_id, boot_id = %status.boot_id, "server started by another client");
+            shepr_platform::structured_log!(INFO, event = launch.server_start, outcome = Unchanged, build_id = %status.build_id, boot_id = %status.boot_id, "server started by another client");
             return accept_running(paths, status, build_check).map(already_running);
         }
         SettledServer::Unresponsive => return Err(unresponsive_error(paths)),
@@ -224,7 +224,7 @@ pub fn ensure_running(
     // daemon. Resolve it after transition waits so a missing install cannot
     // prevent attaching to a server that is already coming up.
     let server = server_executable().map_err(LaunchError::Executable)?;
-    shepr_platform::structured_log!(INFO, event = launch.server_start, outcome = Started, server = %server.display(), "no server running, starting the server daemon");
+    shepr_platform::structured_log!(INFO, event = launch.server_start, outcome = Started, "no server running, starting the server daemon");
     let launched = launch_daemon(paths, &server, timeout)?;
     let status = accept_running(paths, launched.status, build_check)?;
     Ok(ServerReady {
@@ -249,11 +249,18 @@ fn ready_boot_notice(boot_log: &Path) -> Option<String> {
 /// daemon reports `AlreadyRunning`, and its boot log may contain that failed
 /// daemon's stderr.
 fn ready_boot_notice_for_launch(boot_log: &Path, started_by_this_call: bool) -> Option<String> {
-    if started_by_this_call {
-        ready_boot_notice(boot_log)
-    } else {
-        None
+    if !started_by_this_call {
+        return None;
     }
+    let notice = ready_boot_notice(boot_log)?;
+    // The path and stderr belong in the operator notice only.
+    shepr_platform::structured_log!(
+        WARN,
+        event = launch.server_start,
+        outcome = Unexpected,
+        "the server wrote to its boot log before it was ready, and may have no server log"
+    );
+    Some(notice)
 }
 
 /// What is running at the local server address, without ever starting a server:
@@ -714,21 +721,21 @@ fn launch_with_outcome(
                 ),
             )
         })?;
-        let child = spawn(Stdio::from(stderr)).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("failed to start {}: {error}", files.server.display()),
-            )
-        })?;
-        let process_id = child.id();
+        let (guard, process_id) =
+            SpawnedDaemon::spawn(|| spawn(Stdio::from(stderr))).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("failed to start {}: {error}", files.server.display()),
+                )
+            })?;
         shepr_platform::structured_log!(
             INFO,
             event = launch.server_spawn,
             outcome = Ok,
-            pid = child.id(),
+            pid = process_id,
             "server daemon spawned"
         );
-        Ok::<_, io::Error>((SpawnedDaemon::new(child), process_id))
+        Ok::<_, io::Error>((guard, process_id))
     };
     let (mut daemon, mut daemon_process_id) = spawn_daemon(&mut spawn)?;
     let mut last_spawn = now();
@@ -803,16 +810,6 @@ fn launch_with_outcome(
                 daemon.disarm();
                 let boot_notice =
                     ready_boot_notice_for_launch(files.boot_log, started_by_this_call);
-                if let Some(notice) = &boot_notice {
-                    shepr_platform::structured_log!(
-                        WARN,
-                        event = launch.server_start,
-                        outcome = Unexpected,
-                        boot_log = %files.boot_log.display(),
-                        output = %notice,
-                        "the server wrote to its boot log before it was ready, and may have no server log"
-                    );
-                }
                 return Ok(LaunchOutcome {
                     status,
                     boot_notice,
@@ -1025,6 +1022,29 @@ fn launch_with(
 #[cfg(test)]
 mod launch_outcome_tests {
     use super::*;
+
+    #[test]
+    fn boot_output_and_path_stay_in_the_operator_notice() {
+        let env = shepr_test_support::IsolatedEnv::new();
+        env.set("SHEPR_LOG", "debug");
+        let scratch = shepr_test_support::ScratchDir::new("boot-notice-log");
+        let log = scratch.join("client.log");
+        let logging = shepr_platform::logging::init_file_logging(&log).expect("file logger");
+        assert!(logging.unavailable.is_none());
+
+        let boot = scratch.join("private-boot.log");
+        let stderr = "PRIVATE_BOOT".repeat(256);
+        std::fs::write(&boot, &stderr).expect("boot output");
+        let notice = ready_boot_notice_for_launch(&boot, true).expect("notice");
+        assert!(notice.contains(&stderr));
+        assert!(notice.contains("private-boot.log"));
+
+        let text = std::fs::read_to_string(log).expect("launch log");
+        assert!(text.contains("launch.server_start"));
+        assert!(!text.contains("PRIVATE_BOOT"));
+        assert!(!text.contains("private-boot.log"));
+        assert!(text.lines().all(|row| row.len() < 512));
+    }
 
     #[test]
     fn a_competing_servers_boot_log_is_not_reported_as_ours() {

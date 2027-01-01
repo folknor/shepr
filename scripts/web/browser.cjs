@@ -459,7 +459,7 @@ async function step(spec) {
                     const screen = root.querySelector(".fleet-screen");
                     selection.selectAllChildren(screen);
                     client.receive({op:"text", runtime:"1", view:request.view, text:"ready"});
-                    if (!await first || screen.textContent === "ready") throw Error("Expected deferred frame");
+                    if (!(await first)?.() || screen.textContent === "ready") throw Error("Expected deferred frame");
                     client.show();
                     selection.removeAllRanges();
                     document.dispatchEvent(new Event("selectionchange"));
@@ -472,6 +472,18 @@ async function step(spec) {
                     root.querySelector(".fleet-row").click();
                     client.receive({op:"text", runtime:"1", view:old, text:"obsolete"});
                     if (await second || screen.textContent === "obsolete") throw Error("Replaced manual view");
+                    client.hide();
+                    const third = open();
+                    await Promise.resolve();
+                    client.receive({op:"text", runtime:"1", view:request.view, text:"ready"});
+                    const commit = await third;
+                    const replacement = open();
+                    await Promise.resolve();
+                    client.receive({op:"text", runtime:"2", view:request.view, text:"new"});
+                    if (commit()) throw Error("Committed a replaced pane");
+                    const next = await replacement;
+                    client.receive({op:"list", machines:[{...host, connection:2}]});
+                    if (next()) throw Error("Committed after a reconnect");
                     client.hide();
                 } finally {
                     selection.removeAllRanges();

@@ -30,7 +30,7 @@ printed name into subsequent calls. Idle expiry defaults to 600 seconds.
 Run adds a settled final picture and stops. A startup error reports the window text and aborts. A failed step ends that batch,
 prints the cause and tries to save a failure picture. A persistent window
 stays open for diagnosis. Each picture prints its path. Inspect the actual
-images. Reports in target/dev-window/NAME contain pictures and the launcher
+images. Reports in .local/dev-window/NAME contain pictures and the launcher
 log. Inspect live server and GUI logs and mock calls with logs before stop.
 Delete your own report when finished. Never commit pictures.
 
@@ -46,7 +46,7 @@ another pass if the inputs changed. The limit is four passes in total.
 The window always runs outside brokkr.
 
 A build failure offers `--bin` with the last matching set if available.
-The cache under target/dev-window/sets groups builds by the caller's
+The cache under .local/dev-window/sets groups builds by the caller's
 `RUSTFLAGS` and build ID. The preview command shares it. Both start
 and run accept `--bin DIR` containing matching shepr, shepr-server,
 shepr-layout and shepr-gui executables. This skips brokkr and copies with

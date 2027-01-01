@@ -180,10 +180,10 @@ other hosts stays on those hosts and is never loaded as a fallback.
 
 The server checks its short hostname before opening Master. Use the
 machine label `speilegg` in client.toml. A TUI or window elsewhere needs fleet
-access to that machine and a connected server of the same build. If
-`fleet_clients` filters it out, or the connection fails, Master shows
-a warning. Your other panes still work. Use the machine's Connect or
-Log in entry when needed. Master uses speilegg's own fleet access for
+access to that machine and a connected server of the same build. If the label is missing,
+check client.toml and the `fleet_clients` filter. If the machine is offline,
+check its machine entry for the connection status and available action.
+Master uses speilegg's own fleet access for
 drive requests, including any restrictions on outbound connections.
 
 Name Codex in a start order to use it. Otherwise the master starts Claude.

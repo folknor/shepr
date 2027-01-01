@@ -296,9 +296,9 @@ impl EndpointHub {
     ) -> Vec<HubEffect> {
         let status = EndpointFailureStatus::after_failure(failure);
         if status == EndpointFailureStatus::Attention {
-            shepr_platform::structured_log!(WARN, event = endpoint.attempt, outcome = NeedsAttention, endpoint = %endpoint_id, %generation, error = %failure, "endpoint needs attention");
+            shepr_platform::structured_log!(WARN, event = endpoint.attempt, outcome = NeedsAttention, endpoint = %endpoint_id, %generation, error = ?failure.cause(), "endpoint needs attention");
         } else {
-            shepr_platform::structured_log!(INFO, event = endpoint.attempt, outcome = Ended, endpoint = %endpoint_id, %generation, ?status, error = %failure, "endpoint attempt ended");
+            shepr_platform::structured_log!(INFO, event = endpoint.attempt, outcome = Ended, endpoint = %endpoint_id, %generation, ?status, error = ?failure.cause(), "endpoint attempt ended");
         }
         shell.set_endpoint_status(endpoint_id, status);
         shell.set_machine_diagnostic(endpoint_id, failure);
@@ -405,7 +405,7 @@ impl EndpointHub {
                 INFO, event = endpoint.transport, outcome = Error,
                 endpoint = %failure.endpoint_id,
                 generation = %failure.generation,
-                error = %failure.failure,
+                error = ?failure.failure.cause(),
                 "endpoint transport failed"
             );
             if self.ends_client_for(&failure.endpoint_id) {
@@ -1606,6 +1606,51 @@ mod tests {
             assert_eq!(hub.supervisors.pending_request(&id), None);
             assert_eq!(shell.machine_state(&id), Some(initial));
         }
+    }
+
+    #[test]
+    fn attempt_logs_keep_the_class_and_not_the_operator_notice() {
+        let env = shepr_test_support::IsolatedEnv::new();
+        env.set("SHEPR_LOG", "debug");
+        let scratch = shepr_test_support::ScratchDir::new("attempt-log");
+        let log = scratch.join("client.log");
+        let logging = shepr_platform::logging::init_file_logging(&log).expect("file logger");
+        assert!(logging.unavailable.is_none());
+
+        let machine = build_machine();
+        let id = ClientEndpointId::Ssh(machine.label.clone());
+        let mut hub = local_hub(RecordingTransport::default());
+        let mut shell = shell_with(EndpointChoice::showing(id.clone()));
+        shell.set_machines(&[machine]);
+        let stderr = "PRIVATE_BANNER".repeat(1024);
+        let failure = shepr_launch::EndpointFailure::ssh(
+            shepr_launch::SshFailureClass::Authentication,
+            stderr.clone(),
+        );
+        let effects = hub.attempt_failed(&mut shell, &id, test_generation(2), &failure);
+        assert!(matches!(
+            effects.as_slice(),
+            [HubEffect::Notice(shell::EndpointNotice {
+                kind: shell::EndpointNoticeKind::StatusFailure(message),
+                ..
+            })] if message == &stderr
+        ));
+        let retry = shepr_launch::EndpointFailure::retry(stderr);
+        hub.attempt_failed(&mut shell, &id, test_generation(3), &retry);
+
+        let text = std::fs::read_to_string(log).expect("attempt log");
+        assert!(!text.contains("PRIVATE_BANNER"));
+        let rows: Vec<_> = text
+            .lines()
+            .filter(|row| row.contains("endpoint.attempt"))
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].contains("Ssh(Authentication)"));
+        assert!(rows[1].contains("Retry"));
+        assert!(
+            rows.iter()
+                .all(|row| row.contains("ssh:build") && row.len() < 512)
+        );
     }
 
     /// A failed attempt sets the machine's entry from what the failure says, unless the

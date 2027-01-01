@@ -26,7 +26,7 @@ use tracing::debug;
 
 use crate::app;
 use crate::limits::{
-    PANE_TEARDOWN_WAIT, SERVER_EVENT_CHANNEL_CAPACITY, SERVER_EVENT_DRAIN_LIMIT, STOP_ANSWER_WAIT,
+    PANE_TEARDOWN_WAIT, SERVER_EVENT_CHANNEL_CAPACITY, SERVER_EVENT_DRAIN_LIMIT,
 };
 use crate::server::client_transport::ServerEvent;
 use crate::server::clients::{
@@ -288,7 +288,7 @@ pub(crate) struct HeadlessServer {
     /// queued commands receive refusals before the shutdown notice is sent.
     shutdown_unregistered_clients: HashMap<ClientId, ClientOutbox>,
     /// Acknowledgements for shutdown frames queued to client writer threads.
-    shutdown_flushes: Vec<super::outbox::ClosingClient>,
+    shutdown_flushes: Vec<(ClientId, super::outbox::ClosingClient)>,
     /// Pane exits held until their pre-removal session checkpoint reaches disk.
     pending_checkpointed_pane_exits: VecDeque<app::HeldPaneExit>,
     /// Raised by client outboxes on closure or control-lane progress, client
@@ -782,13 +782,7 @@ impl HeadlessServer {
         // A stop request's answer carries the final save result; the teardown
         // above has normally given it time to be written, and an exit under
         // it would hand the stopping client an empty answer instead.
-        if !self
-            .lifecycle
-            .stop_signal()
-            .wait_for_stop_answers(STOP_ANSWER_WAIT)
-        {
-            debug!("a stop request's answer was not written before the server exit");
-        }
+        lifecycle::drain_stop_answers(self.lifecycle.stop_signal());
         self.release_socket_after_save();
 
         // A successor can start once the lease is free, while this process
@@ -1180,7 +1174,7 @@ impl HeadlessServer {
 
     fn send_shutdown_to_unregistered_client(&mut self, client_id: ClientId, outbox: &ClientOutbox) {
         if let Some(closing) = outbox.shutdown() {
-            self.shutdown_flushes.push(closing);
+            self.shutdown_flushes.push((client_id, closing));
         } else {
             debug!(?client_id, "late client left before its shutdown notice");
         }

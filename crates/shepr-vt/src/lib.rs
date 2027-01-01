@@ -543,7 +543,11 @@ impl Terminal {
                 // extent can have trailing pixels outside the last cell.
                 if let Some(extent) = self.pixel_extent() {
                     let (cell_width, cell_height) = extent.cell_pitch();
-                    let reply = format!("\x1b[6;{cell_height};{cell_width}t");
+                    let reply = seq::CellSizeReply(shepr_core::geometry::CellReport {
+                        width: cell_width,
+                        height: cell_height,
+                    })
+                    .to_string();
                     self.effects.push_bytes(reply.into_bytes());
                 }
             }

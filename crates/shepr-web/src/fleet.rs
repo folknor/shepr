@@ -516,7 +516,7 @@ pub(crate) async fn run(
                     Err(error) => break Err(error.into()),
                 };
                 if update.redraw {
-                    let current = (session.usage(), session.codex_reset());
+                    let current = session.usage();
                     if previous_usage.as_ref() != Some(&current) {
                         accounts.send_replace(shepr_client::usage::master_accounts(&current.0));
                         messages.push(crate::usage::snapshot(&current.0, current.1));

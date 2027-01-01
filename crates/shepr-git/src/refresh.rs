@@ -161,7 +161,6 @@ fn group_targets<T>(
     let mut jobs = Vec::<RefreshJob<T>>::new();
 
     for target in targets {
-        crate::access::start_job();
         let (key, discovery) = match target.known_key {
             Some(key) => (key, None),
             None => {
@@ -170,7 +169,7 @@ fn group_targets<T>(
                 // through `crate::access`, which announces it; IO made here
                 // directly would stall under this logical path, not its mount.
                 progress.step(vec![target.cwd.clone()]);
-                let (key, discovery) = git_status_discovery(&target.cwd);
+                let (key, discovery) = crate::access::job(|| git_status_discovery(&target.cwd));
                 (key, Some(discovery))
             }
         };
@@ -202,7 +201,6 @@ fn compute_refresh<T>(
     let mut cache_updates = Vec::new();
 
     for job in group_targets(targets, progress) {
-        crate::access::start_job();
         // Logical paths again, as in `group_targets`: the job's filesystem IO
         // goes through `crate::access`, which announces each mount it enters.
         progress.step(
@@ -215,7 +213,9 @@ fn compute_refresh<T>(
         // in the pane's directory) therefore keeps the enclosing checkout's
         // branch until the caller next supplies a target without a key.
         // Accepted: it is rare, and the caller's periodic rediscovery heals it.
-        let entry = git_status_entry(job.key.as_path(), cache.get(&job.key), job.discovery);
+        let entry = crate::access::job(|| {
+            git_status_entry(job.key.as_path(), cache.get(&job.key), job.discovery)
+        });
         let snapshot = entry.snapshot();
         statuses.extend(job.targets.into_iter().map(|(owner, cwd)| RefreshedStatus {
             owner,

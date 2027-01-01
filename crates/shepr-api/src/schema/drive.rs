@@ -1,5 +1,6 @@
 //! Interactive pane driving. A successful request alone proves no delivery.
 use serde::{Deserialize, Serialize};
+use shepr_agent::{Agent, ReportOrigin};
 use shepr_protocol::{AgentStatus, PublicPaneId};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +44,18 @@ pub fn valid_prompt(text: &str) -> bool {
             .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
 }
 
+impl super::Request {
+    /// Each call has its own connection, including each poll of a wait.
+    /// The id labels the caller. The schema names the method and the API
+    /// worker distinguishes concurrent calls even with identical ids.
+    pub fn drive(method: super::Method) -> Self {
+        Self {
+            id: "cli:drive".to_owned(),
+            method,
+        }
+    }
+}
+
 /// Claude Stop hook or Codex turn completion notification.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,13 +75,17 @@ pub struct DriveObservation {
 impl DriveObservation {
     /// The Claude listener uses a random token. Codex queue also accepts
     /// names, so require the exact UUIDv7 spelling emitted by notify.
-    pub fn valid_identity(&self) -> bool {
-        if self.seq == 0 || self.offer.len() != 32 || !self.offer.bytes().all(lower_hex) {
-            return false;
+    pub fn reporter(&self) -> Option<Agent> {
+        if self.seq == 0
+            || self.offer.len() != 2 * shepr_core::limits::DRIVE_OFFER_BYTES
+            || !self.offer.bytes().all(lower_hex)
+        {
+            return None;
         }
-        match self.source.as_str() {
-            "shepr:claude" => !self.session.trim().is_empty(),
-            "shepr:codex" => {
+        let agent = ReportOrigin::parse(&self.source).ok()?.agent();
+        let valid = match agent {
+            Agent::Claude => !self.session.trim().is_empty(),
+            Agent::Codex => {
                 let thread = self.session.as_bytes();
                 thread.len() == 36
                     && thread.iter().enumerate().all(|(i, &byte)| match i {
@@ -79,7 +96,8 @@ impl DriveObservation {
                     && uuid_v7(self.offer.as_bytes()[12], self.offer.as_bytes()[16])
             }
             _ => false,
-        }
+        };
+        valid.then_some(agent)
     }
 }
 

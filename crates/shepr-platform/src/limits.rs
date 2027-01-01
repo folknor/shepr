@@ -28,6 +28,10 @@ pub(super) const RANDOM_NAME_ATTEMPTS: u32 = 16;
 /// error line.
 pub(super) const BOOT_LOG_TAIL_BYTES: u64 = 4096;
 
+/// Room for several hundred severe event summaries if the server log
+/// cannot open. Raw panic reports have a separate allowance.
+pub(super) const SERVER_FALLBACK_BYTES: usize = 64 * 1024;
+
 /// Largest owner marker the runtime artifact sweep reads.
 /// An owner identity tag is well under this, so anything larger is not a
 /// marker and is left alone unread.
@@ -66,13 +70,20 @@ pub(super) const SUPERVISED_READ_CHUNK_BYTES: usize = 8192;
 /// The interval limits shutdown delay without continuously polling.
 pub(super) const CLIENT_STREAM_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Startup allowance for clipboard selection owners before detaching them.
-/// The delay gives desktop helpers time to claim a selection.
+/// Space for both selections and overlapping replacements. A stuck helper
+/// retains its place without consuming a finite helper or daemon slot.
+pub(super) const MAX_SELECTION_CHILDREN: usize = 8;
+
+/// Leave room for concurrent launches and failed launches still being reaped.
+pub(super) const MAX_DAEMON_CHILDREN: usize = 8;
+
+/// How often to collect exited selection helpers and daemons.
+pub(super) const DETACHED_REAP_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Window for observing early helper failure before leaving it running.
 pub(super) const CLIPBOARD_OWNER_STARTUP_WAIT: Duration = Duration::from_millis(100);
 
-/// Read chunk size for draining a directory watch's pending events. The
-/// events are only counted as one wake, so a small buffer read in a loop is
-/// enough.
+/// One batch of whole inotify events per check of input and timeout.
 pub(super) const DIRECTORY_WATCH_READ_BYTES: usize = 4 * 1024;
 
 /// Smallest positive timeout passed to poll for a deadline that has not elapsed.

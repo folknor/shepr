@@ -26,6 +26,50 @@ pub fn text_width(text: &str) -> usize {
     text.width()
 }
 
+/// Chrome skips control graphemes when writing cells. Each renderer supplies
+/// its own extended grapheme iterator so measuring and clipping follow it.
+pub fn rendered_grapheme_width(grapheme: &str) -> usize {
+    if grapheme.contains(char::is_control) {
+        0
+    } else {
+        text_width(grapheme)
+    }
+}
+
+pub fn rendered_text_width<'a>(graphemes: impl Iterator<Item = &'a str>) -> usize {
+    graphemes.fold(0usize, |width, grapheme| {
+        width.saturating_add(rendered_grapheme_width(grapheme))
+    })
+}
+
+/// Skip the same standalone zero-width graphemes as the cell writers.
+/// Keep the last boundary that leaves room for an ellipsis, but only use
+/// it once a grapheme actually overflows. Long labels need no second scan.
+pub fn truncate_end<'a>(graphemes: impl Iterator<Item = &'a str>, max_width: usize) -> String {
+    let mut output = String::new();
+    let mut width = 0usize;
+    let mut prefix = 0;
+    for grapheme in graphemes {
+        let columns = rendered_grapheme_width(grapheme);
+        if columns == 0 {
+            continue;
+        }
+        width = width.saturating_add(columns);
+        if width > max_width {
+            output.truncate(prefix);
+            if max_width > 0 {
+                output.push('\u{2026}');
+            }
+            break;
+        }
+        output.push_str(grapheme);
+        if width < max_width {
+            prefix = output.len();
+        }
+    }
+    output
+}
+
 /// A codepoint and any following zero-width codepoints stored in its cell.
 ///
 /// This follows per-codepoint grid widths, not Unicode grapheme clusters.
@@ -114,6 +158,14 @@ pub fn last_character_col(text: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipping_skips_empty_cells_but_keeps_marks_on_their_base() {
+        let label = ["\u{301}", "e\u{301}", "\u{7}", "x", "y"];
+        assert_eq!(rendered_text_width(label.into_iter()), 3);
+        assert_eq!(truncate_end(label.into_iter(), 3), "e\u{301}xy");
+        assert_eq!(truncate_end(label.into_iter(), 2), "e\u{301}\u{2026}");
+    }
 
     #[test]
     fn text_width_matches_unicode_graphemes_and_terminal_voiced_marks() {

@@ -16,6 +16,8 @@ use shepr_paths::{BuildProfile, ServerAddress};
 use shepr_protocol::BuildIdentity;
 use shepr_remote::fleet::MachineStatus;
 
+use super::ParseError;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Command {
     /// `all` adds the server of every machine configured in `client.toml`.
@@ -33,53 +35,25 @@ pub(super) enum ParsedCommand {
     Client { json: bool },
 }
 
-/// The status-specific usage error when `--all` is combined with a scoped
-/// subcommand. `parse` and the CLI's typed-parser fallback share this so the
-/// deliberate refusal gets a useful operator message.
-pub(super) fn all_scope_refusal(matches: &clap::ArgMatches) -> Option<&'static str> {
-    if !super::matches::try_flag(matches, option_name_from_flag(FLAG_ALL)).ok()? {
-        return None;
+pub(super) fn parse(matches: &clap::ArgMatches) -> Result<ParsedCommand, ParseError> {
+    let json = super::matches::try_flag(matches, option_name_from_flag(FLAG_JSON))?;
+    let all = super::matches::try_flag(matches, option_name_from_flag(FLAG_ALL))?;
+    let Some((name, scope)) = matches.subcommand() else {
+        return Ok(ParsedCommand::Local(Command::Overview { json, all }));
+    };
+    // Clap permits a root option before a scope. Only the overview has a fleet.
+    if all {
+        return Err(ParseError::Conflict(match name {
+            COMMAND_SERVER => "status --all cannot be combined with the 'server' subcommand",
+            COMMAND_CLIENT => "status --all cannot be combined with the 'client' subcommand",
+            _ => return Err(ParseError::Mismatch),
+        }));
     }
-    match matches.subcommand() {
-        Some((COMMAND_SERVER, _)) => {
-            Some("status --all cannot be combined with the 'server' subcommand")
-        }
-        Some((COMMAND_CLIENT, _)) => {
-            Some("status --all cannot be combined with the 'client' subcommand")
-        }
-        Some(_) => Some("status --all cannot be used with a subcommand"),
-        None => None,
-    }
-}
-
-pub(super) fn parse(matches: &clap::ArgMatches) -> Option<ParsedCommand> {
-    let root_json = super::matches::try_flag(matches, option_name_from_flag(FLAG_JSON)).ok()?;
-    let all = super::matches::try_flag(matches, option_name_from_flag(FLAG_ALL)).ok()?;
-    // `--all` applies only to the overview. Do not silently drop it when a
-    // scoped subcommand is selected.
-    if all_scope_refusal(matches).is_some() {
-        return None;
-    }
-    match matches.subcommand() {
-        None => Some(ParsedCommand::Local(Command::Overview {
-            json: root_json,
-            all,
-        })),
-        Some((COMMAND_SERVER, scope)) => {
-            let command_json =
-                super::matches::try_flag(scope, option_name_from_flag(FLAG_JSON)).ok()?;
-            Some(ParsedCommand::Local(Command::Server {
-                json: root_json || command_json,
-            }))
-        }
-        Some((COMMAND_CLIENT, scope)) => {
-            let command_json =
-                super::matches::try_flag(scope, option_name_from_flag(FLAG_JSON)).ok()?;
-            Some(ParsedCommand::Client {
-                json: root_json || command_json,
-            })
-        }
-        Some(_) => None,
+    let json = super::matches::try_flag(scope, option_name_from_flag(FLAG_JSON))? || json;
+    match name {
+        COMMAND_SERVER => Ok(ParsedCommand::Local(Command::Server { json })),
+        COMMAND_CLIENT => Ok(ParsedCommand::Client { json }),
+        _ => Err(ParseError::Mismatch),
     }
 }
 
@@ -1151,7 +1125,7 @@ mod tests {
                 .try_get_matches_from(args)
                 .expect("clap hands this combination to the typed status parser");
             let (_, status_matches) = matches.subcommand().expect("status subcommand");
-            assert!(parse(status_matches).is_none(), "{args:?}");
+            assert!(parse(status_matches).is_err(), "{args:?}");
         }
     }
 
@@ -1164,7 +1138,7 @@ mod tests {
 
         assert!(matches!(
             parse(status_matches),
-            Some(ParsedCommand::Local(Command::Server { json: true }))
+            Ok(ParsedCommand::Local(Command::Server { json: true }))
         ));
     }
 

@@ -101,12 +101,15 @@ impl Host for ClientState {
                     return Ok(());
                 }
                 let route = self.host.settings.clipboard_route();
-                match crate::clipboard_forwarding::forward_clipboard(
+                // Only worker startup failure leaves manual copies synchronous.
+                // This loop owns terminal restore, so it always grants the write.
+                match shepr_termio::host_term::title::write_clipboard_bytes(
                     &bytes,
                     route,
                     &mut self.host.output_writer,
+                    || Some(()),
                 ) {
-                    Ok(carrier) => {
+                    Ok(Some(carrier)) => {
                         if let Some(package) =
                             crate::clipboard_forwarding::unassisted_package(route, carrier)
                             && self.shell.copy_unassisted(package)
@@ -114,10 +117,11 @@ impl Host for ClientState {
                             self.mark_chrome_dirty();
                         }
                     }
+                    Ok(None) => {}
                     Err(error) => shepr_platform::structured_log!(
                         WARN, event = clipboard.copy, outcome = Error,
                         bytes = bytes.len(),
-                        %error,
+                        error_kind = ?error.kind(),
                         "clipboard copy did not reach the host clipboard"
                     ),
                 }

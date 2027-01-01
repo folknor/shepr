@@ -36,16 +36,10 @@ impl SshMetadataCache {
         load_metadata(&self.path, &self.target)
     }
 
-    /// The cache file, for callers naming it when a store or invalidate fails.
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Remembers where the remote shepr lives. Successful stores log the cache path
-    /// and executable path at debug. A failure before rename leaves the old cache
-    /// untouched. Since this is a disposable hint, a directory-sync failure after
-    /// rename keeps the new entry available and does not fail the store; a crash may
-    /// still lose that entry, in which case discovery can rebuild it.
+    /// Keep the target and both paths out of logs even at debug level.
+    /// A failure before rename leaves the old cache untouched. A directory
+    /// sync failure after rename keeps the new hint available. Discovery
+    /// can rebuild it if a crash loses it.
     pub(crate) fn store(&self, executable: &RemoteExecutable) -> io::Result<()> {
         let stored = StoredMetadata {
             target: self.target.clone(),
@@ -53,12 +47,7 @@ impl SshMetadataCache {
         };
         let bytes = serde_json::to_vec(&stored).map_err(io::Error::other)?;
         store_private_json(&self.path, &bytes)?;
-        tracing::debug!(
-            path = %self.path.display(),
-            target = %self.target,
-            executable = %executable.as_str(),
-            "cached SSH machine metadata"
-        );
+        tracing::debug!("cached SSH machine metadata");
         Ok(())
     }
 }
@@ -104,8 +93,7 @@ fn store_private_json_with_directory_sync(
         )?
     {
         tracing::debug!(
-            %error,
-            directory = %parent.display(),
+            error_kind = ?error.kind(),
             "SSH metadata cache was published but its directory sync failed"
         );
     }
@@ -142,7 +130,7 @@ fn load_metadata(path: &Path, target: &SshTarget) -> Option<RemoteExecutable> {
     match load() {
         Ok(hint) => hint,
         Err(error) => {
-            tracing::debug!(path = %path.display(), %error, "ignoring unreadable SSH metadata hint");
+            tracing::debug!(error_kind = ?error.kind(), "ignoring unreadable SSH metadata hint");
             None
         }
     }
@@ -164,14 +152,14 @@ mod tests {
         let build = SshMetadataCache::new(&paths, &build_target);
         let again = SshMetadataCache::new(&paths, &build_target);
         let other = SshMetadataCache::new(&paths, &target("dev@other.example"));
-        assert_eq!(build.path(), again.path());
-        assert_ne!(build.path(), other.path());
+        assert_eq!(build.path, again.path);
+        assert_ne!(build.path, other.path);
         assert!(
-            !build.path().starts_with(paths.data_dir()),
+            !build.path.starts_with(paths.data_dir()),
             "client metadata stays outside the server's leased data directory"
         );
         assert_eq!(
-            build.path(),
+            build.path,
             paths
                 .ssh_metadata_directory()
                 .join(format!("{:016x}.json", target_file_key(&build_target)))

@@ -174,6 +174,11 @@ impl WindowSession {
         std::sync::Arc::clone(&self.0.state.host.bindings)
     }
 
+    /// Accounts and the public reset from the same connected machines.
+    pub fn usage(&self) -> (Vec<crate::usage::Account>, Option<shepr_protocol::usage::CodexReset>) {
+        crate::usage::fleet_usage(self.0.state.shell.live_hosts())
+    }
+
     pub fn endpoints(&self) -> impl Iterator<Item = EndpointView<'_>> {
         self.0.state.shell.window_endpoints()
     }
